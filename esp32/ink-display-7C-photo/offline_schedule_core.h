@@ -290,6 +290,19 @@ inline bool validOfflineRetryEpoch(
   return true;
 }
 
+// A local fallback may wake *at* the next slot when no earlier future
+// second exists. This exception does not apply to a server retry epoch.
+inline bool validStoredOfflineRetryEpoch(
+  uint64_t nowEpoch,
+  int64_t retryEpoch,
+  int64_t nextSlotEpoch
+) {
+  return validOfflineRetryEpoch(nowEpoch, retryEpoch, nextSlotEpoch)
+    || (retryEpoch == nextSlotEpoch && retryEpoch > 0
+        && static_cast<uint64_t>(retryEpoch) > nowEpoch
+        && static_cast<uint64_t>(retryEpoch) - nowEpoch == 1U);
+}
+
 struct OfflineRetryPlan {
   uint64_t sleepUntilEpoch;
   uint8_t nextAttempt;
@@ -323,6 +336,10 @@ inline OfflineRetryPlan buildOfflineRetryPlan(
       // There is no way to satisfy both a 60-second minimum and a strictly
       // earlier imminent Slot; preserving the no-crossing guard wins.
       fallback = static_cast<uint64_t>(nextSlotEpoch) - 1U;
+    } else {
+      // If the slot is one second away, wake at it rather than sleeping
+      // past it for the entire fallback interval.
+      fallback = static_cast<uint64_t>(nextSlotEpoch);
     }
   }
   return {

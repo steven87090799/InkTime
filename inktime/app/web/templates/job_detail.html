@@ -3,7 +3,7 @@
 {% block title %}{{ job.name }}｜InkTime{% endblock %}
 {% block content %}
 {% set item_status_labels = {'pending':'等待中','running':'處理中','completed':'已完成','failed':'失敗','cancelled':'已取消'} %}
-{% set stage_labels = {'queued':'等待 Worker','prefilter':'本機預篩選','local':'本機分析','local_fallback':'本機備援','cache':'模型快取','inherited':'沿用模型結果','single':'Vision 分析','stage_one':'第一階段分析','stage_two':'第二階段分析','completed':'已完成','no_content':'沒有可處理內容'} %}
+{% set stage_labels = {'queued':'等待 Worker','prefilter':'本機預篩選','local':'本機分析','local_fallback':'本機備援','cache':'模型快取','inherited':'沿用模型結果','single':'Vision 分析','stage_one':'第一階段分析','stage_two':'第二階段分析','completed':'已完成','no_content':'沒有可處理內容','virtual_no_content':'未產生虛擬畫面'} %}
 <div class="page-head"><div><p class="eyebrow">工作進度</p><h1>{{ job.name }}</h1><p><code>{{ job.id }}</code> · <a href="/activity?job_id={{ job.id }}">查看此工作事件</a> · <a href="/ai/traces?job_id={{ job.id|urlencode }}">查看模型呼叫紀錄</a></p></div><span class="status job-status-pill" id="job-status" data-tone="{{ job_view.status_tone }}">{{ job_view.status_label }}</span></div>
 
 <section class="panel job-state-card" id="job-state-card" data-tone="{{ job_view.status_tone }}">
@@ -21,6 +21,7 @@
   </div>
 </section>
 
+{% if job.kind == 'virtual_display' %}<p><a href="{{ url_for('rendering.virtual_display_page', job_id=job.id) }}">開啟本次虛擬畫面與結果</a> · 不更新正式發布或實體相框。</p>{% endif %}
 <section class="metrics job-metrics">
   <article><span>總照片數</span><strong id="job-total">{{ job.total_items }}</strong></article>
   <article><span>已處理</span><strong id="job-processed">{{ job_view.processed_items }}</strong></article>
@@ -42,7 +43,7 @@
 {% block scripts %}<script nonce="{{ csp_nonce }}">
 const jobItems=document.querySelector('#job-items'),jobStatus=document.querySelector('#job-status'),jobStateCard=document.querySelector('#job-state-card'),terminalJobStatuses=new Set(['completed','completed_with_errors','failed','cancelled','budget_exceeded']);let jobPollTimer=null,jobLoadInFlight=false,rawJobStatus={{ job.status|tojson }};
 const jobEsc=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-const itemStatusLabels={pending:'等待中',running:'處理中',completed:'已完成',failed:'失敗',cancelled:'已取消'},stageLabels={queued:'等待 Worker',prefilter:'本機預篩選',local:'本機分析',local_fallback:'本機備援',cache:'模型快取',inherited:'沿用模型結果',single:'Vision 分析',stage_one:'第一階段分析',stage_two:'第二階段分析',completed:'已完成',no_content:'沒有可處理內容'};
+const itemStatusLabels={pending:'等待中',running:'處理中',completed:'已完成',failed:'失敗',cancelled:'已取消'},stageLabels={queued:'等待 Worker',prefilter:'本機預篩選',local:'本機分析',local_fallback:'本機備援',cache:'模型快取',inherited:'沿用模型結果',single:'Vision 分析',stage_one:'第一階段分析',stage_two:'第二階段分析',completed:'已完成',no_content:'沒有可處理內容',virtual_no_content:'未產生虛擬畫面'};
 function jobItemExplanation(item){if(item.user_error)return window.inktimeErrorHtml(item.error_code,item.user_error.technical_message,item.latest_http_status);const title=jobEsc(item.explanation_title||'狀態已更新'),detail=item.explanation_detail?`<br><small>${jobEsc(item.explanation_detail)}</small>`:'';return `<strong>${title}</strong>${detail}`;}
 function renderJobItems(items){if(!Array.isArray(items)||!items.length){jobItems.innerHTML='<tr><td colspan="5" class="empty">此工作沒有項目。</td></tr>';return;}jobItems.innerHTML=items.map(item=>`<tr><td>${item.photo_id?`<a href="/photos/${encodeURIComponent(item.photo_id)}"><code>${jobEsc(item.photo_id)}</code></a>`:`<code>${jobEsc(item.id||'—')}</code>`}</td><td><span class="status item-status status-${jobEsc(item.status)}">${jobEsc(itemStatusLabels[item.status]||item.status)}</span></td><td>${jobEsc(stageLabels[item.stage]||item.stage)}</td><td>${jobEsc(item.attempts)}</td><td>${jobItemExplanation(item)}</td></tr>`).join('');}
 function applyAvailableActions(actions){const available=new Set(Array.isArray(actions)?actions:[]);document.querySelectorAll('[data-action]').forEach(button=>{button.disabled=!available.has(button.dataset.action);button.title=button.disabled?'目前工作狀態不適用此操作':'';});}
