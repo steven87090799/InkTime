@@ -425,6 +425,24 @@ int main() {
   assert(fallbackRetry.sleepUntilEpoch == 1000 + 15U * 60U);
   assert(fallbackRetry.nextAttempt == 1);
   assert(!fallbackRetry.serverProvided);
+  // The response can reach the device one tick before the advertised slot.
+  // Falling back to the normal 15–60 minute retry would skip it entirely.
+  const uint8_t imminentAttempts[] = {0U, 1U, 2U, 255U};
+  const int64_t unusableServerEpochs[] = {-1LL, 0LL, 1001LL, 1900LL};
+  for (const uint8_t attempt : imminentAttempts) {
+    for (const int64_t serverEpoch : unusableServerEpochs) {
+      const OfflineRetryPlan imminentRetry = buildOfflineRetryPlan(1000, attempt, serverEpoch, 1001);
+      assert(imminentRetry.sleepUntilEpoch == 1001U && !imminentRetry.serverProvided);
+    }
+  }
+  assert(!validOfflineRetryEpoch(1000, 1001, 1001));
+  assert(validStoredOfflineRetryEpoch(1000, 1001, 1001));
+  assert(!validStoredOfflineRetryEpoch(1001, 1001, 1001));
+  assert(!validStoredOfflineRetryEpoch(1000, 1002, 1002));
+  assert(!validStoredOfflineRetryEpoch(1000, 1900, 1001));
+  assert(buildOfflineRetryPlan(1000, 0, 0, 1002).sleepUntilEpoch == 1001U);
+  assert(buildOfflineRetryPlan(1000, 2, 0, 1060).sleepUntilEpoch == 1059U);
+  assert(buildOfflineRetryPlan(1000, 2, 0, 1061).sleepUntilEpoch == 1001U);
   const OfflineRetryPlan boundedRetry = buildOfflineRetryPlan(1000, 99, -1);
   assert(boundedRetry.sleepUntilEpoch == 1000 + 60U * 60U);
   assert(boundedRetry.nextAttempt == 2);

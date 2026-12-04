@@ -791,16 +791,17 @@ static time_t scheduleOfflineRecovery(
   int64_t storedEpoch = 0;
   int64_t storedNextSlot = 0;
   loadOfflineRetryState(attempt, storedEpoch, storedNextSlot);
-  if (serverRetryEpoch <= 0 && inktime::validOfflineRetryEpoch(
-        static_cast<uint64_t>(nowEpoch), storedEpoch, storedNextSlot)) {
+  // A newly received slot supersedes the stored bound; keep a future
+  // stored bound when reusing this plan without a fresh server response.
+  const int64_t slotBound = nextSlotEpoch > 0
+    ? nextSlotEpoch : (storedNextSlot > nowEpoch ? storedNextSlot : 0);
+  if (serverRetryEpoch <= 0 && inktime::validStoredOfflineRetryEpoch(
+        static_cast<uint64_t>(nowEpoch), storedEpoch, slotBound)) {
     return static_cast<time_t>(storedEpoch);
   }
   const inktime::OfflineRetryPlan plan = inktime::buildOfflineRetryPlan(
-    static_cast<uint64_t>(nowEpoch), attempt, serverRetryEpoch, nextSlotEpoch);
-  saveOfflineRetryState(
-    plan.nextAttempt,
-    static_cast<int64_t>(plan.sleepUntilEpoch),
-    nextSlotEpoch > 0 ? nextSlotEpoch : 0);
+    static_cast<uint64_t>(nowEpoch), attempt, serverRetryEpoch, slotBound);
+  saveOfflineRetryState(plan.nextAttempt, static_cast<int64_t>(plan.sleepUntilEpoch), slotBound);
   return static_cast<time_t>(plan.sleepUntilEpoch);
 }
 #endif
@@ -6700,7 +6701,7 @@ void sleepUntilNextSchedule(const Config &cfg, bool hasTime, const struct tm &no
         int64_t retryEpoch = 0;
         int64_t retryNextSlot = 0;
         if (loadOfflineRetryState(retryAttempt, retryEpoch, retryNextSlot)
-            && inktime::validOfflineRetryEpoch(
+            && inktime::validStoredOfflineRetryEpoch(
               static_cast<uint64_t>(nowEpoch), retryEpoch, retryNextSlot)) {
           considerWake(static_cast<time_t>(retryEpoch));
         }

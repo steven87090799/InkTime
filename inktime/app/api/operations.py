@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from flask import Blueprint, abort, current_app, g, render_template, request, send_file
+from flask import Blueprint, abort, current_app, g, render_template, request, send_file, url_for
 
 from inktime.app.core.json_values import (
     JsonScalarError,
@@ -771,12 +771,12 @@ def confirm_scan_missing(scan_id: str):
 @bp.post("/api/v1/maintenance/virtual-display")
 @administrator_required
 def enqueue_virtual_display():
-    """掃描固定投放資料夾並發布正式裝置也能接收的 Release。"""
+    """掃描固定投放資料夾，只建立本次瀏覽器測試畫面。"""
     settings = current_app.extensions["inktime_settings_repository"]
     repository = current_app.extensions["inktime_job_repository"]
     job_id = repository.create_maintenance(
         kind="virtual_display",
-        name="虛擬墨水屏：掃描並發布",
+        name="虛擬墨水屏：掃描與預覽",
         settings={
             "root_path": str(current_app.config["INKTIME_PHOTO_DIR"]),
             "library_name": "電子紙模擬照片",
@@ -789,5 +789,5 @@ def enqueue_virtual_display():
     return {
         "id": job_id,
         "detail_url": f"/jobs/{job_id}",
-        "receiver_url": "/virtual-display",
+        "receiver_url": url_for("rendering.virtual_display_page", job_id=job_id),
     }, 202

@@ -210,7 +210,9 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
             limit=source_limit,
         )
         if not photo_ids:
-            raise ValueError("IMG-002 模擬照片資料夾內沒有可用圖片")
+            return {"scan": scan, "status": "completed", "stage": "virtual_no_content", "outcome": "no_content",
+                    "outcome_code": "NO_ELIGIBLE_CANDIDATES",
+                    "message": "投放資料夾內沒有可用圖片；這次沒有產生畫面"}
         candidate_repository = app.extensions["inktime_render_candidate_repository"]
         candidate_get = (candidate_repository.get_local if content_mode(runtime_settings) == "photo_only"
                          else candidate_repository.get)
@@ -230,20 +232,18 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
             )
         photo_ids = [photo_id for photo_id in photo_ids if candidate_get(photo_id) is not None]
         if not photo_ids:
-            return {"scan": scan, "status": "completed", "outcome": "no_content",
+            return {"scan": scan, "status": "completed", "stage": "virtual_no_content", "outcome": "no_content",
                     "outcome_code": "NO_ELIGIBLE_CANDIDATES",
-                    "message": "照片尚未完成 v6 AI 安全分析，暫不送往相框"}
+                    "message": "照片尚未完成 v6 AI 安全分析；這次沒有產生虛擬畫面"}
         try:
-            release = app.extensions["inktime_render_service"].publish(
-                photo_ids,
-                str(job["created_by"] or "system"),
-                profile_keys=[str(settings["profile_key"])],
-                quantity_override=quantity,
+            preview = app.extensions["inktime_render_service"].preview_virtual_display(
+                photo_ids, str(settings["profile_key"]), quantity,
+                app.extensions["inktime_virtual_preview_store"],
             )
         except InsufficientPhotoContentError as exc:
-            return {"scan": scan, "status": "completed", "outcome": "no_content",
+            return {"scan": scan, "status": "completed", "stage": "virtual_no_content", "outcome": "no_content",
                     "outcome_code": "NO_ELIGIBLE_CANDIDATES", "message": str(exc)}
-        return {"scan": scan, "release": release}
+        return {"scan": scan, "preview_release_id": preview["release_id"]}
     if job["kind"] == "backup":
         automatic = settings.get("source") != "manual-backup"
         path = app.extensions["inktime_backup_service"].create(automatic=automatic)
@@ -252,6 +252,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         ) if automatic else 0
         return {"backup": path.name, "removed": removed}
     if job["kind"] == "cleanup":
+        app.extensions["inktime_virtual_preview_store"].cleanup()
         cache = app.extensions["inktime_thumbnail_cache"]
         inventory = cache.inventory()
         return cache.cleanup(

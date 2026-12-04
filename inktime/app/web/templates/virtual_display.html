@@ -13,11 +13,11 @@
     <div>
       <p class="receiver-kicker">INKTIME VIRTUAL RECEIVER</p>
       <h1>虛擬墨水屏</h1>
-      <p class="receiver-description">唯讀接收正式 Release 的 Manifest 與原始 BIN，不上傳、不修改，也不觸發發布。</p>
+      <p class="receiver-description">{% if job_id %}只顯示這次工作的測試畫面，不會讀取舊的正式版本或更新實體相框。{% else %}唯讀接收正式 Release 的 Manifest 與原始 BIN，不上傳、不修改，也不觸發發布。{% endif %}</p>
     </div>
     <div class="receiver-header-actions">
-      <span class="connection-state waiting" id="connection-state"><i></i><span>等待發布</span></span>
-      <a href="/rendering">返回管理介面</a>
+      <span class="connection-state waiting" id="connection-state"><i></i><span>{% if job_id %}等待本次測試{% else %}等待發布{% endif %}</span></span>
+      {% if job_id %}<a href="{{ url_for('jobs.job_detail', job_id=job_id) }}">查看工作詳情</a>{% else %}<a href="/rendering">返回管理介面</a>{% endif %}
     </div>
   </header>
 
@@ -38,8 +38,8 @@
           <canvas id="display-canvas" width="480" height="800" aria-label="虛擬電子墨水屏接收畫面"></canvas>
           <div class="display-placeholder" id="display-placeholder">
             <span class="placeholder-mark" aria-hidden="true">◫</span>
-            <strong>等待第一個 Release</strong>
-            <small>投放照片後，從維護頁執行「掃描並送到虛擬墨水屏」。</small>
+            <strong id="placeholder-title">{% if job_id %}等待本次測試畫面{% else %}等待第一個正式版本{% endif %}</strong>
+            <small id="placeholder-detail">{% if job_id %}這裡不會以舊圖取代本次結果。{% else %}若只想測試，請從維護頁建立工作並開啟本次虛擬畫面。{% endif %}</small>
           </div>
           <div class="refresh-overlay" aria-hidden="true"></div>
         </div>
@@ -86,14 +86,15 @@
   </main>
 
   <aside class="receiver-guide" aria-labelledby="receiver-guide-title">
-    <div><p>小提示與使用說明</p><h2 id="receiver-guide-title">虛擬墨水屏怎麼使用</h2><span>這是唯讀接收器，用來驗證正式 Release 的 Manifest、BIN、SHA-256 與色彩分布；它不會掃描照片、呼叫 AI 或觸發發布。</span></div>
-    <div><h3>使用步驟</h3><ol><li>先保持本頁開啟。</li><li>從「照片掃描與維護」執行「掃描並送到虛擬墨水屏」。</li><li>等待狀態變成已驗證，再切換畫面檢查內容。</li></ol></div>
+    <div><p>小提示與使用說明</p><h2 id="receiver-guide-title">虛擬墨水屏怎麼使用</h2><span>這是唯讀接收器，用來驗證畫面的 Manifest、BIN、SHA-256 與色彩分布；它不會掃描照片、呼叫 AI 或觸發發布。</span></div>
+    <div><h3>使用步驟</h3><ol><li>從「照片掃描與維護」執行「掃描並送到虛擬墨水屏」。</li><li>使用維護頁提供的本次專屬連結，或在此查看正式版本。</li><li>等待狀態變成已驗證，再切換畫面檢查內容。</li></ol></div>
     <div><h3>相關建議</h3><ul><li>這裡通過只代表瀏覽器接收與解碼成功，不代表實體電子紙顏色已驗收。</li><li>若長時間停在等待發布，請到工作詳情與執行監控查看背景工作。</li></ul></div>
   </aside>
 
   <script nonce="{{ csp_nonce }}" id="receiver-config" type="application/json">{{ {
     "manifestUrl": manifest_url,
     "pollSeconds": poll_seconds,
+    "jobScoped": job_id is not none,
     "profile": {
       "key": profile.key,
       "label": profile.label,

@@ -123,6 +123,13 @@ def _job_item_view(item) -> dict:
     stage = str(item["stage"])
     attempts = int(item["attempts"] or 0)
     code = str(item["error_code"] or "")
+    if stage == "virtual_no_content":
+        result = json.loads(str(item["result_json"] or "{}"))
+        return {
+            "explanation_title": "掃描完成，但這次沒有產生虛擬畫面",
+            "explanation_detail": str(result.get("message") or "正式版本沒有變更。"),
+            "explanation_tone": "neutral",
+        }
     if stage == "no_content":
         return {
             "explanation_title": "目前沒有可顯示照片",

@@ -50,6 +50,7 @@ from inktime.app.domain.analysis.scoring import (
     SEMANTIC_SCORE_KIND,
     preferred_analysis_order_sql,
 )
+from inktime.app.services.virtual_preview import VirtualPreviewStore
 from inktime.app.services.local_selection import LocalSelectionPolicy
 from inktime.app.domain.rendering.system_presets import DEFAULT_RENDER_DITHER, DEFAULT_RENDER_PROFILE
 from inktime.app.domain.photos.orientation import (
@@ -2331,6 +2332,20 @@ class RenderService:
             for group in groups
         ]
 
+    def preview_virtual_display(
+        self,
+        photo_ids: list[str],
+        profile_key: str,
+        quantity: int,
+        store: VirtualPreviewStore,
+    ) -> dict:
+        if not photo_ids:
+            raise InsufficientPhotoContentError("沒有可顯示的照片")
+        return self.publish(
+            photo_ids, "virtual-display", profile_keys=[profile_key],
+            quantity_override=quantity, _virtual_preview=store,
+        )
+
     def publish(
         self,
         photo_ids: list[str],
@@ -2345,7 +2360,11 @@ class RenderService:
         selection_run_ids: list[str] | None = None,
         target_date: date | None = None,
         display_date: date | None = None,
+        *,
+        _virtual_preview: VirtualPreviewStore | None = None,
     ) -> dict:
+        if _virtual_preview is not None and (not photo_ids or device_ids or history or selection_run_ids):
+            raise ValueError("虛擬測試只能預覽指定照片，不能指派裝置或記錄正式發布")
         publish_started = time.monotonic()
         selection_run_ids = list(selection_run_ids or [])
         log_event(
@@ -2428,7 +2447,7 @@ class RenderService:
         if skipped:
             raise ValueError("RENDER-001 發布照片包含目標裝置暫時略過的照片，請重新選圖")
         eligibility_sources = {str(row["id"]): str(row["eligibility_source"]) for row in required}
-        if not selection_run_ids:
+        if not selection_run_ids and _virtual_preview is None:
             selection_run_ids = [DisplayHistoryRepository(self.database).record_selection(
                 target=selection_target, candidates=required, selected=required, method="manual",
                 context={"layout": layout_key},
@@ -2598,6 +2617,7 @@ class RenderService:
         dither_strength = float(self.settings.get("render.dither_strength", 1.0))
         release_orientation = str(plans[0]["orientation"]) if plans else "portrait"
         manifests = []
+        stage = _virtual_preview.stage if _virtual_preview is not None else self._stage_formal_release
         for profile_key in selected_profiles:
             manifest_plans = self._manifest_render_plans(
                 plans,
@@ -2606,14 +2626,13 @@ class RenderService:
                 color_distance=color_distance,
                 dither_strength=dither_strength,
             )
-            manifest = self.publisher.publish(
+            manifest = stage(
                 images,
                 profile_key=profile_key,
                 dither=dither,
                 color_distance=color_distance,
                 dither_strength=dither_strength,
                 orientation=release_orientation,
-                activate=False,
                 metadata={
                     "aggregation_scope": "release",
                     "content_mode": content_mode(self.settings),
@@ -2629,6 +2648,8 @@ class RenderService:
                 },
             )
             manifests.append(manifest)
+        if _virtual_preview is not None:
+            return manifests[0] if len(manifests) == 1 else {"releases": manifests}
         published = self.release_coordinator.publish(
             manifests,
             created_by=created_by,
@@ -2647,6 +2668,9 @@ class RenderService:
             details={"release_count": len(published), "photo_count": len(release_photo_ids)},
         )
         return published[0] if len(published) == 1 else {"releases": published}
+
+    def _stage_formal_release(self, images, **kwargs) -> dict:
+        return self.publisher.publish(images, **kwargs, activate=False)
 
     def _record_production_trace(self, photo_ids, releases, layout, *, selection_run_ids=None) -> None:
         try:
