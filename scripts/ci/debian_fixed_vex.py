@@ -1,7 +1,7 @@
 """Attest exact, vendor-fixed Debian packages from this image's raw report.
 
 Trivy 0.60 treats a missing Trixie FixedVersion as affected regardless of
-installed version. The signed Forky snapshot supplies the reviewed fixes.
+installed version. Signed Debian snapshots supply the reviewed fixes.
 This is fixed-version evidence, not an exploitability or non-root waiver.
 """
 from __future__ import annotations
@@ -24,7 +24,15 @@ UTIL_PACKAGES = {
         "libuuid1", "mount", "util-linux",
     )
 } | {"bsdutils": "1:2.42.4-1", "login": "1:4.16.0-2+really2.42.4-1"}
+# DSA-6682-1: binary and source versions verified for amd64 and arm64
+# in the signed trixie-security snapshot 20261204T053000Z.
+OPENSSL_CVES = {"CVE-2026-107494", "CVE-2026-124709"}
+OPENSSL_FIXED_VERSION = "3.5.10-1~deb13u1"
+OPENSSL_PACKAGES = {
+    name: OPENSSL_FIXED_VERSION for name in ("libssl3t64", "openssl", "openssl-provider-legacy")
+}
 FIXES = {
+    **{code: ("openssl", OPENSSL_FIXED_VERSION, OPENSSL_PACKAGES) for code in OPENSSL_CVES},
     **{code: ("util-linux", "2.42.4-1", UTIL_PACKAGES) for code in (
         "CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410",
     )},
@@ -117,6 +125,11 @@ def build_vex(report: dict, image_id: str) -> dict:
             "Vendor fix: https://bugs.debian.org/1153063; "
             "https://security-tracker.debian.org/tracker/CVE-2026-76844"
             if code == "CVE-2026-76844" else
+            f"Exact signed Debian trixie-security 20261204T053000Z OpenSSL {OPENSSL_FIXED_VERSION} "
+            f"source/binary versions; image {image_id}. "
+            "Vendor fix: https://security-tracker.debian.org/tracker/DSA-6682-1; "
+            f"https://security-tracker.debian.org/tracker/{code}"
+            if code in OPENSSL_CVES else
             f"Exact signed Debian 20261012 snapshot binary/source versions; image {image_id}. "
             f"Vendor evidence: https://security-tracker.debian.org/tracker/{code}"
         ),
