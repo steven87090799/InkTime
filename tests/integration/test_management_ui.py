@@ -532,20 +532,20 @@ def test_current_model_retry_creates_only_failed_photo_rescue_job(client, app):
         ).fetchone()[0] == 1
 
 
-def test_simulator_superseded_compare_aborts_fetch_and_poll_delay(client, app):
+def test_simulator_aborts_browser_polling_when_leaving_page(client, app):
     create_admin(app)
     login(client)
     body = client.get("/simulator").get_data(as_text=True)
 
-    assert "let compareController = null" in body
-    assert "compareController.abort()" in body
+    # Changing controls must drain accepted server work, not abandon it and
+    # consume another slot. The E2E compare regression exercises that flow;
+    # this contract keeps browser-side cancellation on navigation.
+    unload = body.split("window.addEventListener('beforeunload'", 1)[1].splitlines()[0]
+    assert "compareController.abort()" in unload
+    assert "clearTimeout(compareTimer)" in unload
     assert "waitForJob(created,{signal:controller.signal})" in body
     assert "window.inktimeFetchPreview(created.status_url,{signal})" in body
     assert "await abortableDelay(750,signal)" in body
-    assert "clearTimeout(timer);reject(abortError())" in body
-    assert "error?.name!=='AbortError'" in body
-    assert "if(compareController===controller)" in body
-    assert "pendingCompare" not in body
 
 
 def test_device_runtime_summary_exposes_persisted_versions_and_unknowns_as_null(client, app):
