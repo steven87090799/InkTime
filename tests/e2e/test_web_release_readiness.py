@@ -7,6 +7,8 @@ from threading import Thread
 import pytest
 from werkzeug.serving import make_server
 
+from inktime.app.domain.rendering.system_presets import DEFAULT_RENDER_PROFILE
+
 playwright_api = pytest.importorskip("playwright.sync_api")
 pytestmark = pytest.mark.skipif(not os.environ.get("INKTIME_E2E_URL"), reason="只在 E2E 環境執行")
 
@@ -125,6 +127,21 @@ def test_publish_requires_confirmation_and_review_filters_fit_mobile(release_con
         dialog.get_by_role("button", name="取消").click()
         expect(dialog).to_be_hidden()
         assert not calls
+    publish_api = "**/api/v1/releases"
+    page.route(publish_api, lambda route: route.fulfill(
+        status=422, json={"message": "這次沒有符合發布條件的照片"},
+    ))
+    page.locator("#publish").click()
+    dialog.get_by_role("button", name="確認", exact=True).click()
+    status = page.locator("#release-action-status")
+    expect(status).to_have_attribute("role", "alert")
+    expect(status).to_contain_text("這次沒有符合發布條件的照片")
+    expect(page.locator("#publish")).to_be_enabled()
+    assert page.url.endswith("/rendering")
+    assert len(calls) == 1
+    assert calls[0].post_data_json["profile_keys"] == [DEFAULT_RENDER_PROFILE]
+    calls.clear()
+    page.unroute(publish_api)
     page.locator("#publish-all").click()
     expect(dialog).to_contain_text("所有面板 Profile")
     with page.expect_response(lambda response: response.url.endswith("/api/v1/releases")) as result:

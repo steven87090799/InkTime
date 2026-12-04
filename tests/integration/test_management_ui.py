@@ -135,7 +135,7 @@ def test_primary_management_pages_render(client, app):
 
     rendering = client.get("/rendering").get_data(as_text=True)
     assert 'id="release-action-status"' in rendering
-    assert "inktimeSetStatus('#release-action-status',d.message||'發布失敗'" in rendering
+    assert "確認正式發布" in rendering
     assert "inktimeSetStatus('#release-action-status',d.message||'回滾失敗'" in rendering
 
     providers = client.get("/providers").get_data(as_text=True)
