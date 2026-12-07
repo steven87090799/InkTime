@@ -833,6 +833,16 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
         suites.add("python_application_owner")
         return domains, suites, gates, False
 
+    if path in {
+        "benchmarks/golden/manifest.schema.json",
+        "scripts/benchmark_models.py",
+        "scripts/performance_100k.py",
+    }:
+        domains.add("benchmark")
+        suites.add("benchmark_contract")
+        gates.add("benchmark")
+        return domains, suites, gates, False
+
     if path.startswith("scripts/"):
         if path.startswith("scripts/ci/"):
             domains.add("ci_config")
@@ -874,11 +884,6 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
             domains.add("runtime")
             suites.add("runtime_scheduler_owner")
             gates.add("runtime_soak")
-            return domains, suites, gates, False
-        if path in {"scripts/benchmark_models.py", "scripts/performance_100k.py"}:
-            domains.add("benchmark")
-            suites.add("benchmark_contract")
-            gates.add("benchmark")
             return domains, suites, gates, False
         if path == "scripts/check_dependency_policy.py":
             domains.add("dev_dependencies")

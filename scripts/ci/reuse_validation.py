@@ -1,4 +1,4 @@
-"""Reuse successful hosted validation only for identical PR title/body edits."""
+"""Reuse identical successful hosted validation for PR title/body edits and review readiness."""
 
 from __future__ import annotations
 
@@ -19,10 +19,15 @@ EVIDENCE_FIELDS = (
 LIMIT = 2 * 1024 * 1024
 
 
-def metadata_only(event: dict, event_name: str) -> bool:
+def can_reuse_validation(event: dict, event_name: str) -> bool:
+    if event_name != "pull_request":
+        return False
+    action = event.get("action")
+    if action == "ready_for_review":
+        return True
     changes = event.get("changes")
     return (
-        event_name == "pull_request" and event.get("action") == "edited"
+        action == "edited"
         and isinstance(changes, dict) and bool(changes)
         and set(changes) <= {"title", "body"}
     )
@@ -72,7 +77,7 @@ def api(path: str, *, archive: bool = False):
 def find_evidence(plan: dict, workflow: str, prefix: str) -> dict | None:
     repository = os.environ["GITHUB_REPOSITORY"]
     query = urllib.parse.urlencode({
-        "event": "pull_request", "head_sha": plan["source_head_sha"], "per_page": 30,
+        "event": "pull_request", "head_sha": plan["source_head_sha"], "status": "success", "per_page": 5,
     })
     runs = api(f"/repos/{repository}/actions/workflows/{workflow}/runs?{query}")
     for run in runs["workflow_runs"][:5]:
@@ -100,7 +105,7 @@ def find_evidence(plan: dict, workflow: str, prefix: str) -> dict | None:
 def main() -> int:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     reused = None
-    if metadata_only(event, os.environ["GITHUB_EVENT_NAME"]):
+    if can_reuse_validation(event, os.environ["GITHUB_EVENT_NAME"]):
         try:
             reused = find_evidence(
                 json.loads(os.environ["PLAN_JSON"]), os.environ["VALIDATION_WORKFLOW"],
@@ -113,8 +118,9 @@ def main() -> int:
         output.write(f"reused_run_id={reused['run_id'] if reused else ''}\n")
     if reused:
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            trigger = "Ready for review" if event["action"] == "ready_for_review" else "Title/body edit"
             summary.write(
-                f"\nTitle/body edit: reused [successful run {reused['run_id']}]({reused['url']}) "
+                f"\n{trigger}: reused [successful run {reused['run_id']}]({reused['url']}) "
                 "with identical source, base, merge checkout and selected validation plan.\n"
             )
     return 0
