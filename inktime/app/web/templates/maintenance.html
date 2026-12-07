@@ -15,7 +15,7 @@
   <h2>虛擬墨水屏快速測試</h2>
   <p>將 JPG、PNG、WebP 或 HEIC 等照片放入投放資料夾，再按一次按鈕。本機掃描後，依目前顯示設定建立 480×800 的瀏覽器測試畫面。不呼叫模型，也不更新正式版本或實體相框。</p>
   <dl>
-    <dt>目前照片路徑</dt><dd><code>{{ photo_dir }}</code></dd>
+    <dt>目前照片路徑</dt><dd><code class="maintenance-photo-path">{{ photo_dir }}</code></dd>
     <dt>接收端</dt><dd><a href="/virtual-display" target="_blank" rel="noopener">查看目前的正式版本（唯讀）</a></dd>
   </dl>
   {% if g.user.role == 'administrator' %}<button class="primary" id="publish-virtual" data-help="建立一個背景工作：掃描投放資料夾並建立本次專屬的瀏覽器測試畫面；不呼叫 AI 模型或更新正式版本。">掃描並送到虛擬墨水屏</button>{% endif %}

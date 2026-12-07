@@ -440,6 +440,13 @@ int main() {
   assert(!validStoredOfflineRetryEpoch(1001, 1001, 1001));
   assert(!validStoredOfflineRetryEpoch(1000, 1002, 1002));
   assert(!validStoredOfflineRetryEpoch(1000, 1900, 1001));
+  const auto dailyRetry = buildOfflineRetryPlan(7 * 3600, 0, 7 * 3600 + 900, 8 * 3600);
+  assert(!offlineRetryWakeDue(dailyRetry.sleepUntilEpoch - 1, dailyRetry.sleepUntilEpoch, 8 * 3600));
+  assert(offlineRetryWakeDue(dailyRetry.sleepUntilEpoch, dailyRetry.sleepUntilEpoch, 8 * 3600));
+  assert(offlineRetryWakeDue(dailyRetry.sleepUntilEpoch + 20, dailyRetry.sleepUntilEpoch, 8 * 3600));
+  assert(!offlineRetryWakeDue(dailyRetry.sleepUntilEpoch + kOfflineRetryFirstSeconds, dailyRetry.sleepUntilEpoch, 0));
+  assert(!offlineRetryWakeDue(8 * 3600, 8 * 3600 - 1, 8 * 3600));
+  assert(!offlineRetryWakeDue(7 * 3600, 0, 0));
   assert(buildOfflineRetryPlan(1000, 0, 0, 1002).sleepUntilEpoch == 1001U);
   assert(buildOfflineRetryPlan(1000, 2, 0, 1060).sleepUntilEpoch == 1059U);
   assert(buildOfflineRetryPlan(1000, 2, 0, 1061).sleepUntilEpoch == 1001U);

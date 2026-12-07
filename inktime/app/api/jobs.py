@@ -339,6 +339,13 @@ def _job_status_view(job) -> dict:
         "cancelled": "工作已取消；尚未處理的照片不會送出。",
         "budget_exceeded": "工作已由成本安全規則暫停，尚未完成的照片仍保留在 Queue。",
     }.get(status, "工作狀態已更新。")
+    if job["kind"] == "scan":
+        summary = {
+            "running": "Worker 正在掃描照片。掃描結束後會顯示檔案統計。",
+            "completed": "掃描已結束。請查看下方成功、略過與失敗的檔案統計。",
+            "failed": "掃描工作無法完成。請查看此工作的事件紀錄。",
+            "cancelled": "掃描工作已取消。",
+        }.get(status, summary)
     action_url = None
     action_label = None
     blocker_code = None
@@ -546,6 +553,16 @@ def jobs_page():
     )
 
 
+def _first_item_result(items):
+    raw = items[0]["result_json"] if items else None
+    if not raw:
+        return None
+    try:
+        return json.loads(str(raw))
+    except json.JSONDecodeError:
+        return None
+
+
 @bp.get("/jobs/<job_id>")
 @login_required
 def job_detail(job_id: str):
@@ -564,6 +581,7 @@ def job_detail(job_id: str):
         "job_detail.html",
         job=job,
         items=items,
+        scan_result=_first_item_result(items) if job["kind"] == "scan" else None,
         job_view=_job_status_view(job),
         job_status_labels=JOB_STATUS_LABELS,
         available_actions=_available_job_actions(job),
@@ -796,15 +814,8 @@ def job_status(job_id: str):
         offset=(page - 1) * JOB_ITEM_PAGE_SIZE,
     )
     view = _job_status_view(job)
-    result = None
-    error_code = None
-    if items:
-        error_code = items[0]["error_code"]
-        if items[0]["result_json"]:
-            try:
-                result = json.loads(str(items[0]["result_json"]))
-            except json.JSONDecodeError:
-                result = None
+    result = _first_item_result(items)
+    error_code = items[0]["error_code"] if items else None
     response = {
         "id": str(job["id"]),
         "kind": str(job["kind"]),

@@ -412,9 +412,9 @@ class DeviceRepository:
                 if current is None:
                     raise KeyError(device_id)
                 if expected_config_version is not None and int(current["config_version"]) != expected_config_version:
-                    raise ValueError("DEVICE-008 設定已被其他管理員修改，請重新載入")
+                    raise ValueError("DEVICE-CONFIG-CONFLICT 設定已被其他操作修改，請重新載入")
                 if expected_updated_at is not None and current["updated_at"] != expected_updated_at:
-                    raise ValueError("DEVICE-008 設定已更新，請重新載入")
+                    raise ValueError("DEVICE-CONFIG-CONFLICT 設定已更新，請重新載入")
                 selected_orientation = (
                     current["frame_orientation"] if frame_orientation is _UNSET else frame_orientation
                 )

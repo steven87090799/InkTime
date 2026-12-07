@@ -504,7 +504,11 @@ def schedules_page():
         "ai_schedule": "只安排既有 AI 工作入口，不改變分析內容與 Schema。",
         "cache_cleanup": "只處理縮圖快取，不會刪除原始照片、正式 Release 或目前使用的 Release。",
     }
-    return render_template("schedules.html", tasks=tasks, labels=labels)
+    devices = current_app.extensions["inktime_device_repository"].list() if g.user["role"] == "administrator" else []
+    return render_template(
+        "schedules.html", tasks=tasks, labels=labels,
+        device_names={str(device["id"]): str(device["name"]) for device in devices},
+    )
 
 
 @bp.get("/api/v1/schedules")

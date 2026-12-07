@@ -2830,6 +2830,11 @@ MIGRATIONS = (
             "untracked_usd REAL NOT NULL CHECK(untracked_usd BETWEEN 0 AND 40),PRIMARY KEY(account,cycle_start))",
         ),
     ),
+    Migration(
+        83,
+        "停用 Shadow 尚未支援的預覽產出",
+        ("UPDATE shadow_config SET generate_preview=0 WHERE generate_preview<>0",),
+    ),
 )
 
 

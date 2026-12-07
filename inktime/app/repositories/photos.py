@@ -2151,15 +2151,16 @@ class PhotoRepository:
         self,
         photo_id: str,
         *,
-        favorite: bool,
+        favorite: bool | None,
         captured_at: str | None,
-        types: list[str],
-        side_caption: str,
+        types: list[str] | None,
+        side_caption: str | None,
         changed_by: str,
+        update_capture_date: bool = True,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         normalized_captured_at = None
-        if captured_at:
+        if update_capture_date and captured_at:
             parsed = parse_photo_datetime(captured_at)
             if parsed is None:
                 raise ValueError("IMG-004 拍攝日期格式不合法")
@@ -2167,27 +2168,21 @@ class PhotoRepository:
         captured_date, month_day, date_status = materialized_capture_fields(
             normalized_captured_at, warn=False
         )
-        changes = {
-            "favorite": favorite,
-            "captured_at": normalized_captured_at,
-            "types": types,
-            "side_caption": side_caption,
-        }
+        changes: dict[str, Any] = {}
+        if favorite is not None:
+            changes["favorite"] = favorite
+        if update_capture_date:
+            changes["captured_at"] = normalized_captured_at
+        if types is not None:
+            changes["types"] = types
+        if side_caption is not None:
+            changes["side_caption"] = side_caption
         with self.database.session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 cursor = connection.execute(
-                    "UPDATE photos SET favorite=?,captured_at=?,captured_date=?,"
-                    "captured_month_day=?,capture_date_status=?,updated_at=? WHERE id=?",
-                    (
-                        int(favorite),
-                        normalized_captured_at,
-                        captured_date,
-                        month_day,
-                        date_status,
-                        now,
-                        photo_id,
-                    ),
+                    "UPDATE photos SET favorite=COALESCE(?,favorite),updated_at=? WHERE id=?",
+                    (int(favorite) if favorite is not None else None, now, photo_id),
                 )
                 if cursor.rowcount != 1:
                     raise KeyError(photo_id)
@@ -2195,21 +2190,28 @@ class PhotoRepository:
                     f"SELECT id FROM photo_analysis WHERE photo_id=? ORDER BY {preferred_analysis_order_sql()} LIMIT 1",
                     (photo_id,),
                 ).fetchone()
-                if latest is None and (types or side_caption.strip()):
+                if latest is None and (types or (side_caption or "").strip()):
                     raise ValueError("IMG-004 此照片尚無分析紀錄，無法保存人工分類與短句；請先完成分析")
-                content = connection.execute("SELECT sha256 FROM photos WHERE id=?", (photo_id,)).fetchone()
-                connection.execute(
-                    "INSERT INTO photo_manual_dates(photo_id,content_sha256,captured_at,updated_at) VALUES (?,?,?,?) "
-                    "ON CONFLICT(photo_id) DO UPDATE SET content_sha256=excluded.content_sha256,"
-                    "captured_at=excluded.captured_at,updated_at=excluded.updated_at",
-                    (photo_id, str(content[0] or ""), normalized_captured_at, now),
-                )
-                if latest:
+                if update_capture_date:
                     connection.execute(
-                        "UPDATE photo_analysis SET types_json=?,side_caption=? WHERE id=?",
-                        (json.dumps(types, ensure_ascii=False), side_caption, latest["id"]),
+                        "UPDATE photos SET captured_at=?,captured_date=?,captured_month_day=?,capture_date_status=? WHERE id=?",
+                        (normalized_captured_at, captured_date, month_day, date_status, photo_id),
                     )
-                    self._refresh_favorite_ranking(connection, photo_id)
+                    connection.execute(
+                        "INSERT INTO photo_manual_dates(photo_id,content_sha256,captured_at,updated_at) "
+                        "SELECT id,COALESCE(sha256,''),?,? FROM photos WHERE id=? "
+                        "ON CONFLICT(photo_id) DO UPDATE SET content_sha256=excluded.content_sha256,"
+                        "captured_at=excluded.captured_at,updated_at=excluded.updated_at",
+                        (normalized_captured_at, now, photo_id),
+                    )
+                if latest:
+                    if types is not None or side_caption is not None:
+                        connection.execute(
+                            "UPDATE photo_analysis SET types_json=COALESCE(?,types_json),side_caption=COALESCE(?,side_caption) WHERE id=?",
+                            (json.dumps(types, ensure_ascii=False) if types is not None else None, side_caption, latest["id"]),
+                        )
+                    if favorite is not None:
+                        self._refresh_favorite_ranking(connection, photo_id)
                 library = connection.execute(
                     "SELECT library_id FROM photos WHERE id=?", (photo_id,)
                 ).fetchone()

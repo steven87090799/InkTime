@@ -336,11 +336,11 @@ def test_job_detail_live_status_exposes_items_and_only_valid_actions(client, app
     page = client.get(f"/jobs/{job_id}")
     body = page.get_data(as_text=True)
     assert page.status_code == 200
-    assert 'id="job-items"' in body
+    assert 'id="scan-results"' in body
     assert "狀態每 3 秒自動更新" in body
     assert 'id="job-status-summary"' in body
     assert 'id="job-progress"' in body
-    assert item_id in body
+    assert 'data-action="retry-failed-current"' not in body
     assert 'data-action="start"' in body
     assert 'data-action="pause" disabled' in body
 
@@ -362,6 +362,27 @@ def test_job_detail_live_status_exposes_items_and_only_valid_actions(client, app
             "explanation_tone": "neutral",
         }
     ]
+
+
+def test_scan_detail_distinguishes_files_from_single_worker_item(client, app):
+    administrator_id = create_admin(app)
+    login(client)
+    repository = app.extensions["inktime_job_repository"]
+    job_id = repository.create_maintenance(kind="scan", name="掃描檔案統計", settings={}, created_by=administrator_id)
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE job_items SET status='running' WHERE job_id=?", (job_id,))
+    item_id = str(repository.list_items(job_id)[0]["id"])
+    assert repository.complete_item(job_id, item_id, {
+        "scan_id": "scan-fixture", "processed": 205, "new": 205, "skipped": 2,
+        "failed": 1, "excluded_videos": 1, "unsupported_raw": 0, "unsupported_images": 0,
+    })
+    page = client.get(f"/jobs/{job_id}")
+    assert page.status_code == 200
+    body = page.get_data(as_text=True)
+    assert 'id="scan-processed">205</dd>' in body
+    assert 'id="scan-failed">1</dd>' in body
+    assert 'href="/api/v1/scans/scan-fixture"' in body
+    assert "改用目前模型重試失敗照片" not in body
 
 
 def test_job_detail_paginates_all_photo_items_without_polling_back_to_page_one(client, app):
@@ -934,6 +955,8 @@ def test_device_energy_dashboard_uses_automatic_telemetry_only(client, app):
     assert page.status_code == 200
     assert "裝置能源儀表板" in body
     assert "82.0%" in body
+    management = client.get("/devices").get_data(as_text=True)
+    assert 'class="device-battery">電量 82%（估算）' in management
     assert "25.0 秒" in body
     assert "61.0 秒" in body
     assert "能源模型參數" not in body
@@ -1814,3 +1837,17 @@ def test_manual_caption_without_analysis_is_rejected_atomically(client, app):
     with app.extensions["inktime_database"].session() as connection:
         assert connection.execute("SELECT favorite FROM photos WHERE id=?", (photo_id,)).fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM photo_manual_dates WHERE photo_id=?", (photo_id,)).fetchone()[0] == 0
+
+
+def test_unanalyzed_photo_accepts_favorite_and_date_independently(client, app):
+    create_admin(app)
+    login(client)
+    photo_id = add_photos(app, 1)[0]
+    url = f"/api/v1/photos/{photo_id}"
+    headers = {"X-CSRF-Token": csrf(client)}
+    assert client.patch(url, json={"captured_at": "2026-07-17T10:00:00"}, headers=headers).status_code == 200
+    assert client.patch(url, json={"favorite": True}, headers=headers).status_code == 200
+    with app.extensions["inktime_database"].session() as connection:
+        row = connection.execute("SELECT favorite,captured_at FROM photos WHERE id=?", (photo_id,)).fetchone()
+        assert tuple(row) == (1, "2026-07-17T10:00:00")
+        assert connection.execute("SELECT COUNT(*) FROM photo_analysis WHERE photo_id=?", (photo_id,)).fetchone()[0] == 0

@@ -106,7 +106,7 @@ bool deviceAuthInvalid = false;
 inktime::ContentNotice pendingContentNotice = inktime::ContentNotice::None;
 struct { uint32_t epd_transfer_ms = 0; } runtimeTelemetry;
 uint32_t lastRefreshDurationMs = 0;
-static void stopNetworkBeforeDisplay() {}
+static void stopNetworkBeforeDisplay(Config*) {}
 unsigned nvsWrites = 0;
 void recordNvsWrite() { ++nvsWrites; }
 void heap_caps_free(void* pointer) { std::free(pointer); }

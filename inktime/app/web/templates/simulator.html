@@ -97,7 +97,7 @@
       <div><span>實機資料量</span><strong id="meta-bytes">—</strong></div>
       <div><span>新／舊渲染時間</span><strong id="meta-time">—</strong></div>
       <div><span>Preset／抖動</span><strong id="meta-renderer">—</strong></div>
-      <a class="secondary" id="download-result" download="inktime-six-color-preview.png">下載新算法預覽</a>
+      <a class="secondary" id="download-result" download="inktime-six-color-preview.png" hidden>下載新算法預覽</a>
     </div>
     <div class="palette-statistics" id="palette-statistics" hidden>
       <h2>Palette 使用比例與每色像素數</h2>
@@ -135,6 +135,7 @@
   const compareButton = document.getElementById('compare-button');
   const profile = document.getElementById('profile');
   const preset = document.getElementById('preset');
+  const downloadResult = document.getElementById('download-result');
   const fit = document.getElementById('fit');
   const caption = document.getElementById('simulator-caption');
   const fontReference = document.getElementById('simulator-font-reference');
@@ -159,6 +160,8 @@
     }
     document.getElementById('simulator-meta').hidden = true;
     document.getElementById('palette-statistics').hidden = true;
+    downloadResult.removeAttribute('href');
+    downloadResult.hidden = true;
     document.getElementById('save-preset')?.setAttribute('disabled','disabled');
     document.getElementById('send-test')?.setAttribute('disabled','disabled');
     lastResult = null;
@@ -319,7 +322,9 @@
       lastResult=body;
       lastResultRevision=revision;
       for(const key of ['original','legacy','new']) { const image=document.getElementById(`${key}-image`); image.src=body[key]; image.hidden=false; document.getElementById(`${key}-empty`).hidden=true; }
-      document.getElementById('simulator-meta').hidden=false; document.getElementById('meta-source').textContent=`${currentSource.kind==='generated_default_sample'?'內建預設樣本':'使用者上傳'}／${body.source_size}`; document.getElementById('meta-bytes').textContent=`${body.payload_bytes.toLocaleString()} bytes`; document.getElementById('meta-time').textContent=`${body.render_ms} / ${body.legacy_render_ms} ms`; document.getElementById('meta-renderer').textContent=`${body.preset}／${body.dither}`; document.getElementById('download-result').href=body.new;
+      document.getElementById('simulator-meta').hidden=false; document.getElementById('meta-source').textContent=`${currentSource.kind==='generated_default_sample'?'內建預設樣本':'使用者上傳'}／${body.source_size}`; document.getElementById('meta-bytes').textContent=`${body.payload_bytes.toLocaleString()} bytes`; document.getElementById('meta-time').textContent=`${body.render_ms} / ${body.legacy_render_ms} ms`; document.getElementById('meta-renderer').textContent=`${body.preset}／${body.dither}`;
+      downloadResult.href=body.new;
+      downloadResult.hidden=false;
       const rows=document.getElementById('palette-stat-body'); rows.replaceChildren(...body.palette.map(item=>{const row=document.createElement('tr');const color=document.createElement('td');const swatch=document.createElement('i');swatch.style.backgroundColor=`rgb(${item.rgb.join(',')})`;color.append(swatch,document.createTextNode(item.name));const pixels=document.createElement('td');pixels.textContent=item.pixels.toLocaleString();const ratio=document.createElement('td');ratio.textContent=`${(item.ratio*100).toFixed(2)}%`;row.append(color,pixels,ratio);return row;})); document.getElementById('palette-statistics').hidden=false;
       document.getElementById('save-preset')?.removeAttribute('disabled'); document.getElementById('send-test')?.removeAttribute('disabled'); setStatus('A/B 預覽完成；下載檔為 Server 新算法結果。','success');
     } catch(error) {
@@ -336,7 +341,17 @@
   }
   async function savePreset() {
     const label=await window.inktimeConfirm('請輸入自訂 Preset 名稱。',{title:'儲存自訂 Preset',input:true,inputLabel:'Preset 名稱',defaultValue:'六色照片自訂'}); if(!label?.trim()) return;
-    const source=customPresets[preset.value]?.source_preset || preset.value; const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,source_preset:source,options:options(),palette:palette()})}); const body=await window.inktimeDecodeJson(response); if(!response.ok){setStatus(body.message||'儲存失敗','error');return;} setStatus(`已建立自訂副本：${body.label}`,'success');
+    const source=customPresets[preset.value]?.source_preset || preset.value;
+    try {
+      const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,source_preset:source,options:options(),palette:palette()})});
+      const body=await window.inktimeDecodeJson(response);
+      if(!response.ok) throw Error(body.message||'儲存失敗');
+      customPresets[body.id]=body;
+      preset.add(new Option(`${body.label}（自訂）`,body.id));
+      setStatus(`已建立自訂副本：${body.label}`,'success');
+    } catch(error) {
+      setStatus(error.message||'無法儲存自訂 Preset，請重試。','error');
+    }
   }
   async function sendStockTest() {
     if (!ensureCurrentPreview()) return;

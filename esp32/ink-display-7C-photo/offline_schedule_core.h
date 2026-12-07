@@ -303,6 +303,15 @@ inline bool validStoredOfflineRetryEpoch(
         && static_cast<uint64_t>(retryEpoch) - nowEpoch == 1U);
 }
 
+// A scheduled timer can wake slightly late. A missed retry that has fallen
+// out of its first retry interval or reached the next formal slot is stale.
+inline bool offlineRetryWakeDue(uint64_t nowEpoch, int64_t retryEpoch, int64_t nextSlotEpoch) {
+  if (retryEpoch <= 0 || nextSlotEpoch < 0) return false;
+  const uint64_t retry = static_cast<uint64_t>(retryEpoch);
+  return retry <= nowEpoch && nowEpoch - retry < kOfflineRetryFirstSeconds
+    && (nextSlotEpoch == 0 || nowEpoch < static_cast<uint64_t>(nextSlotEpoch));
+}
+
 struct OfflineRetryPlan {
   uint64_t sleepUntilEpoch;
   uint8_t nextAttempt;

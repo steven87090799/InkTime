@@ -492,10 +492,10 @@ def test_explicit_recovery_precedes_normal_display_network_shutdown():
 
     recovery_call = setup.index("runUsbServiceMode(explicitRecoveryRequested);")
     download = setup.index("downloadDailyPhotoBin(g_cfg)")
-    display_shutdown = setup.index("stopNetworkBeforeDisplay();")
+    display_shutdown = setup.index("stopNetworkBeforeDisplay(&g_cfg);")
     assert recovery_call < download < display_shutdown
     assert "runUsbServiceMode(" not in setup[download:]
-    assert "stopNetworkBeforeDisplay();" in setup[download:]
+    assert "stopNetworkBeforeDisplay(&g_cfg);" in setup[download:]
 
     local_key = _between(
         setup,
@@ -577,6 +577,8 @@ def test_existing_offline_timer_prefetch_and_key_actions_remain_routed():
         'g_cfg.button_wake_action == "local_next"',
         "runOfflineLocalCycle(true);",
         "const bool timerWake = wakeCause == ESP_SLEEP_WAKEUP_TIMER;",
+        "inktime::offlineRetryWakeDue",
+        "scheduleOfflineRecovery(rtcEpoch);",
         "offlinePrefetchWake(g_cfg, rtcEpoch)",
         "photoPainter.forceNetworkRefresh()",
     ):

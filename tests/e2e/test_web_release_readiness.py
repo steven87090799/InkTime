@@ -1,6 +1,7 @@
 """Browser regressions for queued simulator input and explicit publication."""
 from __future__ import annotations
 
+import json
 import os
 from threading import Thread
 
@@ -102,9 +103,67 @@ def test_simulator_drains_accepted_work_and_eventually_renders_latest_input(rele
     state["capacity"] = True
     expect(page.locator("#simulator-status")).to_contain_text("A/B 預覽完成", timeout=10000)
     expect(page.locator("#new-image")).to_have_attribute("src", "/fixture-preview.svg?source=latest")
+    download = page.locator("#download-result")
+    expect(download).to_have_attribute("href", "/fixture-preview.svg?source=latest")
     assert len(state["accepted"]) == 2
     assert b'filename="latest.png"' in state["accepted"][-1]
     assert ('name="preset"\r\n\r\n' + latest_preset + "\r\n").encode() in state["accepted"][-1]
+    page.locator("#save-preset").click()
+    dialog = page.get_by_role("dialog", name="儲存自訂 Preset")
+    dialog.locator("#inktime-confirm-input").fill("驗收 Preset")
+    dialog.get_by_role("button", name="確認", exact=True).click()
+    expect(preset.locator("option").filter(has_text="驗收 Preset（自訂）")).to_have_count(1)
+    state["capacity"] = False
+    page.locator("#photo-input").set_input_files(
+        {"name": "next.png", "mimeType": "image/png", "buffer": fixture_png}
+    )
+    expect(download).to_be_hidden()
+    assert download.get_attribute("href") is None
+
+
+def test_playlist_preview_identifies_current_device_after_connection_failure(app, release_console):
+    page, base = release_console
+    expect = playwright_api.expect
+    devices = app.extensions["inktime_device_repository"]
+    first, _ = devices.create("客廳相框")
+    second, _ = devices.create("書房相框")
+    counter = 0
+
+    def preview(route):
+        nonlocal counter
+        counter += 1
+        if route.request.post_data_json["device_id"] == first:
+            route.fulfill(json={"outcome": "not_prepared", "message": "尚未準備第一台的清單"})
+        else:
+            assert route.request.post_data_json["device_id"] == second
+            route.abort()
+
+    page.route("**/api/v1/schedules/display_prepare/preview", preview)
+    page.goto(base + "/schedules")
+    panel = page.locator("#schedule-display_prepare")
+    panel.locator("textarea[name=config]").fill(json.dumps({"device_ids": [first, second]}))
+    dialog = page.get_by_role("dialog", name="選擇 Playlist 裝置")
+    for index, name in ((1, "客廳相框"), (2, "書房相框")):
+        panel.get_by_role("button", name="預覽實際 Playlist").click()
+        expect(dialog).to_contain_text(name)
+        dialog.locator("#inktime-confirm-input").fill(str(index))
+        dialog.get_by_role("button", name="確認", exact=True).click()
+        expect(panel.locator(".test-status")).to_contain_text(name)
+        if index == 1:
+            expect(panel.locator(".test-status")).to_contain_text("尚未準備第一台的清單")
+    expect(panel.locator(".test-status")).to_contain_text("請重試")
+    expect(panel.locator(".test-status")).not_to_contain_text("尚未準備第一台的清單")
+    assert counter == 2
+
+
+def test_photo_path_and_shared_navigation_fit_narrow_screens(app, release_console, monkeypatch):
+    page, base = release_console
+    monkeypatch.setitem(app.config, "INKTIME_PHOTO_DIR", "/photos/" + "long-photo-library-path-" * 10)
+    for width in (320, 390, 768):
+        page.set_viewport_size({"width": width, "height": 850})
+        for route in ("/photos", "/maintenance", "/dashboard"):
+            page.goto(base + route)
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), (width, route)
 
 
 def test_publish_requires_confirmation_and_review_filters_fit_mobile(release_console):
