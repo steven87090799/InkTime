@@ -664,7 +664,7 @@ def test_unused_environment_sensor_sleeps_without_conversions_or_telemetry():
     assert "0x7CA2" not in support
     firmware = FIRMWARE.read_text(encoding="utf-8")
     report = _between(
-        firmware, "void reportDeviceStatus(", "static bool displayPairingCode("
+        firmware, "void reportDeviceStatus(Config &cfg, bool displayUpdated) {", "void initDisplay("
     )
     assert "photoPainter.refreshPowerState();" in report
     assert 'payload["battery_voltage"]' in report

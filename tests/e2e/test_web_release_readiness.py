@@ -127,15 +127,15 @@ def test_playlist_preview_identifies_current_device_after_connection_failure(app
     devices = app.extensions["inktime_device_repository"]
     first, _ = devices.create("客廳相框")
     second, _ = devices.create("書房相框")
-    counter = 0
+    requests = []
 
     def preview(route):
-        nonlocal counter
-        counter += 1
-        if route.request.post_data_json["device_id"] == first:
+        device_id = route.request.post_data_json["device_id"]
+        requests.append(device_id)
+        if device_id == first:
             route.fulfill(json={"outcome": "not_prepared", "message": "尚未準備第一台的清單"})
         else:
-            assert route.request.post_data_json["device_id"] == second
+            assert device_id == second
             route.abort()
 
     page.route("**/api/v1/schedules/display_prepare/preview", preview)
@@ -143,17 +143,18 @@ def test_playlist_preview_identifies_current_device_after_connection_failure(app
     panel = page.locator("#schedule-display_prepare")
     panel.locator("textarea[name=config]").fill(json.dumps({"device_ids": [first, second]}))
     dialog = page.get_by_role("dialog", name="選擇 Playlist 裝置")
-    for index, name in ((1, "客廳相框"), (2, "書房相框")):
+    for choice, name in ((first, "客廳相框"), ("2", "書房相框")):
         panel.get_by_role("button", name="預覽實際 Playlist").click()
         expect(dialog).to_contain_text(name)
-        dialog.locator("#inktime-confirm-input").fill(str(index))
+        dialog.locator("#inktime-confirm-input").fill(choice)
         dialog.get_by_role("button", name="確認", exact=True).click()
+        expect(dialog).to_be_hidden()
         expect(panel.locator(".test-status")).to_contain_text(name)
-        if index == 1:
+        if choice == first:
             expect(panel.locator(".test-status")).to_contain_text("尚未準備第一台的清單")
     expect(panel.locator(".test-status")).to_contain_text("請重試")
     expect(panel.locator(".test-status")).not_to_contain_text("尚未準備第一台的清單")
-    assert counter == 2
+    assert requests == [first, second]
 
 
 def test_photo_path_and_shared_navigation_fit_narrow_screens(app, release_console, monkeypatch):
