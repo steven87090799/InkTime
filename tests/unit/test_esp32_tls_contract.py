@@ -84,9 +84,11 @@ def test_wake_transport_and_queue_ack_batch_keep_safety_and_power_boundaries():
     assert "WiFi.mode(WIFI_OFF);" in firmware
     assert "esp_wifi_stop();" in firmware
     display = firmware[firmware.index('INK_LOG_INFO("display_refresh_started"') :]
-    close_session = display.index("stopNetworkBeforeDisplay();")
+    close_session = display.index("stopNetworkBeforeDisplay(&g_cfg);")
     display_init = display.index("initDisplay(g_cfg);", close_session)
     assert close_session < display_init
+    shutdown = firmware[firmware.index("static void stopNetworkBeforeDisplay(Config *onlineConfig) {"):][:620]
+    assert shutdown.index("reportDeviceStatus(*onlineConfig, false)") < shutdown.index("closeWakeHttpSession();")
 
 
 def test_portal_normalizes_lan_origin_and_keeps_tls_ca_advanced_only():

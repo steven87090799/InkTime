@@ -24,12 +24,12 @@
     <div class="photo-edit-fields">
       <label class="photo-favorite-toggle"><input type="checkbox" name="favorite" {% if photo.favorite %}checked{% endif %}> 標記為最愛</label>
       <label>拍攝時間<input name="captured_at" value="{{ photo.captured_at or '' }}" placeholder="YYYY-MM-DDTHH:MM:SS"></label>
-      <label>電子紙短文案<input name="side_caption" maxlength="120" value="{{ analyses[0].side_caption if analyses else '' }}"></label>
+      {% if analyses %}<label>電子紙短文案<input name="side_caption" maxlength="120" value="{{ analyses[0].side_caption }}"></label>{% endif %}
     </div>
-    <fieldset class="photo-type-picker">
+    {% if analyses %}<fieldset class="photo-type-picker">
       <legend>分類</legend>
       <div>{% for type in allowed_types %}<label><input type="checkbox" name="types" value="{{ type }}" {% if analyses and type in analyses[0].types %}checked{% endif %}><span>{{ type }}</span></label>{% endfor %}</div>
-    </fieldset>
+    </fieldset>{% else %}<p class="muted">完成分析後即可修正分類與短文案。</p>{% endif %}
     <button class="primary">儲存人工修正</button>
   </form>
   <div class="photo-privacy-row">
@@ -186,4 +186,13 @@
   </section>
 </div>
 {% endblock %}
-{% block scripts %}{% if g.user.role == 'administrator' %}<script nonce="{{ csp_nonce }}">const photoStatus=document.createElement('p');photoStatus.setAttribute('aria-live','polite');document.getElementById('photo-edit').after(photoStatus);document.getElementById('photo-edit').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.target);const response=await window.inktimeFetch('/api/v1/photos/{{ photo.id }}',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorite:form.has('favorite'),captured_at:form.get('captured_at'),side_caption:form.get('side_caption'),types:form.getAll('types')})});if(response.ok)location.reload();else window.inktimeSetStatus(photoStatus,(await window.inktimeDecodeJson(response)).message||'更新失敗','error');};document.querySelectorAll('.orientation-set').forEach(b=>b.onclick=async()=>{const r=await window.inktimeFetch('/api/v1/photos/{{ photo.id }}/orientation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({rotation_cw:b.dataset.clear?null:Number(b.dataset.rotation)})});if(r.ok)location.reload();else window.inktimeSetStatus(photoStatus,(await window.inktimeDecodeJson(r)).message||'儲存失敗','error')});const privacyButton=document.getElementById('save-never-upload');if(privacyButton)privacyButton.onclick=async()=>{const r=await window.inktimeFetch('/api/v1/photos/{{ photo.id }}/upload-privacy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({never_upload:document.getElementById('never-upload').checked})});if(r.ok)location.reload();else window.inktimeSetStatus(photoStatus,(await window.inktimeDecodeJson(r)).message||'儲存失敗','error')};</script>{% endif %}{% endblock %}
+{% block scripts %}{% if g.user.role == 'administrator' %}<script nonce="{{ csp_nonce }}">function photoEditPayload(form,values){
+  const payload={favorite:values.has('favorite')};
+  const date=form.elements.namedItem('captured_at');
+  const caption=form.elements.namedItem('side_caption');
+  if(date.value!==date.defaultValue)payload.captured_at=date.value;
+  if(caption&&caption.value!==caption.defaultValue)payload.side_caption=caption.value;
+  if([...form.querySelectorAll('[name="types"]')].some(box=>box.checked!==box.defaultChecked))payload.types=values.getAll('types');
+  return payload;
+}
+const photoStatus=document.createElement('p');photoStatus.setAttribute('aria-live','polite');document.getElementById('photo-edit').after(photoStatus);document.getElementById('photo-edit').onsubmit=async event=>{event.preventDefault();const form=new FormData(event.target);const response=await window.inktimeFetch('/api/v1/photos/{{ photo.id }}',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(photoEditPayload(event.target,form))});if(response.ok)location.reload();else window.inktimeSetStatus(photoStatus,(await window.inktimeDecodeJson(response)).message||'更新失敗','error');};document.querySelectorAll('.orientation-set').forEach(b=>b.onclick=async()=>{const r=await window.inktimeFetch('/api/v1/photos/{{ photo.id }}/orientation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({rotation_cw:b.dataset.clear?null:Number(b.dataset.rotation)})});if(r.ok)location.reload();else window.inktimeSetStatus(photoStatus,(await window.inktimeDecodeJson(r)).message||'儲存失敗','error')});const privacyButton=document.getElementById('save-never-upload');if(privacyButton)privacyButton.onclick=async()=>{const r=await window.inktimeFetch('/api/v1/photos/{{ photo.id }}/upload-privacy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({never_upload:document.getElementById('never-upload').checked})});if(r.ok)location.reload();else window.inktimeSetStatus(photoStatus,(await window.inktimeDecodeJson(r)).message||'儲存失敗','error')};</script>{% endif %}{% endblock %}

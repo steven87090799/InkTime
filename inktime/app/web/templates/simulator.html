@@ -97,7 +97,7 @@
       <div><span>實機資料量</span><strong id="meta-bytes">—</strong></div>
       <div><span>新／舊渲染時間</span><strong id="meta-time">—</strong></div>
       <div><span>Preset／抖動</span><strong id="meta-renderer">—</strong></div>
-      <a class="secondary" id="download-result" download="inktime-six-color-preview.png">下載新算法預覽</a>
+      <a class="secondary" id="download-result" download="inktime-six-color-preview.png" hidden>下載新算法預覽</a>
     </div>
     <div class="palette-statistics" id="palette-statistics" hidden>
       <h2>Palette 使用比例與每色像素數</h2>
@@ -135,6 +135,7 @@
   const compareButton = document.getElementById('compare-button');
   const profile = document.getElementById('profile');
   const preset = document.getElementById('preset');
+  const downloadResult = document.getElementById('download-result');
   const fit = document.getElementById('fit');
   const caption = document.getElementById('simulator-caption');
   const fontReference = document.getElementById('simulator-font-reference');
@@ -159,6 +160,8 @@
     }
     document.getElementById('simulator-meta').hidden = true;
     document.getElementById('palette-statistics').hidden = true;
+    downloadResult.removeAttribute('href');
+    downloadResult.hidden = true;
     document.getElementById('save-preset')?.setAttribute('disabled','disabled');
     document.getElementById('send-test')?.setAttribute('disabled','disabled');
     lastResult = null;
@@ -261,23 +264,40 @@
   }
   function scheduleCompare(event) {
     event?.preventDefault();
-    if (compareTimer) { clearTimeout(compareTimer); compareTimer = null; }
-    if(compareController){compareController.abort();compareController=null;compareRunning=false;}
-    compareRevision += 1;
-    compare();
+    refreshPreviewFromControls();
   }
   function refreshPreviewFromControls(debounce=false) {
-    if (compareTimer) { clearTimeout(compareTimer); compareTimer = null; }
-    if(compareController){compareController.abort();compareController=null;compareRunning=false;}
+    clearTimeout(compareTimer);
+    compareTimer = null;
     compareRevision += 1;
     clearPreviewCards();
     if (!currentSource) return;
-    setStatus('預覽設定已變更；正在重新產生 A/B 預覽…', 'ready');
-    if (debounce) {
+    compareButton.disabled = true;
+    setStatus(compareRunning ? '預覽已更新；目前工作完成後會自動產生最新預覽…' : '正在準備 A/B 預覽…', 'ready');
+    if (debounce === true) {
       compareTimer = window.setTimeout(() => { compareTimer = null; compare(); }, 350);
-      return;
+    } else {
+      compare();
     }
-    compare();
+  }
+  async function submitCompare(data, current, signal) {
+    // An accepted job consumes a server slot even if its browser request is
+    // aborted. Retry only the explicit capacity rejection, not an uncertain POST.
+    const deadline = performance.now() + 90000;
+    for (let attempt=0; current(); attempt+=1) {
+      const response=await window.inktimeFetch('/api/v1/rendering/compare',{method:'POST',body:data,signal});
+      const created=await window.inktimeDecodeJson(response);
+      if (response.ok) return created;
+      if (![429,503].includes(response.status) || created.error_code !== 'RENDER-009') {
+        throw new Error(created.message || 'A/B 預覽失敗');
+      }
+      if (!current()) return null;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error('預覽工作仍已達上限；請查看工作中心，稍後再試。');
+      setStatus('伺服器預覽工作已滿；有空位後會自動重試最新預覽…', 'ready');
+      await abortableDelay(Math.min(remaining, 5000, 1000 * (2 ** attempt)), signal);
+    }
+    return null;
   }
   function ensureCurrentPreview() {
     if (lastResult && lastResultRevision === compareRevision) return true;
@@ -285,29 +305,53 @@
     return false;
   }
   async function compare() {
-    if (!currentSource) return;
-    if(compareController)compareController.abort();
-    const controller=new AbortController();compareController=controller;compareRunning=true;const revision=compareRevision,sourceAtStart=currentSource;
-    compareButton.disabled=true; clearPreviewCards(); setStatus('Server 正在產生原圖、舊算法與新算法…');
+    if (compareRunning || !currentSource) return;
+    const controller=new AbortController();
+    compareController=controller;
+    compareRunning=true;
+    const revision=compareRevision, sourceAtStart=currentSource;
+    const current=()=>revision===compareRevision && sourceAtStart===currentSource && !controller.signal.aborted;
+    setStatus('Server 正在產生原圖、舊算法與新算法…');
     try {
-      const response=await window.inktimeFetchPreview('/api/v1/rendering/compare',{method:'POST',body:formData(),signal:controller.signal}); const created=await window.inktimeDecodeJson(response);
-      if(!response.ok) throw new Error(created.message||'A/B 預覽失敗'); const body=await waitForJob(created,{signal:controller.signal});
-      if(revision!==compareRevision||sourceAtStart!==currentSource)return;
+      const created=await submitCompare(formData(),current,controller.signal);
+      if (!created) return;
+      // Drain accepted work before submitting the latest selection. Never show
+      // this result on screen if the image or its parameters have since changed.
+      const body=await waitForJob(created,{signal:controller.signal});
+      if (!current()) return;
       lastResult=body;
       lastResultRevision=revision;
       for(const key of ['original','legacy','new']) { const image=document.getElementById(`${key}-image`); image.src=body[key]; image.hidden=false; document.getElementById(`${key}-empty`).hidden=true; }
-      document.getElementById('simulator-meta').hidden=false; document.getElementById('meta-source').textContent=`${currentSource.kind==='generated_default_sample'?'內建預設樣本':'使用者上傳'}／${body.source_size}`; document.getElementById('meta-bytes').textContent=`${body.payload_bytes.toLocaleString()} bytes`; document.getElementById('meta-time').textContent=`${body.render_ms} / ${body.legacy_render_ms} ms`; document.getElementById('meta-renderer').textContent=`${body.preset}／${body.dither}`; document.getElementById('download-result').href=body.new;
+      document.getElementById('simulator-meta').hidden=false; document.getElementById('meta-source').textContent=`${currentSource.kind==='generated_default_sample'?'內建預設樣本':'使用者上傳'}／${body.source_size}`; document.getElementById('meta-bytes').textContent=`${body.payload_bytes.toLocaleString()} bytes`; document.getElementById('meta-time').textContent=`${body.render_ms} / ${body.legacy_render_ms} ms`; document.getElementById('meta-renderer').textContent=`${body.preset}／${body.dither}`;
+      downloadResult.href=body.new;
+      downloadResult.hidden=false;
       const rows=document.getElementById('palette-stat-body'); rows.replaceChildren(...body.palette.map(item=>{const row=document.createElement('tr');const color=document.createElement('td');const swatch=document.createElement('i');swatch.style.backgroundColor=`rgb(${item.rgb.join(',')})`;color.append(swatch,document.createTextNode(item.name));const pixels=document.createElement('td');pixels.textContent=item.pixels.toLocaleString();const ratio=document.createElement('td');ratio.textContent=`${(item.ratio*100).toFixed(2)}%`;row.append(color,pixels,ratio);return row;})); document.getElementById('palette-statistics').hidden=false;
       document.getElementById('save-preset')?.removeAttribute('disabled'); document.getElementById('send-test')?.removeAttribute('disabled'); setStatus('A/B 預覽完成；下載檔為 Server 新算法結果。','success');
     } catch(error) {
-      if(error?.name!=='AbortError'&&revision===compareRevision&&sourceAtStart===currentSource)setStatus(error.message||'A/B 預覽失敗','error');
+      if (error?.name !== 'AbortError' && current()) setStatus(error.message || 'A/B 預覽失敗','error');
     } finally {
-      if(compareController===controller){compareController=null;compareRunning=false;compareButton.disabled=!currentSource;}
+      compareController=null;
+      compareRunning=false;
+      if (revision !== compareRevision && !controller.signal.aborted) {
+        if (compareTimer === null) compare();
+      } else {
+        compareButton.disabled=!currentSource;
+      }
     }
   }
   async function savePreset() {
     const label=await window.inktimeConfirm('請輸入自訂 Preset 名稱。',{title:'儲存自訂 Preset',input:true,inputLabel:'Preset 名稱',defaultValue:'六色照片自訂'}); if(!label?.trim()) return;
-    const source=customPresets[preset.value]?.source_preset || preset.value; const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,source_preset:source,options:options(),palette:palette()})}); const body=await window.inktimeDecodeJson(response); if(!response.ok){setStatus(body.message||'儲存失敗','error');return;} setStatus(`已建立自訂副本：${body.label}`,'success');
+    const source=customPresets[preset.value]?.source_preset || preset.value;
+    try {
+      const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,source_preset:source,options:options(),palette:palette()})});
+      const body=await window.inktimeDecodeJson(response);
+      if(!response.ok) throw Error(body.message||'儲存失敗');
+      customPresets[body.id]=body;
+      preset.add(new Option(`${body.label}（自訂）`,body.id));
+      setStatus(`已建立自訂副本：${body.label}`,'success');
+    } catch(error) {
+      setStatus(error.message||'無法儲存自訂 Preset，請重試。','error');
+    }
   }
   async function sendStockTest() {
     if (!ensureCurrentPreview()) return;
@@ -361,7 +405,7 @@
   document.getElementById('copy-palette').addEventListener('click',copyPalette); document.getElementById('reset-palette').addEventListener('click',()=>{paletteMode.value='default';paletteValues.value='';refreshPreviewFromControls();}); document.getElementById('save-preset')?.addEventListener('click',savePreset); document.getElementById('send-test')?.addEventListener('click',sendTest);
   for(const key of ['original','legacy','new']) document.getElementById(`${key}-image`).addEventListener('error',()=>{const image=document.getElementById(`${key}-image`);image.hidden=true;document.getElementById(`${key}-empty`).hidden=false;if(!compareRunning)setStatus(`${key} 預覽讀取失敗，請重新產生。`,'error');});
   zoom.addEventListener('input',()=>{const value=Number(zoom.value);document.getElementById('zoom-output').value=value.toFixed(1);document.querySelectorAll('.zoom-frame img').forEach(image=>image.style.transform=`scale(${value})`);}); document.querySelectorAll('.zoom-frame').forEach(frame=>frame.addEventListener('click',event=>{const rect=frame.getBoundingClientRect();const origin=`${((event.clientX-rect.left)/rect.width)*100}% ${((event.clientY-rect.top)/rect.height)*100}%`;document.querySelectorAll('.zoom-frame img').forEach(image=>image.style.transformOrigin=origin);}));
-  async function initializeSource(){try{setStatus('正在建立內建預設樣本…','ready');const file=await makeDefaultSampleFile();setCurrentSource(file,'generated_default_sample');setStatus('預設樣本已建立；Server 正在產生 A/B 預覽…','ready');scheduleCompare();}catch(error){setStatus(error.message||'無法建立預設樣本','error');}}
+  async function initializeSource(){try{setStatus('正在建立內建預設樣本…','ready');const file=await makeDefaultSampleFile();if(currentSource)return;setCurrentSource(file,'generated_default_sample');setStatus('預設樣本已建立；Server 正在產生 A/B 預覽…','ready');scheduleCompare();}catch(error){if(!currentSource)setStatus(error.message||'無法建立預設樣本','error');}}
   applyPreset(); updatePaletteMeta(); initializeSource();
 })();
 </script>

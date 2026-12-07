@@ -302,7 +302,8 @@ static bool wakeHttpSessionOpen = false;
 static bool networkClosedForDisplay = false;
 
 static void closeWakeHttpSession();
-static void stopNetworkBeforeDisplay();
+void reportDeviceStatus(Config &cfg, bool displayUpdated);
+static void stopNetworkBeforeDisplay(Config *onlineConfig = nullptr);
 
 static void recordNvsWrite() {
   if (runtimeTelemetry.nvs_write_count < UINT32_MAX) ++runtimeTelemetry.nvs_write_count;
@@ -559,6 +560,7 @@ bool currentDisplaySkipped = false;
 bool currentFromQueue = false;
 bool currentPrefetchOnly = false;
 bool enhancedNetworkWakeRequested = false;
+bool enhancedOfflineRetryWakeRequested = false;
 bool currentPayloadIntegrityTrusted = false;
 bool deviceAuthInvalid = false;
 bool offlineDeliveryModeMismatchDetected = false;
@@ -791,16 +793,17 @@ static time_t scheduleOfflineRecovery(
   int64_t storedEpoch = 0;
   int64_t storedNextSlot = 0;
   loadOfflineRetryState(attempt, storedEpoch, storedNextSlot);
-  if (serverRetryEpoch <= 0 && inktime::validOfflineRetryEpoch(
-        static_cast<uint64_t>(nowEpoch), storedEpoch, storedNextSlot)) {
+  // A newly received slot supersedes the stored bound; keep a future
+  // stored bound when reusing this plan without a fresh server response.
+  const int64_t slotBound = nextSlotEpoch > 0
+    ? nextSlotEpoch : (storedNextSlot > nowEpoch ? storedNextSlot : 0);
+  if (serverRetryEpoch <= 0 && inktime::validStoredOfflineRetryEpoch(
+        static_cast<uint64_t>(nowEpoch), storedEpoch, slotBound)) {
     return static_cast<time_t>(storedEpoch);
   }
   const inktime::OfflineRetryPlan plan = inktime::buildOfflineRetryPlan(
-    static_cast<uint64_t>(nowEpoch), attempt, serverRetryEpoch, nextSlotEpoch);
-  saveOfflineRetryState(
-    plan.nextAttempt,
-    static_cast<int64_t>(plan.sleepUntilEpoch),
-    nextSlotEpoch > 0 ? nextSlotEpoch : 0);
+    static_cast<uint64_t>(nowEpoch), attempt, serverRetryEpoch, slotBound);
+  saveOfflineRetryState(plan.nextAttempt, static_cast<int64_t>(plan.sleepUntilEpoch), slotBound);
   return static_cast<time_t>(plan.sleepUntilEpoch);
 }
 #endif
@@ -1020,7 +1023,7 @@ static inktime::ContentNotice storedContentNotice() {
     ? static_cast<inktime::ContentNotice>(kind) : inktime::ContentNotice::None;
 }
 
-static bool displayContentNoticeSafely(const Config &cfg) {
+static bool displayContentNoticeSafely(Config &cfg) {
   const inktime::ContentNotice kind = pendingContentNotice;
   if (kind == inktime::ContentNotice::None || deviceAuthInvalid
       || offlineScheduleTxnBlocked || !photoPainter.hardwareReady()
@@ -1050,10 +1053,12 @@ static bool displayContentNoticeSafely(const Config &cfg) {
     noticeFrame, inktime::kPhotoPainterFrameBytes, kind, rotation) && beginPanelMutation();
   bool displayed = false;
   if (prepared) {
-    stopNetworkBeforeDisplay();
-    displayed = photoPainter.displayFrame(noticeFrame, inktime::kPhotoPainterFrameBytes);
-    lastRefreshDurationMs = photoPainter.lastRefreshDurationMs();
-    runtimeTelemetry.epd_transfer_ms = lastRefreshDurationMs;
+    stopNetworkBeforeDisplay(&cfg);
+    if (!deviceAuthInvalid) {
+      displayed = photoPainter.displayFrame(noticeFrame, inktime::kPhotoPainterFrameBytes);
+      lastRefreshDurationMs = photoPainter.lastRefreshDurationMs();
+      runtimeTelemetry.epd_transfer_ms = lastRefreshDurationMs;
+    }
   }
   heap_caps_free(noticeFrame);
   if (!displayed || !prefs.begin("dashcfg", false)) return false;
@@ -3305,7 +3310,14 @@ static void closeWakeHttpSession() {
   wakeHttpSessionOpen = false;
 }
 
-static void stopNetworkBeforeDisplay() {
+static void stopNetworkBeforeDisplay(Config *onlineConfig) {
+#if INKTIME_PHOTOPAINTER_ENABLED
+  // This is the last authenticated status opportunity before the radio is
+  // shut down. An offline/local-button display passes no configuration.
+  if (onlineConfig != nullptr && !deviceAuthInvalid) reportDeviceStatus(*onlineConfig, false);
+#else
+  (void)onlineConfig;
+#endif
   closeWakeHttpSession();
   WiFi.disconnect(false, false);
   WiFi.mode(WIFI_OFF);
@@ -4902,9 +4914,9 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
       const time_t retryEpoch = scheduleOfflineRecovery(
         recoveryNow, serverRetryEpoch, nextSlotEpoch);
       lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-NOT-READY";
-      lastDeviceErrorMessage = retryEpoch > recoveryNow
-        ? "伺服器尚未準備今日離線排程；已保存 bounded retry epoch"
-        : "伺服器尚未準備今日離線排程；時間無效，使用 bounded fallback";
+      lastDeviceErrorMessage = targetNext ? "伺服器尚未準備明日離線排程" : "伺服器尚未準備今日離線排程";
+      lastDeviceErrorMessage += retryEpoch > recoveryNow
+        ? "，已保存重試時間" : "，時間無效，使用備援重試";
       return false;
     }
     lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-HTTP";
@@ -6296,7 +6308,9 @@ bool downloadDailyPhotoBin(Config &cfg) {
 #if INKTIME_PHOTOPAINTER_ENABLED
   const bool userButtonWake = photoPainter.wokeFromUserButton();
   const bool timerRequestedNetwork = enhancedNetworkWakeRequested;
+  const bool retryNetworkWake = enhancedOfflineRetryWakeRequested;
   enhancedNetworkWakeRequested = false;
+  enhancedOfflineRetryWakeRequested = false;
   if (offlineScheduleTxnBlocked && cfg.delivery_mode == "inktime_offline_schedule") {
     return failOfflineScheduleTransaction("離線排程 transaction 尚未完成 recovery");
   }
@@ -6332,6 +6346,7 @@ bool downloadDailyPhotoBin(Config &cfg) {
       const bool displayAtThisWake = formalSlotDue;
       currentPrefetchOnly = stageTomorrow || !displayAtThisWake;
       const bool prefetched = downloadOfflineScheduleAndFrames(cfg, stageTomorrow);
+      if (prefetched && stageTomorrow && retryNetworkWake) clearOfflineRetryState();
       if (offlineDeliveryModeMismatchDetected) {
         currentPrefetchOnly = false;
         const bool latest = downloadLatestPhotoBin(cfg);
@@ -6700,7 +6715,7 @@ void sleepUntilNextSchedule(const Config &cfg, bool hasTime, const struct tm &no
         int64_t retryEpoch = 0;
         int64_t retryNextSlot = 0;
         if (loadOfflineRetryState(retryAttempt, retryEpoch, retryNextSlot)
-            && inktime::validOfflineRetryEpoch(
+            && inktime::validStoredOfflineRetryEpoch(
               static_cast<uint64_t>(nowEpoch), retryEpoch, retryNextSlot)) {
           considerWake(static_cast<time_t>(retryEpoch));
         }
@@ -7051,7 +7066,6 @@ static void runOfflineLocalCycle(bool selectNext = false) {
       displayUpdated = drawFromFrameData(g_cfg);
     }
     if (displayUpdated) saveDisplayRecord(g_cfg, true);
-    if (displayUpdated && !selectNext) clearOfflineRetryState();
     if (currentFromQueue) {
       if (displayUpdated) {
         sendQueueEvent(
@@ -7300,7 +7314,17 @@ void setup() {
     applyFixedTimezoneWithoutNtp(g_cfg.tz_offset_minutes);
     struct timeval value = {rtcEpoch, 0};
     settimeofday(&value, nullptr);
-    const bool networkWake = offlinePrefetchWake(g_cfg, rtcEpoch)
+    uint8_t retryAttempt = 0U;
+    int64_t retryEpoch = 0;
+    int64_t retryNextSlot = 0;
+    enhancedOfflineRetryWakeRequested = loadOfflineRetryState(retryAttempt, retryEpoch, retryNextSlot)
+      && inktime::offlineRetryWakeDue(static_cast<uint64_t>(rtcEpoch), retryEpoch, retryNextSlot);
+    if (enhancedOfflineRetryWakeRequested) {
+      // Advance the fallback before connecting so a failed wake cannot reuse
+      // the same deadline. A new server deadline or successful fetch replaces it.
+      scheduleOfflineRecovery(rtcEpoch);
+    }
+    const bool networkWake = enhancedOfflineRetryWakeRequested || offlinePrefetchWake(g_cfg, rtcEpoch)
       || offlineFixedDailySyncDue(g_cfg, rtcEpoch);
     if (!networkWake) {
       runOfflineLocalCycle();
@@ -7457,7 +7481,11 @@ void setup() {
     }
     if (mayDisplay && !currentDisplaySkipped) {
       INK_LOG_INFO("display_refresh_started", "Display refresh started");
-      stopNetworkBeforeDisplay();
+      stopNetworkBeforeDisplay(&g_cfg);
+      if (deviceAuthInvalid) {
+        goDeepSleepSeconds(60U);
+        return;
+      }
       initDisplay(g_cfg);
       displayUpdated = drawFromFrameData(g_cfg);
     }
@@ -7482,7 +7510,7 @@ void setup() {
     }
   }
 #if INKTIME_PHOTOPAINTER_ENABLED
-  if (ok && !offlineScheduleTxnBlocked && !currentPrefetchOnly
+  if (ok && !offlineScheduleTransientFailure && !offlineScheduleTxnBlocked && !currentPrefetchOnly
       && g_cfg.delivery_mode == "inktime_offline_schedule"
       && (displayUpdated || currentDisplaySkipped)) {
     clearOfflineRetryState();

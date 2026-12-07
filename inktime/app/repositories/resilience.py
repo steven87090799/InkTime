@@ -540,7 +540,7 @@ class ResilienceRepository:
 
     def update_shadow_config(self, payload: dict[str, Any], *, user_id: str) -> dict[str, Any]:
         current = self.shadow_config()
-        if json_bool(payload, "generate_preview", default=bool(current["generate_preview"]), error_prefix="SHADOW-001"):
+        if json_bool(payload, "generate_preview", default=False, error_prefix="SHADOW-001"):
             raise ValueError("SHADOW-001 Shadow 預覽產出與清理尚未支援，請將 generate_preview 設為 false")
         percent = json_int(
             payload,
@@ -577,14 +577,7 @@ class ResilienceRepository:
                 maximum=1000,
                 error_prefix="SHADOW-001",
             ),
-            int(
-                json_bool(
-                    payload,
-                    "generate_preview",
-                    default=bool(current["generate_preview"]),
-                    error_prefix="SHADOW-001",
-                )
-            ),
+            0,
             json_int(
                 payload,
                 "preview_retention_days",
