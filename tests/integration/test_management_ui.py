@@ -382,7 +382,7 @@ def test_scan_detail_distinguishes_files_from_single_worker_item(client, app):
     assert 'id="scan-processed">205</dd>' in body
     assert 'id="scan-failed">1</dd>' in body
     assert 'href="/api/v1/scans/scan-fixture"' in body
-    assert "改用目前模型重試失敗照片" not in body
+    assert 'data-action="retry-failed-current"' not in body
 
 
 def test_job_detail_paginates_all_photo_items_without_polling_back_to_page_one(client, app):
