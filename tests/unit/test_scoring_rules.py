@@ -8,6 +8,7 @@ from PIL import Image
 from inktime.app.domain.analysis.scoring import (
     DEFAULT_SCORING_RULES,
     LEGACY_DEFAULT_SCORING_RULES,
+    PREVIOUS_DEFAULT_SCORING_RULES,
     normalize_scoring_rules,
 )
 from inktime.app.providers.openai_compatible import (
@@ -173,7 +174,8 @@ def test_prompt_inspector_matches_wire_without_changing_fixed_schema(tmp_path, k
         provider.close()
 
 
-def test_only_the_exact_legacy_bundled_default_is_compacted():
-    assert normalize_scoring_rules(LEGACY_DEFAULT_SCORING_RULES) == DEFAULT_SCORING_RULES
-    customized = LEGACY_DEFAULT_SCORING_RULES + "\n管理員加上的條件"
+@pytest.mark.parametrize("old_default", [LEGACY_DEFAULT_SCORING_RULES, PREVIOUS_DEFAULT_SCORING_RULES])
+def test_only_exact_bundled_defaults_are_updated(old_default):
+    assert normalize_scoring_rules(old_default) == DEFAULT_SCORING_RULES
+    customized = old_default + "\n管理員加上的條件"
     assert normalize_scoring_rules(customized) == customized

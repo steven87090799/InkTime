@@ -124,9 +124,12 @@ memory 評一般情況下值得回看的程度：人物、互動、活動、日�
 visual 只評構圖、光線、主體突出、色彩明暗、平衡及整體吸引力；女性、男性、孩子、寵物或旅行題材本身不加分。模糊、曝光、解析度與技術品質由本機計算。
 special_level：0 普通；1 稍有特色；2 明確活動、合照、旅行紀錄或難得互動；3 重要典禮、舞台、大型合照或難重現事件；4 極罕見人生里程碑或無法重現的重要紀錄。非常保守使用 3、4，只填 level，不輸出 bonus。
 special_codes 最多 2 個。group_photo 必須整群人為主體、共同面向鏡頭或明顯共同合影；夜市、觀眾、車站及街道人潮不算合照。people_count 只依可見人數。不宣稱照片在使用者照片庫少見，library rarity 由本機判定。"""
-DEFAULT_SCORING_RULES = """memory_score：普通照片約 40～60，使用完整範圍。評一般回看價值，不是私人回憶重要程度；依人物、互動、活動、日常紀錄與故事資訊量判斷。
+PREVIOUS_DEFAULT_SCORING_RULES = """memory_score：普通照片約 40～60，使用完整範圍。評一般回看價值，不是私人回憶重要程度；依人物、互動、活動、日常紀錄與故事資訊量判斷。
 visual_score：普通照片約 40～60。依構圖、光線、主體突出、色彩明暗、平衡及整體吸引力評分；女性、男性、孩子、寵物或旅行題材本身不加分。
 special_level 參考：0 普通；1 稍有特色；2 明確活動、合照、旅行紀錄或難得互動；3 重要典禮、舞台、大型合照或難重現事件；4 極罕見人生里程碑或無法重現的重要紀錄。非常保守使用 3、4。"""
+DEFAULT_SCORING_RULES = """memory_score：看多年後還能從照片回想起什麼。留意可見的互動、動作的時機、日常習慣和交代情境的小物件。有具體而難替代的故事，平凡或不工整的抓拍也可以給高分。線索有限時靠近中間分數，避免猜測私人回憶的重要性。
+visual_score：看主體、光線、色彩明暗、構圖和整體吸引力能否帶出重點。用畫面能傳達的內容評分，技術品質由本機處理。女性、男性、孩子、寵物或旅行題材本身不加分。
+special_level：依畫面證據判斷事件特殊程度。重要典禮或難以重現的事件才用較高級別。同一線索避免與 memory_score 重複加分。相近的照片可以給相近的分數。"""
 DISTINCTIVE_SCORING_RULES = DEFAULT_SCORING_RULES
 
 
@@ -137,6 +140,6 @@ def validate_scoring_rules(value: object) -> str:
 
 
 def normalize_scoring_rules(value: object) -> str:
-    """Replace the old bundled default only; preserve every administrator edit."""
+    """Upgrade bundled defaults while preserving administrator edits."""
     clean = validate_scoring_rules(value)
-    return DEFAULT_SCORING_RULES if clean == LEGACY_DEFAULT_SCORING_RULES else clean
+    return DEFAULT_SCORING_RULES if clean in (LEGACY_DEFAULT_SCORING_RULES, PREVIOUS_DEFAULT_SCORING_RULES) else clean

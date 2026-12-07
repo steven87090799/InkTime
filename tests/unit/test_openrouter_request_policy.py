@@ -398,6 +398,8 @@ def test_responses_only_model_is_rejected_before_image_access(tmp_path, model):
     ("photo-analysis-v5-complete-literary-v2-20261011", "COMPLETE_V5_V2_COMMON_PROMPT"),
     ("photo-analysis-v5-complete-literary-v2-20261011-caption-abc123", "COMPLETE_V5_V2_COMMON_PROMPT"),
     ("photo-analysis-v6-literary20-landmarks-20261026-caption-abc123", "LITERARY_V6_COMMON_PROMPT"),
+    ("photo-analysis-v6-observation-landmarks-20261125", "PREVIOUS_OBSERVATION_V6_COMMON_PROMPT"),
+    ("photo-analysis-v6-observation-landmarks-20261125-caption-abc123", "PREVIOUS_OBSERVATION_V6_COMMON_PROMPT"),
     (None, "COMMON_PROMPT"),
 ])
 def test_frozen_prompt_version_matches_actual_wire_contract(tmp_path, version, contract_name):
@@ -411,14 +413,31 @@ def test_frozen_prompt_version_matches_actual_wire_contract(tmp_path, version, c
 
 
 def test_complete_prompt_retains_original_contract_and_bounds_output():
-    from inktime.app.providers.openai_compatible import COMMON_PROMPT, LEGACY_V5_COMMON_PROMPT
+    from inktime.app.domain.analysis.captions import PREVIOUS_OBSERVATION_PROMPT_VERSION
+    from inktime.app.providers.openai_compatible import (
+        COMMON_PROMPT,
+        LEGACY_V5_COMMON_PROMPT,
+        analysis_response_format,
+        analysis_system_prompt,
+    )
     from inktime.app.services.analysis import PROMPT_VERSION
 
     assert "8～16 字" in LEGACY_V5_COMMON_PROMPT
-    assert PROMPT_VERSION == "photo-analysis-v6-observation-landmarks-20261125"
+    assert PROMPT_VERSION == "photo-analysis-v6-observation-story-landmarks-20261207"
     assert "生活觀察" in COMMON_PROMPT
     assert "不須加總" in COMMON_PROMPT
     assert "保留所有必填欄位" in COMMON_PROMPT
+    controls = {"side_caption_max_chars": 16}
+    new_prompt = analysis_system_prompt("", controls, prompt_version=PROMPT_VERSION)
+    assert "不超過 16 字" in new_prompt
+    assert "帶點幽默" in new_prompt
+    assert "帶點幽默" not in analysis_system_prompt("", controls, prompt_version=PREVIOUS_OBSERVATION_PROMPT_VERSION)
+    old_format, new_format = (
+        analysis_response_format("openai", "single", supports_json_schema=True,
+                                 caption_controls=controls, prompt_version=version)
+        for version in (PREVIOUS_OBSERVATION_PROMPT_VERSION, PROMPT_VERSION)
+    )
+    assert old_format == new_format
 
 
 @pytest.mark.parametrize("structured", [True, False])

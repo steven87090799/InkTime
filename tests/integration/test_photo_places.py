@@ -54,7 +54,7 @@ def test_place_is_bound_to_content_and_exact_coordinates(app, tmp_path):
     assert repository.cached(photo["gps_lat"], photo["gps_lon"], provider="geoapify", language="zh").landmark == ""
 
 
-def test_frame_plan_uses_landmark_and_preserves_capture_date_and_details_address(app, client, tmp_path):
+def test_frame_plan_uses_gps_before_landmark_and_preserves_date_and_details_address(app, client, tmp_path):
     photo = seed(app, tmp_path)
     repository = PhotoLocationRepository(app.extensions["inktime_database"])
     place = PhotoPlace(full_address="臺北市信義區示例路1號", district="信義區", city="臺北市",
@@ -64,11 +64,11 @@ def test_frame_plan_uses_landmark_and_preserves_capture_date_and_details_address
     repository.save_landmark(photo["id"], photo["sha256"], photo["gps_lat"], photo["gps_lon"],
                              name=place.landmark, confidence=place.landmark_confidence)
     service = app.extensions["inktime_render_service"]
-    assert service.location_name(photo) == "臺北101"
+    assert service.location_name(photo) == "信義區・臺北101"
     plan = service.resolve_render_plan(photo["id"], layout="auto_photo", orientation="landscape")
     assert plan["capture_date_labels"][photo["id"]] == "2024年7月1日"
-    assert plan["photo_footer_parts"][photo["id"]]["location"] == "臺北101"
-    assert plan["photo_footer_lines"][photo["id"]].startswith("臺北101・2024年7月1日")
+    assert plan["photo_footer_parts"][photo["id"]]["location"] == "信義區・臺北101"
+    assert plan["photo_footer_lines"][photo["id"]].startswith("信義區・臺北101・2024年7月1日")
     assert "示例路" not in plan["photo_footer_lines"][photo["id"]]
     repository.save_landmark(photo["id"], photo["sha256"], photo["gps_lat"], photo["gps_lon"],
                              name=place.landmark, confidence=.8)

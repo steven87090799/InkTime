@@ -55,6 +55,7 @@ def test_visual_landmark_without_gps_is_independent_and_uncertainty_falls_back(a
     row = photo(app, 'visible-tower', None, None)
     place = service.save_visual_landmark(row, {'landmark': {'name': '臺北101', 'confidence': 0.98}})
     assert place.display_label == '臺北101'
+    assert app.extensions['inktime_render_service'].location_name(row) == '臺北101'
     assert not place.administrative_label
     assert service.save_visual_landmark(row, {'landmark': {'name': '猜測地標', 'confidence': 'high'}}) is None
     assert service.repository.get(row).landmark == '臺北101'
