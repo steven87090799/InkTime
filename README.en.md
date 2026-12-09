@@ -17,6 +17,7 @@ InkTime scans a read-only photo library, selects suitable memories, renders vers
 | Follow code and data flow | [Architecture](#architecture) and the [detailed Chinese flow diagrams](README.md#完整程式流程圖從啟動照片分析到電子紙顯示) |
 | Maintain an existing deployment | [Updates, backups and retention](#updates-backups-and-retention) |
 | Choose a release or download an installation bundle | [Release selection](#release-selection) and [GitHub Releases](https://github.com/steven87090799/InkTime/releases) |
+| Browse commit history by release | [Online development roadmap in Traditional Chinese](https://steven87090799.github.io/InkTime/) |
 | Edit with a small agent context | [Agent workflow](#agent-workflow) |
 | Connect hardware | [Rendering and devices](#rendering-and-devices) and the board-specific sections below |
 

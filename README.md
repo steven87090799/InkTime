@@ -19,6 +19,7 @@ InkTime 會在本地掃描相簿、擷取 EXIF 與品質特徵，先辨識重複
 | 看懂系統怎麼運作 | [架構](#架構)、[完整流程](#完整程式流程圖從啟動照片分析到電子紙顯示) | [架構責任與流程](docs/architecture/ARCHITECTURE_ZH_TW.md) |
 | 維護既有部署 | [更新與備份](#更新遷移與回滾)、[狀態判讀](#如何確認系統真的完成工作) | [NAS 更新](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md)、[備份還原](docs/operations/BACKUP_RESTORE_ZH_TW.md) |
 | 查版本、下載安裝包 | [選擇版本](#選擇版本) | [版本紀錄](docs/reference/CHANGELOG.md)、[GitHub Releases](https://github.com/steven87090799/InkTime/releases) |
+| 依版本查詢歷史提交 | [線上開發路線圖](https://steven87090799.github.io/InkTime/) | 可搜尋的繁中提交索引，每筆連回原始 SHA |
 | 修改程式且少讀文件 | [AI 修改入口](#ai-修改入口) | [AGENTS.md](AGENTS.md)；已知位置直接處理 |
 
 ## 選擇版本
