@@ -1017,10 +1017,9 @@ static void saveDisplayRecord(const Config &cfg, bool succeeded) {
 #if INKTIME_PHOTOPAINTER_ENABLED
 static inktime::ContentNotice storedContentNotice() {
   if (!prefs.begin("dashcfg", true)) return inktime::ContentNotice::None;
-  const uint8_t kind = prefs.getUChar("content_notice", 0U);
+  const uint8_t marker = prefs.getUChar("content_notice", 0U);
   prefs.end();
-  return kind <= static_cast<uint8_t>(inktime::ContentNotice::NoEligiblePhotos)
-    ? static_cast<inktime::ContentNotice>(kind) : inktime::ContentNotice::None;
+  return inktime::decodeContentNoticeMarker(marker);
 }
 
 static bool displayContentNoticeSafely(Config &cfg) {
@@ -1028,19 +1027,20 @@ static bool displayContentNoticeSafely(Config &cfg) {
   if (kind == inktime::ContentNotice::None || deviceAuthInvalid
       || offlineScheduleTxnBlocked || !photoPainter.hardwareReady()
       || !photoPainter.storageReady()) return false;
+  const StoredDisplayRecord stored = loadDisplayRecord();
+  const bool hasPhoto = stored.valid && stored.succeeded
+    && stored.boardProfile == String(kBoardConfig.name);
+  const inktime::DisplayRotation rotation = (hasPhoto ? stored.rotation == 180 : cfg.rotate180)
+    ? inktime::DisplayRotation::Rotate180 : inktime::DisplayRotation::Rotate0;
+  const uint8_t marker = inktime::encodeContentNoticeMarker(kind, rotation);
   if (!prefs.begin("dashcfg", true)) return false;
-  const bool alreadyShown = prefs.getUChar("content_notice", 0U) == static_cast<uint8_t>(kind)
+  const bool alreadyShown = prefs.getUChar("content_notice", 0U) == marker
     && !prefs.getBool("disp_pending", false);
   prefs.end();
   // E-paper retains this notice during sleep. Repeated shortage polls must not
   // repeatedly refresh the panel or write NVS.
   if (alreadyShown) return false;
 
-  const StoredDisplayRecord stored = loadDisplayRecord();
-  const bool hasPhoto = stored.valid && stored.succeeded
-    && stored.boardProfile == String(kBoardConfig.name);
-  const inktime::DisplayRotation rotation = (hasPhoto ? stored.rotation == 180 : cfg.rotate180)
-    ? inktime::DisplayRotation::Rotate180 : inktime::DisplayRotation::Rotate0;
   uint8_t* noticeFrame = nullptr;
   if (hasPhoto) {
     if (!photoPainter.loadFormalFrame(stored.sha256.c_str(), rotation, &noticeFrame)) return false;
@@ -1064,10 +1064,10 @@ static bool displayContentNoticeSafely(Config &cfg) {
   if (!displayed || !prefs.begin("dashcfg", false)) return false;
   // Keep the original verified photo/GC anchor. Only the separate overlay
   // marker changes; an interrupted refresh retains disp_pending for recovery.
-  const size_t written = prefs.putUChar("content_notice", static_cast<uint8_t>(kind));
+  const size_t written = prefs.putUChar("content_notice", marker);
   if (written > 0U) recordNvsWrite();
   bool verified = written > 0U
-    && prefs.getUChar("content_notice", 0U) == static_cast<uint8_t>(kind);
+    && prefs.getUChar("content_notice", 0U) == marker;
   if (verified) {
     const size_t cleared = prefs.putBool("disp_pending", false);
     if (cleared > 0U) recordNvsWrite();

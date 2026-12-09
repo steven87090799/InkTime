@@ -68,24 +68,47 @@ static void testContentNoticeOverlay() {
   assert(parseContentNotice("no_eligible_photos") == ContentNotice::NoEligiblePhotos);
   assert(parseContentNotice("network_error") == ContentNotice::None);
   assert(parseContentNotice(nullptr) == ContentNotice::None);
-  for (ContentNotice kind : {ContentNotice::EmptyLibrary, ContentNotice::AnalysisRequired,
-                            ContentNotice::NoEligiblePhotos}) {
+  struct NoticeCase {
+    ContentNotice kind;
+    const uint8_t* bitmap;
+  };
+  const NoticeCase cases[] = {
+    {ContentNotice::EmptyLibrary, kContentNoticeEmptyLibrary},
+    {ContentNotice::AnalysisRequired, kContentNoticeAnalysisRequired},
+    {ContentNotice::NoEligiblePhotos, kContentNoticeNoEligiblePhotos},
+  };
+  constexpr uint16_t footerTop = kPhotoPainterHeight - 44U;
+  constexpr uint16_t textTop = footerTop + (44U - kContentNoticeTextHeight) / 2U;
+  constexpr uint16_t textLeft = (kPhotoPainterWidth - kContentNoticeTextWidth) / 2U;
+  for (const NoticeCase& notice : cases) {
     std::vector<uint8_t> normal(kPhotoPainterFrameBytes, 0x33);
     std::vector<uint8_t> rotated(kPhotoPainterFrameBytes, 0x33);
-    assert(overlayContentNotice(normal.data(), normal.size(), kind, DisplayRotation::Rotate0));
-    assert(overlayContentNotice(rotated.data(), rotated.size(), kind, DisplayRotation::Rotate180));
+    assert(overlayContentNotice(normal.data(), normal.size(), notice.kind, DisplayRotation::Rotate0));
+    assert(overlayContentNotice(rotated.data(), rotated.size(), notice.kind, DisplayRotation::Rotate180));
+    // The server rotates a landscape photo clockwise for transport. The
+    // PhotoPainter's default rotation turns it clockwise again, so its native
+    // buffer is upside down relative to the original landscape layout.
     size_t textPixels = 0;
     for (uint16_t y = 0; y < kPhotoPainterHeight; ++y) {
       for (uint16_t x = 0; x < kPhotoPainterWidth; ++x) {
-        const uint8_t pixel = nativePixel(normal, x, y);
-        assert(pixel == nativePixel(rotated, kPhotoPainterWidth - 1 - x, kPhotoPainterHeight - 1 - y));
-        if (y < kPhotoPainterHeight - 44) assert(pixel == 3);  // original photo retained
-        else if (y >= kPhotoPainterHeight - 42 && pixel == 0) ++textPixels;
+        uint8_t expected = 3;  // original photo above the footer
+        if (y >= footerTop) expected = y < footerTop + 2U ? 0U : 1U;
+        if (y >= textTop && y < textTop + kContentNoticeTextHeight
+            && x >= textLeft && x < textLeft + kContentNoticeTextWidth) {
+          const size_t bit = (y - textTop) * kContentNoticeTextWidth + x - textLeft;
+          if (notice.bitmap[bit / 8U] & (0x80U >> (bit % 8U))) {
+            expected = 0U;
+            ++textPixels;
+          }
+        }
+        assert(nativePixel(rotated, x, y) == expected);
+        assert(nativePixel(normal, kPhotoPainterWidth - 1U - x, kPhotoPainterHeight - 1U - y)
+               == expected);
       }
     }
-    assert(textPixels > 100);
+    assert(textPixels > 100U);
     const auto unchanged = normal;
-    assert(!overlayContentNotice(normal.data(), normal.size() - 1, kind, DisplayRotation::Rotate0));
+    assert(!overlayContentNotice(normal.data(), normal.size() - 1, notice.kind, DisplayRotation::Rotate0));
     assert(!overlayContentNotice(normal.data(), normal.size(), ContentNotice::None, DisplayRotation::Rotate0));
     assert(normal == unchanged);
   }

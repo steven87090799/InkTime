@@ -75,6 +75,7 @@ struct Preferences {
 
 struct FakePhotoPainter {
   std::string protectedSha, restoredSha;
+  std::vector<uint8_t> displayedFrame;
   bool refreshFails = false, forceRefresh = false, cacheMissing = false;
   unsigned displays = 0;
   bool hardwareReady() { return true; }
@@ -94,7 +95,12 @@ struct FakePhotoPainter {
     if (*frame) std::memset(*frame, 0x33, inktime::kPhotoPainterFrameBytes);
     return *frame != nullptr;
   }
-  bool displayFrame(uint8_t*, size_t) { ++displays; return !refreshFails; }
+  bool displayFrame(const uint8_t* frame, size_t length) {
+    ++displays;
+    if (refreshFails) return false;
+    displayedFrame.assign(frame, frame + length);
+    return true;
+  }
   const char* lastError() { return "simulated-refresh-failure"; }
   bool forceNetworkRefresh() { return forceRefresh; }
 } photoPainter;
@@ -168,9 +174,12 @@ int main() {
   assert(shouldSkipCurrentDisplay(cfg));
   assert(runFormalFrameGcForWake() && photoPainter.protectedSha == b);
 
-  // A shortage retains the photo anchor and draws only once across wake cycles.
+  // A legacy footer is readable for restoration and refreshed once with the
+  // corrected layout. Later polls retain the photo anchor and skip the refresh.
   const auto lastGoodB = prefs.blobs.at("disp_record");
   pendingContentNotice = inktime::ContentNotice::AnalysisRequired;
+  prefs.numbers["content_notice"] = static_cast<uint8_t>(pendingContentNotice);
+  assert(storedContentNotice() == pendingContentNotice);
   deviceAuthInvalid = true;
   assert(!displayContentNoticeSafely(cfg));
   deviceAuthInvalid = false;
@@ -179,10 +188,14 @@ int main() {
   const auto noticeWrites = nvsWrites;
   assert(prefs.blobs.at("disp_record") == lastGoodB);
   assert(!shouldSkipCurrentDisplay(cfg));
+  cfg.rotate180 = true;
   assert(!displayContentNoticeSafely(cfg));
   assert(photoPainter.displays == noticeDisplays && nvsWrites == noticeWrites);
+  const auto correctedNoticeFrame = photoPainter.displayedFrame;
   assert(restoreLastSuccessfulPhoto());  // power-screen restoration retains the overlay
+  assert(photoPainter.displayedFrame == correctedNoticeFrame);
   assert(storedContentNotice() == inktime::ContentNotice::AnalysisRequired);
+  cfg.rotate180 = false;
   saveDisplayRecord(cfg, true);  // next successful photo removes the notice
   assert(storedContentNotice() == inktime::ContentNotice::None);
   assert(shouldSkipCurrentDisplay(cfg));
@@ -211,5 +224,15 @@ int main() {
   assert(!shouldSkipCurrentDisplay(cfg));
   assert(runFormalFrameGcForWake() && photoPainter.protectedSha == a);
   assert(restoreLastSuccessfulPhoto() && photoPainter.restoredSha == a);
+
+  // With no successful photo, switching rotation must redraw the blank-screen notice.
+  prefs = Preferences{};
+  assert(displayContentNoticeSafely(cfg));
+  const auto blankNoticeFrame = photoPainter.displayedFrame;
+  assert(!displayContentNoticeSafely(cfg));
+  cfg.rotate180 = true;
+  assert(displayContentNoticeSafely(cfg));
+  assert(photoPainter.displayedFrame != blankNoticeFrame);
+  assert(!displayContentNoticeSafely(cfg));
   return 0;
 }
