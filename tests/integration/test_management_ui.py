@@ -965,7 +965,7 @@ def test_scoring_rules_create_a_new_locked_weight_version(client, app):
     login(client)
     page = client.get("/scoring").get_data(as_text=True)
     assert 'textarea name="rules"' in page
-    assert "memory_score：普通照片約 40～60" in page
+    assert "平凡或不工整的抓拍也可以給高分" in page
 
     current = app.extensions["inktime_scoring_repository"].current()
     custom_rules = str(current["rules"]) + "\n- 家庭合照再額外提高回憶價值。"
