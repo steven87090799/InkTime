@@ -4,7 +4,7 @@ name: InkTime CI
   pull_request:
     branches:
       - main
-    # Metadata edits keep required gates, reusing identical successful evidence when available.
+    # Title/body edits and review readiness can reuse identical successful evidence.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
   push:
     branches:

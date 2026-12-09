@@ -222,11 +222,41 @@ let refreshComposition=()=>refreshFrameDemo();
 compositionLayout.onchange=()=>refreshComposition(true);frameOrientation.onchange=()=>refreshComposition(true);frameFitMode.onchange=()=>refreshComposition();refreshFrameDemo();
 document.querySelectorAll('[data-font-preview]').forEach(image=>image.addEventListener('error',()=>{image.hidden=true;const fallback=image.nextElementSibling;if(fallback)fallback.hidden=false;}));
 </script>{% if g.user.role=='administrator' %}<script nonce="{{ csp_nonce }}">
-async function publishProfiles(profileKeys){return window.inktimeRunAction(document.getElementById('publish').parentElement,async()=>{const body={photo_ids:[]};if(profileKeys)body.profile_keys=profileKeys;const key=window.inktimeOperationKey('publish-release',body);const r=await window.inktimeFetch('/api/v1/releases',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify(body)}),d=await window.inktimeDecodeJson(r);if(r.ok){window.inktimeOperationDone('publish-release');location.href=d.detail_url;}else window.inktimeSetStatus('#release-action-status',d.message||'發布失敗','error');});}
+const publishProfileInfo=[
+  {% for profile in profiles %}{key:{{ profile.key|tojson }},label:{{ profile.label|tojson }}}{% if not loop.last %},{% endif %}{% endfor %}
+];
+const publishDevices=[
+  {% for device in devices if device.enabled %}{name:{{ device.name|tojson }},profile:{{ device.panel_profile|tojson }}}{% if not loop.last %},{% endif %}{% endfor %}
+];
+const currentPublishProfile={{ current_profile|tojson }};
+function confirmProductionPublish(profileKeys) {
+  const targets=profileKeys.map(key=>publishProfileInfo.find(profile=>profile.key===key)?.label||key);
+  const scope=profileKeys.length>1?'所有面板 Profile':'目前面板 Profile';
+  const devices=publishDevices.filter(device=>profileKeys.includes(device.profile));
+  const deviceNames=devices.slice(0,5).map(device=>device.name).join('、');
+  const matches=devices.length?`已啟用的相符裝置：${deviceNames}${devices.length>5?` 等 ${devices.length} 台`:''}。`:'目前沒有已啟用的相符裝置，正式版本仍會更新。';
+  return window.inktimeConfirm(`這會正式發布到${scope}：${targets.join('、')}。相符的實體相框下次同步時可能換圖。${matches}只想看效果，請取消並使用模擬器或 Preview。`,{title:'確認正式發布'});
+}
+async function publishProfiles(button, profileKeys){
+  return window.inktimeRunAction({button,status:'#release-action-status',unknownMessage:'請先到工作中心查看是否已建立發布，再決定是否重試。'},async()=>{
+    if (!await confirmProductionPublish(profileKeys)) return;
+    const body={photo_ids:[], profile_keys:profileKeys};
+    const key=window.inktimeOperationKey('publish-release',body);
+    const response=await window.inktimeFetch('/api/v1/releases',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify(body)});
+    const data=await window.inktimeDecodeJson(response);
+    if (!response.ok) {
+      window.inktimeSetStatus('#release-action-status',data.message||'發布失敗','error');
+      return;
+    }
+    if (typeof data.detail_url !== 'string' || !data.detail_url.startsWith('/jobs/')) throw new Error('工作回覆缺少可查核的連結');
+    window.inktimeOperationDone('publish-release');
+    location.href=data.detail_url;
+  });
+}
 function pollDelay(milliseconds,signal){return new Promise((resolve,reject)=>{if(signal?.aborted){reject(new DOMException('Preview 已更新','AbortError'));return;}const timer=setTimeout(()=>{signal?.removeEventListener('abort',cancel);resolve();},milliseconds);function cancel(){clearTimeout(timer);reject(new DOMException('Preview 已更新','AbortError'));}signal?.addEventListener('abort',cancel,{once:true});});}
 async function pollRenderJob(statusUrl,signal=null){for(let attempt=0;attempt<120;attempt+=1){if(signal?.aborted)throw new DOMException('Preview 已更新','AbortError');const response=await window.inktimeFetchPreview(statusUrl,signal?{signal}:{}),body=await window.inktimeDecodeJson(response);if(!response.ok)throw new Error(body.message||'無法取得背景工作狀態');if(body.status==='completed')return body.result;if(['completed_with_errors','failed','cancelled','budget_exceeded'].includes(body.status))throw new Error(window.inktimeErrorText(body.error_code,body.view?.status_summary||body.message||'背景工作未完成'));await pollDelay(750,signal);}throw new Error('背景工作仍在執行，請稍後至工作中心查看');}
-document.getElementById('publish').onclick=()=>publishProfiles(['{{ current_profile }}']);
-document.getElementById('publish-all').onclick=()=>publishProfiles({{ profiles|map(attribute='key')|list|tojson }});
+document.getElementById('publish').onclick=event=>publishProfiles(event.currentTarget,[currentPublishProfile]);
+document.getElementById('publish-all').onclick=event=>publishProfiles(event.currentTarget,publishProfileInfo.map(profile=>profile.key));
 document.querySelectorAll('.rollback').forEach(b=>b.onclick=async()=>{if(!await window.inktimeConfirm('確定回滾這個 Profile 的 latest 指標？',{title:'確認回滾 Release'}))return;const r=await window.inktimeFetch(`/api/v1/releases/${b.dataset.id}/rollback`,{method:'POST'}),d=await window.inktimeDecodeJson(r);if(r.ok)location.reload();else window.inktimeSetStatus('#release-action-status',d.message||'回滾失敗','error');});
 const fontStatus=document.getElementById('font-action-status');
 document.querySelectorAll('.select-font').forEach(button=>button.onclick=async()=>{button.disabled=true;fontStatus.textContent='正在切換字型…';const response=await window.inktimeFetch('/api/v1/fonts/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:button.dataset.reference})});const data=await window.inktimeDecodeJson(response);if(response.ok)location.reload();else{button.disabled=false;fontStatus.textContent=data.message||'字型切換失敗';}});
@@ -259,7 +289,17 @@ if(historySelect){
   async function selectHistory(path,payload){historyStatus.textContent='正在找尋符合所有條件的歷史照片…';const r=await window.inktimeFetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),d=await window.inktimeDecodeJson(r);if(!r.ok)throw new Error(d.message||'選片失敗');showHistory(d);}
   historySelect.onclick=async()=>{try{await selectHistory('/api/v1/rendering/history/select',historyFilters());}catch(e){historyStatus.textContent=e.message;}};
   historyReroll.onclick=async()=>{if(!historySelection)return;try{const photo=historySelection.candidates[0];await selectHistory('/api/v1/rendering/history/reroll',{...historyFilters(),month_day:historySelection.month_day,current_photo_id:photo.id,mode:document.getElementById('history-reroll-mode').value,top_n:Number(document.getElementById('history-top-n').value)});}catch(e){historyStatus.textContent=e.message;}};
-  historyPublish.onclick=async()=>{if(!historySelection)return;const photo=historySelection.candidates[0],r=await window.inktimeFetch('/api/v1/releases',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({photo_ids:[photo.id],history:{history_date:historySelection.history_date,selection_method:historySelection.selection_method}})}),d=await window.inktimeDecodeJson(r);historyStatus.textContent=r.ok?`正式 Release 已排入工作：${d.id}`:(d.message||'建立失敗');};
+  historyPublish.onclick=()=>window.inktimeRunAction({button:historyPublish,status:historyStatus,unknownMessage:'請先到工作中心查看是否已建立發布，再決定是否重試。'},async()=>{
+    if (!historySelection) return;
+    const selection=historySelection,photo=selection.candidates[0];
+    if (!await confirmProductionPublish([currentPublishProfile])) return;
+    const body={photo_ids:[photo.id],profile_keys:[currentPublishProfile],history:{history_date:selection.history_date,selection_method:selection.selection_method}};
+    const key=window.inktimeOperationKey('publish-history',body);
+    const response=await window.inktimeFetch('/api/v1/releases',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify(body)});
+    const data=await window.inktimeDecodeJson(response);
+    if (response.ok) window.inktimeOperationDone('publish-history');
+    window.inktimeSetStatus(historyStatus,response.ok?`正式 Release 已排入工作：${data.id}`:(data.message||'建立失敗'),response.ok?'success':'error');
+  });
   historyTest.onclick=async()=>{if(!historySelection)return;const device_id=document.getElementById('history-device').value;if(!device_id){historyStatus.textContent='請先選擇相容的測試裝置。';return;}try{const r=await window.inktimeFetch('/api/v1/rendering/history/test-release',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({photo_id:historySelection.candidates[0].id,device_id})}),created=await window.inktimeDecodeJson(r);if(!r.ok)throw new Error(created.message||'測試建立失敗');historyStatus.textContent='測試 Release 已排入背景工作…';const result=await pollRenderJob(created.status_url);historyStatus.textContent=`Server Renderer 已建立測試 Release ${result.release_id}；正式排程未覆寫。`;}catch(error){historyStatus.textContent=error.message;}};
   historyDetail.onclick=async event=>{const action=event.target.dataset.historyAction;if(!action||!historySelection)return;const photo=historySelection.candidates[0],r=await window.inktimeFetch(`/api/v1/photos/${photo.id}/exclusion`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}),d=await window.inktimeDecodeJson(r);historyStatus.textContent=r.ok?'照片狀態已更新。':(d.message||'更新失敗');};
   historyDetail.addEventListener('click',async event=>{if(!event.target.matches('[data-history-ai]')||!historySelection)return;const r=await window.inktimeFetch(`/api/v1/photos/${historySelection.candidates[0].id}/ai`,{method:'POST'}),d=await window.inktimeDecodeJson(r);historyStatus.textContent=r.ok?'AI 分析已排入工作。':(d.message||'無法建立 AI 工作');});

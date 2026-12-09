@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from flask import Blueprint, abort, current_app, g, render_template, request, send_file
+from flask import Blueprint, abort, current_app, g, render_template, request, send_file, url_for
 
 from inktime.app.core.json_values import (
     JsonScalarError,
@@ -504,7 +504,11 @@ def schedules_page():
         "ai_schedule": "只安排既有 AI 工作入口，不改變分析內容與 Schema。",
         "cache_cleanup": "只處理縮圖快取，不會刪除原始照片、正式 Release 或目前使用的 Release。",
     }
-    return render_template("schedules.html", tasks=tasks, labels=labels)
+    devices = current_app.extensions["inktime_device_repository"].list() if g.user["role"] == "administrator" else []
+    return render_template(
+        "schedules.html", tasks=tasks, labels=labels,
+        device_names={str(device["id"]): str(device["name"]) for device in devices},
+    )
 
 
 @bp.get("/api/v1/schedules")
@@ -771,12 +775,12 @@ def confirm_scan_missing(scan_id: str):
 @bp.post("/api/v1/maintenance/virtual-display")
 @administrator_required
 def enqueue_virtual_display():
-    """掃描固定投放資料夾並發布正式裝置也能接收的 Release。"""
+    """掃描固定投放資料夾，只建立本次瀏覽器測試畫面。"""
     settings = current_app.extensions["inktime_settings_repository"]
     repository = current_app.extensions["inktime_job_repository"]
     job_id = repository.create_maintenance(
         kind="virtual_display",
-        name="虛擬墨水屏：掃描並發布",
+        name="虛擬墨水屏：掃描與預覽",
         settings={
             "root_path": str(current_app.config["INKTIME_PHOTO_DIR"]),
             "library_name": "電子紙模擬照片",
@@ -789,5 +793,5 @@ def enqueue_virtual_display():
     return {
         "id": job_id,
         "detail_url": f"/jobs/{job_id}",
-        "receiver_url": "/virtual-display",
+        "receiver_url": url_for("rendering.virtual_display_page", job_id=job_id),
     }, 202

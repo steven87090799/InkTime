@@ -581,3 +581,10 @@ def test_unimplemented_shadow_preview_cannot_be_enabled(app):
     with pytest.raises(ValueError, match="尚未支援"):
         repository.update_shadow_config({"generate_preview": True}, user_id="test")
     assert repository.shadow_config() == before
+
+
+def test_shadow_form_can_enable_comparison_without_preview_fields(app):
+    repository = ResilienceRepository(app.extensions["inktime_database"])
+    result = repository.update_shadow_config({"enabled": True, "sample_percent": 10}, user_id="test")
+    assert result["enabled"] is True
+    assert result["generate_preview"] is False

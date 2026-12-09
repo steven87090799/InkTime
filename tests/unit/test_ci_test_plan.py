@@ -247,6 +247,20 @@ def test_benchmark_contract_is_bounded_to_benchmark_changes():
     assert plan["ci_mode"] == IMPACT_MODE
 
 
+def test_golden_manifest_schema_routes_to_offline_benchmark_only():
+    path = "benchmarks/golden/manifest.schema.json"
+    plan = build_test_plan([path], draft_context())
+
+    assert plan["ci_mode"] == IMPACT_MODE
+    assert plan["changed_domains"] == ["benchmark"]
+    assert plan["unknown_paths"] == []
+    assert plan["selected_owner_suites"] == ["ci_planner_contracts"]
+    assert plan["selected_gates"] == ["secret_scan", "benchmark"]
+
+    mixed = build_test_plan([path, "Dockerfile"], draft_context())
+    assert {"benchmark", "container_security"} <= set(mixed["selected_gates"])
+
+
 def test_production_dependency_routes_python_and_container_security():
     plan = build_test_plan(["requirements.txt"], draft_context())
 

@@ -20,7 +20,27 @@ inline ContentNotice parseContentNotice(const char* kind) {
   return ContentNotice::None;
 }
 
-// Draw into a RAM copy of a verified cached frame. Never overwrite its stored
+// Legacy firmware stored only the kind. The layout bit forces one redraw after
+// upgrading and the rotation bit distinguishes blank-screen notice directions.
+constexpr uint8_t kContentNoticeLayoutV2 = 0x10U;
+constexpr uint8_t kContentNoticeRotation180 = 0x20U;
+
+inline uint8_t encodeContentNoticeMarker(ContentNotice kind, DisplayRotation rotation) {
+  if (kind == ContentNotice::None) return 0U;
+  const uint8_t rotationFlag = rotation == DisplayRotation::Rotate180
+    ? kContentNoticeRotation180 : 0U;
+  return static_cast<uint8_t>(kind) | kContentNoticeLayoutV2 | rotationFlag;
+}
+
+inline ContentNotice decodeContentNoticeMarker(uint8_t marker) {
+  if ((marker & kContentNoticeLayoutV2) != 0U) {
+    marker &= static_cast<uint8_t>(~(kContentNoticeLayoutV2 | kContentNoticeRotation180));
+  }
+  return marker <= static_cast<uint8_t>(ContentNotice::NoEligiblePhotos)
+    ? static_cast<ContentNotice>(marker) : ContentNotice::None;
+}
+
+// Draw into a RAM copy of a cached frame or a blank frame. Never overwrite stored
 // bytes/hash or turn a diagnostic overlay into a photo-display acknowledgement.
 inline bool overlayContentNotice(
     uint8_t* frame, size_t length, ContentNotice kind, DisplayRotation rotation) {
@@ -38,6 +58,9 @@ inline bool overlayContentNotice(
   const uint16_t left = (kPhotoPainterWidth - kContentNoticeTextWidth) / 2U;
   const uint16_t top = (height - kContentNoticeTextHeight) / 2U;
   for (uint16_t row = 0; row < height; ++row) {
+    // Landscape photos are rotated clockwise into the portrait wire layout by
+    // the server. Put the footer pixels through the same coordinate mapping.
+    const uint16_t wireX = height - 1U - row;
     for (uint16_t x = 0; x < kPhotoPainterWidth; ++x) {
       uint8_t color = row < 2U ? 0U : 1U;  // black separator, white background
       if (row >= top && row < top + kContentNoticeTextHeight
@@ -45,13 +68,9 @@ inline bool overlayContentNotice(
         const size_t bit = (row - top) * kContentNoticeTextWidth + x - left;
         if (bitmap[bit / 8U] & (0x80U >> (bit % 8U))) color = 0U;
       }
-      uint16_t px = x;
-      uint16_t py = kPhotoPainterHeight - height + row;
-      if (rotation == DisplayRotation::Rotate180) {
-        px = kPhotoPainterWidth - 1U - px;
-        py = kPhotoPainterHeight - 1U - py;
-      }
-      if (!writePacked4(frame, length, kPhotoPainterWidth, px, py, color)) return false;
+      PhysicalCoordinate pixel{};
+      if (!portraitToPhysical(wireX, x, rotation, pixel)
+          || !writePacked4(frame, length, kPhotoPainterWidth, pixel.x, pixel.y, color)) return false;
     }
   }
   return true;

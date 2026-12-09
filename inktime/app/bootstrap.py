@@ -58,6 +58,7 @@ from inktime.app.services.providers import ProviderService
 from inktime.app.services.release_coordinator import ReleaseCoordinator
 from inktime.app.services.render_cache import BoundedRenderCache
 from inktime.app.services.render_workloads import RenderWorkloadService
+from inktime.app.services.virtual_preview import VirtualPreviewStore
 from inktime.app.services.rendering import RenderService
 from inktime.app.services.scoring_lab import ScoringLabService
 from inktime.app.services.settings_mutation import SettingsMutationService
@@ -358,6 +359,7 @@ def _build_service_graph(
     )
     font_manager = FontManager(config.data_dir / "fonts")
     release_publisher = AtomicReleasePublisher(config.release_dir)
+    virtual_preview_store = VirtualPreviewStore(config.cache_dir)
     observability_service.publisher = release_publisher
     render_candidate_repository = RenderCandidateRepository(database)
     photo_analysis_retention_repository = PhotoAnalysisRetentionRepository(database)
@@ -437,6 +439,7 @@ def _build_service_graph(
             "inktime_location_resolver": location_resolver,
             "inktime_location_enrichment_service": location_enrichment,
             "inktime_release_publisher": release_publisher,
+            "inktime_virtual_preview_store": virtual_preview_store,
             "inktime_render_candidate_repository": render_candidate_repository,
             "inktime_photo_analysis_retention_repository": photo_analysis_retention_repository,
             "inktime_resilience_repository": resilience_repository,

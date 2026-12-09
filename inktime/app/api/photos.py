@@ -871,21 +871,30 @@ def photo_detail(photo_id: str):
 @administrator_required
 def update_photo(photo_id: str):
     payload = _payload()
-    types = [str(value) for value in payload.get("types", [])]
-    if not types or len(types) != len(set(types)) or any(value not in ALLOWED_TYPES for value in types):
-        abort(400, description="IMG-004 照片類型不合法")
-    side_caption = str(payload.get("side_caption", "")).strip()
-    if len(side_caption) > 120:
+    if not {"favorite", "captured_at", "types", "side_caption"} & payload.keys():
+        abort(400, description="IMG-004 尚未提供照片修正欄位")
+    types = None
+    if "types" in payload:
+        raw_types = payload["types"]
+        if not isinstance(raw_types, list) or not raw_types or any(
+            not isinstance(value, str) or value not in ALLOWED_TYPES for value in raw_types
+        ) or len(raw_types) != len(set(raw_types)):
+            abort(400, description="IMG-004 照片類型不合法")
+        types = raw_types
+    side_caption = str(payload["side_caption"]).strip() if "side_caption" in payload else None
+    if side_caption is not None and len(side_caption) > 120:
         abort(400, description="IMG-004 電子紙短文案不可超過 120 字")
-    captured_at = str(payload.get("captured_at", "")).strip() or None
+    raw_date = payload.get("captured_at")
+    captured_at = (str(raw_date).strip() or None) if raw_date is not None else None
     try:
-        favorite = json_bool(payload, "favorite", default=False, error_prefix="IMG-004")
+        favorite = json_bool(payload, "favorite", default=False, error_prefix="IMG-004") if "favorite" in payload else None
         _repository().update_manual(
             photo_id,
             favorite=favorite,
             captured_at=captured_at,
             types=types,
             side_caption=side_caption,
+            update_capture_date="captured_at" in payload,
             changed_by=str(g.user["id"]),
         )
     except KeyError:

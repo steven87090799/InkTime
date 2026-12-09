@@ -31,9 +31,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Runtime/upgrade acceptance remains covered by hosted image and NAS tests.
 ARG DEBIAN_SNAPSHOT=20261012T000000Z
 ARG DEBIAN_RUNTIME_SNAPSHOT=20261012T000000Z
-# DSA-6607-1: retain the reviewed runtime/SQLite snapshots while taking APT's
-# stable-security 3.0.4 fix from the first following UTC-day snapshot.
-ARG DEBIAN_SECURITY_SNAPSHOT=20261105T000000Z
+# DSA-6607-1 / DSA-6657-1 / DSA-6682-1: signed trixie-security
+# snapshot with APT, Zstandard and OpenSSL fixes for both target architectures.
+ARG DEBIAN_SECURITY_SNAPSHOT=20261204T053000Z
 # Keep the other reviewed package families on their original snapshot.
 # SQLite and fixed zlib share this reviewed, signed sid snapshot.
 ARG DEBIAN_SQLITE_SNAPSHOT=20261103T023120Z
@@ -97,19 +97,20 @@ RUN set -eux; \
         libmount1 \
         libncursesw6 \
         libpcre2-8-0 \
-        libssl3t64 \
+        libssl3t64=3.5.10-1~deb13u1 \
         libsqlite3-0=3.54.1-1 \
         libsmartcols1 \
         libsystemd0 \
         libtinfo6 \
         libudev1 \
         libuuid1 \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
         login \
         mount \
         ncurses-base \
         ncurses-bin \
-        openssl \
-        openssl-provider-legacy \
+        openssl=3.5.10-1~deb13u1 \
+        openssl-provider-legacy=3.5.10-1~deb13u1 \
         perl-base \
         util-linux \
         zlib1g=1:1.3.dfsg+really1.3.2-4; \
@@ -147,8 +148,10 @@ RUN set -eux; \
     dpkg --compare-versions "${pcre2_version}" ge '10.46-1~deb13u3'; \
     for openssl_package in libssl3t64 openssl openssl-provider-legacy; do \
         openssl_version="$(dpkg-query -W -f='${Version}' "${openssl_package}")"; \
-        dpkg --compare-versions "${openssl_version}" ge '3.5.7-1~deb13u3'; \
+        dpkg --compare-versions "${openssl_version}" eq '3.5.10-1~deb13u1'; \
     done; \
+    zstd_version="$(dpkg-query -W -f='${Version}' libzstd1)"; \
+    dpkg --compare-versions "${zstd_version}" eq '1.5.7+dfsg-1+deb13u1'; \
     sqlite_version="$(dpkg-query -W -f='${Version}' libsqlite3-0)"; \
     dpkg --compare-versions "${sqlite_version}" eq '3.54.1-1'; \
     python -c "import sqlite3; assert sqlite3.sqlite_version_info == (3,54,1); c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE documents USING fts5(text, detail=none)'); c.executemany('INSERT INTO documents(rowid,text) VALUES (?,?)', [(i,'ab') for i in range(1,56)]+[(-9223372036854775808,'abc')]); assert c.execute(\"SELECT count(*) FROM documents WHERE documents MATCH 'a*'\").fetchone() == (56,); c.close()"; \
