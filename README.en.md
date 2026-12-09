@@ -1,6 +1,6 @@
 # InkTime · Photo analysis and e-ink memory frames
 
-> Branch documentation updated on 2026-11-03 against the current checkout. SQLite Migration 83, AI Schema v6, firmware 2.8.10 (HTTP JSON reception fix; not flashed), Config Store v5 and NAS deployment contract 3 are separate versions. Missing-only backfill defaults to off and supports a US$40 monthly OpenAI budget or a free OpenRouter profile. Valid results follow image content across model changes and rescans. The [GPS/landmark experiment](docs/experiments/GPS_LOCATION_20261022.md) requires explicit invocation. Check the deployed Git revision in Diagnostics; see the [source baseline](docs/reference/CURRENT_STATE_ZH_TW.md).
+> Check the deployed Git revision in Web Diagnostics. SQLite Migration 83, AI Schema v6, NAS deployment contract 3 and ESP32 firmware 2.8.10 are separate versions. See the [current source baseline](docs/reference/CURRENT_STATE_ZH_TW.md) for defaults and the [Traditional Chinese changelog](docs/reference/CHANGELOG.md) for release scope and upgrade notes.
 
 [繁體中文](README.md) · [Documentation map](docs/README.md) · [HTML manual](USER_MANUAL.html) · [Quick start](docs/getting-started/QUICK_START_ZH_TW.md)
 
@@ -16,8 +16,15 @@ InkTime scans a read-only photo library, selects suitable memories, renders vers
 | Understand AI calls and charges | [Analysis modes](#analysis-modes) → [Cost and paid-request recovery](#cost-and-paid-request-recovery) |
 | Follow code and data flow | [Architecture](#architecture) and the [detailed Chinese flow diagrams](README.md#完整程式流程圖從啟動照片分析到電子紙顯示) |
 | Maintain an existing deployment | [Updates, backups and retention](#updates-backups-and-retention) |
+| Choose a release or download an installation bundle | [Release selection](#release-selection) and [GitHub Releases](https://github.com/steven87090799/InkTime/releases) |
 | Edit with a small agent context | [Agent workflow](#agent-workflow) |
 | Connect hardware | [Rendering and devices](#rendering-and-devices) and the board-specific sections below |
+
+## Release selection
+
+- Follow stable NAS releases with `ghcr.io/steven87090799/inktime:latest` and `pull_policy: always`. Check the [latest stable release](https://github.com/steven87090799/InkTime/releases/latest) before redeploying.
+- Pin a published `vX.Y.Z` tag for reproducible updates. For a release candidate, select the exact `vX.Y.Z-rc.N` tag. The installation bundles contain `release.json` with the source revision, image digest, platforms and deployment contract. Verify the archive against `SHA256SUMS`. [GitHub Releases](https://github.com/steven87090799/InkTime/releases)
+- For ESP32 changes, update the firmware built for the hardware profile and verify it on the frame. Check the release notes to see which fixes need that step. [PhotoPainter guide](docs/devices/WAVESHARE_PHOTOPAINTER_ZH_TW.md)
 
 ## Capabilities
 
@@ -115,7 +122,7 @@ Docker Engine 24+ and Compose v2 are the documented container baseline. Native P
 
 ### Production NAS
 
-For a UGREEN Compose Project, the default image is `latest` with `pull_policy: always`. After the one-time `.env`, private GHCR credential, and data/photo path setup, click **Redeploy** after each stable release. This convenient path does not run the updater's preflight checks or create its pre-update recovery point; see the [NAS deployment guide](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md).
+For a UGREEN Compose Project, the default image is `latest` with `pull_policy: always`. Configure `.env` and the data and photo mounts. If the GHCR package requires authentication, sign in through the NAS registry settings. Back up the deployment, keep the existing mounts, environment and ports, then click **Redeploy** after a stable release. Use the CLI updater below to run preflight checks and create a pre-update recovery point. [NAS deployment guide](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md)
 
 To use the updater's preflight checks and recovery point, prepare matching deployment files, `.env.nas`, existing canonical data/photo directories, UID/GID `10001:10001` permissions and a real public/LAN URL:
 
