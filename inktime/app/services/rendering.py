@@ -804,15 +804,19 @@ class RenderService:
         if not bool(self.settings.get("render.show_location", True)):
             return ""
         place = PhotoLocationRepository(self.photos.database).get(photo)
-        if place and place.display_label:
-            return place.display_label
-        if self.locations is None:
-            return ""
-        return self.locations.resolve(
-            photo["gps_lat"],
-            photo["gps_lon"],
-            max_distance_km=float(self.settings.get("render.location_max_distance_km", 80)),
-        )
+        landmark = place.visual_landmark_label if place else ""
+        latitude, longitude = photo["gps_lat"], photo["gps_lon"]
+        if latitude is None or longitude is None:
+            return landmark
+        location = place.administrative_label if place else ""
+        if not location and self.locations is not None:
+            location = self.locations.resolve(
+                latitude, longitude,
+                max_distance_km=float(self.settings.get("render.location_max_distance_km", 80)),
+            )
+        if location and landmark and landmark != location:
+            return f"{location}・{landmark}"
+        return location
 
     @staticmethod
     def _fit_line(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int) -> str:
