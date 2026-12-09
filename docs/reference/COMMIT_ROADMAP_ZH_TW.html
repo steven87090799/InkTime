@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="dark">
 <title>InkTime 開發路線圖與提交紀錄</title>
 <style>
 :root {
-  --paper:#f5f4ee; --panel:#fdfdf9; --ink:#172824; --muted:#4e6159;
-  --line:#d9ded4; --accent:#14614e; --tint:#e9f1e9; --white:#fff;
+  color-scheme:dark;
+  --paper:#000; --panel:#121416; --ink:#f0f3f5; --muted:#adb7c0;
+  --line:#30363d; --accent:#7de0c8; --tint:#1d282a;
+  --control-line:#65717a; --track:#536369; --candidate:#8c9aa3; --focus:#97ead5;
   --font:"Segoe UI","Noto Sans TC","Microsoft JhengHei",sans-serif;
   --mono:"Cascadia Mono","SFMono-Regular",Consolas,monospace;
 }
@@ -19,7 +21,7 @@ body { margin:0; color:var(--ink); background:var(--paper); font:16px/1.6 var(--
 a { color:var(--accent); text-underline-offset:3px; }
 a:hover { text-decoration-thickness:2px; }
 button, select, input { font:inherit; }
-:focus-visible { outline:3px solid #357b67; outline-offset:3px; }
+:focus-visible { outline:3px solid var(--focus); outline-offset:3px; }
 .shell { max-width:1280px; padding-inline:42px; margin-inline:auto; }
 .top { border-bottom:1px solid var(--line); }
 .top .shell { min-height:60px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
@@ -44,17 +46,17 @@ h1 { font-size:clamp(2.15rem,5vw,3.9rem); line-height:1.13; letter-spacing:-.04e
 .filter-grid { display:grid; grid-template-columns:minmax(160px,1fr) minmax(105px,140px) auto; align-items:end; gap:11px; }
 .filter-grid label { display:block; font-size:.84rem; color:var(--muted); }
 .filter-grid input,.filter-grid select { margin-top:4px; }
-.control { width:100%; border:1px solid #b9c8bc; color:var(--ink); border-radius:8px; background:var(--panel); min-height:43px; padding:8px 11px; }
-.control::placeholder { color:#607168; }
+.control { width:100%; border:1px solid var(--control-line); color:var(--ink); border-radius:8px; background:var(--panel); min-height:43px; padding:8px 11px; }
+.control::placeholder { color:var(--muted); }
 .button { width:auto; white-space:nowrap; cursor:pointer; font-size:.86rem; }
 .button:hover { background:var(--tint); }
 .control-foot { display:flex; justify-content:space-between; gap:8px; min-height:28px; align-items:center; margin-top:5px; font-size:.84rem; color:var(--muted); }
 .clear { display:inline-block; border:0; background:transparent; color:var(--accent); text-decoration:underline; cursor:pointer; padding:0 1px; }
 .timeline { padding-left:19px; position:relative; }
-.timeline::before { content:""; position:absolute; left:5px; top:24px; bottom:26px; border-left:1px solid #a8bcaf; }
+.timeline::before { content:""; position:absolute; left:5px; top:24px; bottom:26px; border-left:1px solid var(--track); }
 .release { position:relative; margin:0 0 14px; scroll-margin-top:122px; }
 .release::before { content:""; position:absolute; top:24px; left:-15px; width:9px; height:9px; border-radius:50%; border:2px solid var(--paper); background:var(--accent); box-sizing:content-box; transform:translate(-50%,-30%); }
-.release.preview::before { background:#7c8d7f; }
+.release.preview::before { background:var(--candidate); }
 details { border:1px solid var(--line); border-radius:11px; background:var(--panel); overflow:hidden; }
 summary { display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer; list-style:none; padding:15px 17px; }
 summary::-webkit-details-marker { display:none; }
@@ -69,14 +71,14 @@ details[open] > summary::after { content:"－"; }
 .release-note { margin:0; padding:9px 17px; border-block:1px solid var(--line); font-size:.83rem; color:var(--muted); }
 .commit { padding:13px 17px 12px; scroll-margin-top:120px; }
 .commit + .commit { border-top:1px solid var(--line); }
-.commit:hover,.commit:target { background:#f4f8f1; }
+.commit:hover,.commit:target { background:var(--tint); }
 .row-top { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:5px 12px; align-items:baseline; }
 .commit h3 { margin:0; font-size:1.02rem; font-weight:700; overflow-wrap:anywhere; }
 .commit p { margin:3px 0 5px; font-size:.92rem; color:var(--muted); overflow-wrap:anywhere; }
 time { color:var(--muted); font:.76rem/1.25 var(--mono); white-space:nowrap; }
 .hash { display:inline-block; max-width:100%; line-height:1.2; overflow-wrap:anywhere; font:.75rem/1.4 var(--mono); }
 .hash code { font:inherit; }
-.empty { margin:18px 0; padding:18px; border:1px dashed #99b1a2; border-radius:8px; background:var(--panel); }
+.empty { margin:18px 0; padding:18px; border:1px dashed var(--control-line); border-radius:8px; background:var(--panel); }
 footer { border-top:1px solid var(--line); padding-block:18px 24px; color:var(--muted); font-size:.86rem; }
 footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap:wrap; }
 @media (max-width:820px) {
@@ -101,7 +103,12 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
 }
 @media (prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }
 @media print {
-  body { background:white; font-size:12px; }
+  :root {
+    color-scheme:light;
+    --paper:#fff; --panel:#fff; --ink:#172824; --muted:#4e6159;
+    --line:#d9ded4; --accent:#14614e; --tint:#fff;
+  }
+  body { font-size:12px; }
   .top,.rail,.controls,.timeline::before,.release::before,footer { display:none; }
   .layout { display:block; }
   .shell { max-width:none; padding:0; }
@@ -122,13 +129,16 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
 <main>
   <div class="shell intro">
     <h1>開發路線圖</h1>
-    <p>每筆提交都有繁體中文標題與摘要，依首次收錄的版本分組，並連回原始提交。候選版也納入索引。</p>
+    <p>每筆提交都有繁體中文標題與摘要，依首次收錄的版本分組。尚未標記的主分支提交列在「尚未發布」。</p>
+<!-- roadmap:meta -->
     <div class="meta"><span><strong>796</strong> 筆提交</span><span><strong>13</strong> 個版本</span><span>快照 <a href="https://github.com/steven87090799/InkTime/commit/3033503acc7b9c8ff48968aff3c4700466377a0f"><code>3033503</code></a> ・ 2026-12-09</span></div>
+<!-- /roadmap:meta -->
   </div>
   <div class="shell layout">
     <nav class="rail" aria-label="按版本跳轉">
       <h2>版本</h2>
       <ul>
+<!-- roadmap:nav -->
 <li><a data-jump="v2.6.2" href="#version-v2.6.2">v2.6.2<span class="nav-count">15</span></a></li>
 <li><a data-jump="v2.6.2-rc.1" href="#version-v2.6.2-rc.1">v2.6.2-rc.1<span class="nav-count">14</span></a></li>
 <li><a data-jump="v2.6.1" href="#version-v2.6.1">v2.6.1<span class="nav-count">4</span></a></li>
@@ -142,6 +152,7 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
 <li><a data-jump="v2.1.1" href="#version-v2.1.1">v2.1.1<span class="nav-count">110</span></a></li>
 <li><a data-jump="v2.1.0" href="#version-v2.1.0">v2.1.0<span class="nav-count">49</span></a></li>
 <li><a data-jump="v2.0.0" href="#version-v2.0.0">v2.0.0<span class="nav-count">460</span></a></li>
+<!-- /roadmap:nav -->
       </ul>
     </nav>
     <div class="content">
@@ -150,6 +161,7 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
           <label>搜尋提交<input id="query" class="control" type="search" placeholder="輸入關鍵字、SHA 或日期" autocomplete="off"></label>
           <label>篩選版本<select id="version" class="control">
             <option value="">所有版本</option>
+<!-- roadmap:options -->
 <option value="v2.6.2">v2.6.2</option>
 <option value="v2.6.2-rc.1">v2.6.2-rc.1</option>
 <option value="v2.6.1">v2.6.1</option>
@@ -163,6 +175,7 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
 <option value="v2.1.1">v2.1.1</option>
 <option value="v2.1.0">v2.1.0</option>
 <option value="v2.0.0">v2.0.0</option>
+<!-- /roadmap:options -->
           </select></label>
           <button id="toggle" class="control button" type="button">展開全部</button>
         </div>
@@ -173,6 +186,7 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
       </div>
       <p id="empty" class="empty" hidden>找不到符合的提交。試試較短的關鍵字或 SHA。</p>
       <div class="timeline">
+<!-- roadmap:timeline -->
 <section class="release" id="version-v2.6.2" data-release="v2.6.2">
 <details open>
 <summary><span class="version-line"><span class="version">v2.6.2</span><span class="kind">正式版</span><time datetime="2026-12-09" title="標籤所指提交的日期">2026-12-09</time></span><span class="count">15 筆</span></summary>
@@ -4231,11 +4245,12 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
 </article>
 </details>
 </section>
+<!-- /roadmap:timeline -->
       </div>
     </div>
   </div>
 </main>
-<footer><div class="shell"><a href="https://github.com/steven87090799/InkTime/blob/3033503acc7b9c8ff48968aff3c4700466377a0f/docs/reference/CHANGELOG.md">版本變更紀錄</a><a href="#top">回到頂端</a></div></footer>
+<footer><div class="shell"><a href="https://github.com/steven87090799/InkTime/blob/main/docs/reference/CHANGELOG.md">版本變更紀錄</a><a href="#top">回到頂端</a></div></footer>
 <script>
 (() => {
   const query = document.getElementById("query");
@@ -4251,7 +4266,7 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
     version: element.dataset.release,
     records: Array.from(element.querySelectorAll(".commit"), record => ({
       record,
-      text: normalize(record.textContent + " " + record.dataset.original + " " + element.dataset.release)
+      text: normalize(record.textContent + " " + record.dataset.original + " " + element.querySelector(".version").textContent)
     }))
   }));
   const total = releases.reduce((sum, group) => sum + group.records.length, 0);
@@ -4278,8 +4293,8 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
         if (visible) matches++;
       }
       count += matches;
-      group.element.hidden = matches === 0;
-      if (active) group.details.open = matches > 0;
+      group.element.hidden = !versionMatches || (matches === 0 && (parts.length > 0 || group.records.length > 0));
+      if (active) group.details.open = !group.element.hidden;
       else if (saved) group.details.open = saved[index];
       group.label.textContent = matches === group.records.length ?
         matches + " 筆" : matches + " / " + group.records.length + " 筆";
@@ -4287,7 +4302,7 @@ footer .shell { display:flex; justify-content:space-between; gap:16px; flex-wrap
     if (!active) saved = null;
     result.value = "顯示 " + count + " / " + total + " 筆提交";
     clear.hidden = !active;
-    document.getElementById("empty").hidden = count !== 0;
+    document.getElementById("empty").hidden = releases.some(group => !group.element.hidden);
     nav.forEach(link => {
       if (version.value && link.dataset.jump === version.value) link.setAttribute("aria-current", "location");
       else link.removeAttribute("aria-current");
