@@ -7,12 +7,15 @@ from inktime.app.domain.photos.dates import parse_photo_date
 from inktime.app.domain.photos.places import PhotoPlace
 
 
-OBSERVATION_PROMPT_VERSION = "photo-analysis-v6-observation-landmarks-20261125"
+PREVIOUS_OBSERVATION_PROMPT_VERSION = "photo-analysis-v6-observation-landmarks-20261125"
+OBSERVATION_PROMPT_VERSION = "photo-analysis-v6-observation-story-landmarks-20261207"
 
 
 def observation_caption_enabled(prompt_version: str | None) -> bool:
-    return (prompt_version is None or prompt_version == OBSERVATION_PROMPT_VERSION
-            or prompt_version.startswith(OBSERVATION_PROMPT_VERSION + "-caption-"))
+    return prompt_version is None or any(
+        prompt_version == version or prompt_version.startswith(version + "-caption-")
+        for version in (OBSERVATION_PROMPT_VERSION, PREVIOUS_OBSERVATION_PROMPT_VERSION)
+    )
 
 
 def allowed_caption_context(context: dict) -> dict[str, str]:

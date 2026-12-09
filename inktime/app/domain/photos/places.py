@@ -77,10 +77,14 @@ class PhotoPlace:
         return self.district or self.city or self.region or self.country
 
     @property
-    def display_label(self) -> str:
+    def visual_landmark_label(self) -> str:
         if self.landmark and self.landmark_source == "vision" and self.landmark_confidence >= LANDMARK_MIN_CONFIDENCE:
             return self.landmark
-        return self.administrative_label
+        return ""
+
+    @property
+    def display_label(self) -> str:
+        return self.visual_landmark_label or self.administrative_label
 
 
 def from_geoapify(payload: dict) -> PhotoPlace:
