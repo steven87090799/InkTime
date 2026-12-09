@@ -164,12 +164,28 @@ def test_receipt_expression_index_upgrade_preserves_offset_time_accounting(tmp_p
         assert connection.execute("SELECT COUNT(*) FROM openai_budget_receipts").fetchone()[0] == 3
 
 
+def test_shadow_upgrade_clears_old_preview_default_and_keeps_configuration(tmp_path, monkeypatch):
+    database = Database(tmp_path / "shadow-upgrade.db")
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", tuple(m for m in MIGRATIONS if m.version < 83))
+    migrate(database)
+    with database.transaction() as connection:
+        connection.execute("UPDATE shadow_config SET enabled=1,sample_percent=25 WHERE id=1")
+        assert connection.execute("SELECT generate_preview FROM shadow_config WHERE id=1").fetchone()[0] == 1
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", MIGRATIONS)
+    assert migrate(database) == [83]
+    with database.session() as connection:
+        assert tuple(connection.execute(
+            "SELECT enabled,sample_percent,generate_preview FROM shadow_config WHERE id=1"
+        ).fetchone()) == (1, 25, 0)
+
+
 def test_fresh_database_is_migrated(tmp_path):
-    assert CURRENT_SCHEMA_VERSION == 82
+    assert CURRENT_SCHEMA_VERSION == 83
     database = Database(tmp_path / "inktime.db")
     assert migrate(database) == list(range(1, CURRENT_SCHEMA_VERSION + 1))
     assert database.integrity_check() == "ok"
     with database.session() as connection:
+        assert connection.execute("SELECT generate_preview FROM shadow_config WHERE id=1").fetchone()[0] == 0
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         history = connection.execute(
             "SELECT COUNT(*),COUNT(DISTINCT schema_version) FROM migration_history WHERE migration_status='completed'"

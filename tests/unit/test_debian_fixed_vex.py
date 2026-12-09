@@ -142,3 +142,30 @@ def test_sqlite_fix_attestation_is_exact_and_never_hides_old_or_future_builds(ar
             assert "20261103T023120Z sqlite3 3.54.1-1" in statements[0]["status_notes"]
         package["SrcVersion"] = "3.53.4"
         assert build_vex(report, IMAGE)["statements"] == []
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+@pytest.mark.parametrize("name", ["libssl3t64", "openssl", "openssl-provider-legacy"])
+@pytest.mark.parametrize("code", ["CVE-2026-107494", "CVE-2026-124709"])
+@pytest.mark.parametrize("version,release,accepted", [
+    ("3.5.7", "1~deb13u3", False), ("3.5.10", "1~deb13u1", True), ("3.5.11", "1~deb13u1", False),
+])
+def test_openssl_attests_only_signed_debian_security_build(arch, name, code, version, release, accepted):
+    report = _report()
+    binary = version + "-" + release
+    purl = f"pkg:deb/debian/{name}@{binary}?arch={arch}&distro=debian-13.6"
+    package = report["Results"][0]["Packages"][0]
+    package.update(ID=name + "@" + binary, Name=name, Version=version, Release=release,
+                   SrcName="openssl", SrcVersion=version, SrcRelease=release, Arch=arch)
+    finding = report["Results"][0]["Vulnerabilities"][0]
+    finding.update(VulnerabilityID=code, PkgID=package["ID"], PkgName=name,
+                   InstalledVersion=binary, PkgIdentifier={"PURL": purl}, FixedVersion="")
+    statements = build_vex(report, IMAGE)["statements"]
+    assert bool(statements) is accepted
+    if accepted:
+        assert statements[0]["status"] == "fixed"
+        assert statements[0]["products"] == [{"@id": purl}]
+        assert "DSA-6682-1" in statements[0]["status_notes"]
+        assert "20261204T053000Z" in statements[0]["status_notes"]
+    package["SrcRelease"] = "1~deb13u0"
+    assert build_vex(report, IMAGE)["statements"] == []

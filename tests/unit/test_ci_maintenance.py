@@ -22,9 +22,18 @@ ROOT = Path(__file__).resolve().parents[2]
 ])
 def test_only_known_title_body_edits_can_reuse(changes, expected):
     event = {"action": "edited", "changes": changes}
-    assert reuse_validation.metadata_only(event, "pull_request") is expected
-    assert not reuse_validation.metadata_only(event, "push")
-    assert not reuse_validation.metadata_only({**event, "action": "synchronize"}, "pull_request")
+    assert reuse_validation.can_reuse_validation(event, "pull_request") is expected
+    assert not reuse_validation.can_reuse_validation(event, "push")
+
+
+@pytest.mark.parametrize("action,expected", [
+    ("ready_for_review", True), ("synchronize", False), ("converted_to_draft", False),
+    ("opened", False), ("labeled", False), ("reopened", False),
+])
+def test_only_review_readiness_can_reuse_without_a_title_or_body_edit(action, expected):
+    event = {"action": action}
+    assert reuse_validation.can_reuse_validation(event, "pull_request") is expected
+    assert not reuse_validation.can_reuse_validation(event, "push")
 
 
 def _plan():
@@ -64,6 +73,7 @@ def test_hosted_reuse_requires_successful_prior_run(monkeypatch, status, conclus
 
     def fake_api(path, *, archive=False):
         if "/workflows/" in path:
+            assert "status=success" in path
             return {"workflow_runs": [{"id": 19, "status": status, "conclusion": conclusion,
                                        "html_url": "https://github.com/owner/repo/actions/runs/19"}]}
         if path.endswith("/zip"):
@@ -76,9 +86,10 @@ def test_hosted_reuse_requires_successful_prior_run(monkeypatch, status, conclus
     assert bool(reuse_validation.find_evidence(_plan(), "ci.yml", "ci")) is expected
 
 
-def test_missing_api_evidence_falls_back_to_validation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("action", ["edited", "ready_for_review"])
+def test_missing_api_evidence_falls_back_to_validation(monkeypatch, tmp_path, action):
     event = tmp_path / "event.json"
-    event.write_text(json.dumps({"action": "edited", "changes": {"body": {}}}))
+    event.write_text(json.dumps({"action": action, "changes": {"body": {}} if action == "edited" else None}))
     output = tmp_path / "output"
     for name, value in {
         "GITHUB_EVENT_PATH": str(event), "GITHUB_EVENT_NAME": "pull_request",
@@ -92,9 +103,10 @@ def test_missing_api_evidence_falls_back_to_validation(monkeypatch, tmp_path):
     assert "reused_run_id=\n" in output.read_text()
 
 
-def test_successful_metadata_reuse_preserves_a_reviewable_run_link(monkeypatch, tmp_path):
+@pytest.mark.parametrize("action,trigger", [("edited", "Title/body edit"), ("ready_for_review", "Ready for review")])
+def test_successful_reuse_preserves_a_reviewable_run_link(monkeypatch, tmp_path, action, trigger):
     event = tmp_path / "event.json"
-    event.write_text(json.dumps({"action": "edited", "changes": {"title": {}}}))
+    event.write_text(json.dumps({"action": action, "changes": {"title": {}} if action == "edited" else None}))
     output, summary = tmp_path / "output", tmp_path / "summary"
     for name, value in {
         "GITHUB_EVENT_PATH": str(event), "GITHUB_EVENT_NAME": "pull_request",
@@ -109,7 +121,7 @@ def test_successful_metadata_reuse_preserves_a_reviewable_run_link(monkeypatch, 
     assert reuse_validation.main() == 0
     assert "full_validation=false" in output.read_text()
     assert "reused_run_id=19" in output.read_text()
-    assert "https://github.com/owner/repo/actions/runs/19" in summary.read_text()
+    assert f"{trigger}: reused [successful run 19](https://github.com/owner/repo/actions/runs/19)" in summary.read_text()
 
 
 def _pull():

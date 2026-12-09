@@ -11,7 +11,7 @@ from pathlib import Path
 import secrets
 import tempfile
 
-from flask import Blueprint, abort, current_app, g, jsonify, render_template, request, send_file
+from flask import Blueprint, abort, current_app, g, jsonify, render_template, request, send_file, url_for
 from PIL import Image, ImageDraw, ImageFont
 
 from inktime.app.core.json_values import json_object_payload
@@ -345,15 +345,46 @@ def _latest_virtual_manifest(profile_key: str) -> dict:
     return manifest
 
 
+def _virtual_preview_job(job_id: str):
+    jobs = current_app.extensions["inktime_job_repository"]
+    job = jobs.get(job_id)
+    if job is None or job["kind"] != "virtual_display" or not jobs.can_access(
+        job_id, str(g.user["id"]), administrator=str(g.user["role"]) == "administrator",
+    ):
+        abort(404)
+    return job
+
+
+def _virtual_preview_result(job) -> dict:
+    items = current_app.extensions["inktime_job_repository"].list_items(str(job["id"]), limit=1)
+    return json.loads(str(items[0]["result_json"] or "{}")) if items else {}
+
+
+def _virtual_preview_root(release_id: str) -> Path:
+    store = current_app.extensions["inktime_virtual_preview_store"]
+    try:
+        return store.active_directory(release_id)
+    except (ValueError, FileNotFoundError):
+        abort(410, description="虛擬測試畫面已過期或清除，請從維護頁重新執行")
+
+
+def _virtual_status(status: str, message: str, code: int = 200):
+    return jsonify({"preview_status": status, "message": message}), code, {"Cache-Control": "no-store"}
+
+
 @bp.get("/virtual-display")
 @login_required
 def virtual_display_page():
-    profile_key = _virtual_display_profile()
-    profile = DISPLAY_PROFILES[profile_key]
+    job_id = request.args.get("job_id")
+    job = _virtual_preview_job(job_id) if job_id is not None else None
+    profile_key = str(json.loads(job["settings_json"])["profile_key"]) if job is not None else _virtual_display_profile()
+    if profile_key not in DISPLAY_PROFILES:
+        abort(400, description="RENDER-003 不支援的虛擬墨水屏 Profile")
     return render_template(
         "virtual_display.html",
-        profile=profile,
-        manifest_url=f"/api/v1/virtual-display/manifest?profile={profile_key}",
+        profile=DISPLAY_PROFILES[profile_key],
+        job_id=job_id,
+        manifest_url=url_for("rendering.virtual_display_manifest", profile=profile_key, job_id=job_id),
         poll_seconds=VIRTUAL_DISPLAY_POLL_SECONDS,
     )
 
@@ -361,10 +392,33 @@ def virtual_display_page():
 @bp.get("/api/v1/virtual-display/manifest")
 @login_required
 def virtual_display_manifest():
-    profile_key = _virtual_display_profile()
-    manifest = _latest_virtual_manifest(profile_key)
-    release_id = str(manifest["release_id"])
-    manifest["download_base_url"] = f"/api/v1/virtual-display/releases/{release_id}/files/"
+    job_id = request.args.get("job_id")
+    if job_id is None:
+        manifest = _latest_virtual_manifest(_virtual_display_profile())
+        release_id = str(manifest["release_id"])
+        download_url = url_for("rendering.virtual_display_file", release_id=release_id, filename="frame").removesuffix("frame")
+    else:
+        job = _virtual_preview_job(job_id)
+        if job["status"] in {"failed", "cancelled", "completed_with_errors"}:
+            return _virtual_status("failed", "這次虛擬測試沒有完成，請查看工作詳情")
+        if job["status"] != "completed":
+            return _virtual_status("pending", "等待本次虛擬測試結果", 202)
+        result = _virtual_preview_result(job)
+        if result.get("outcome") == "no_content":
+            return _virtual_status("no_content", str(result.get("message") or "這次沒有產生虛擬畫面"))
+        release_id = result.get("preview_release_id")
+        if not isinstance(release_id, str):
+            return _virtual_status("unavailable", "這筆舊工作沒有獨立的虛擬畫面，請重新測試")
+        release_dir = _virtual_preview_root(release_id)
+        manifest = _read_display_manifest(release_dir / "manifest.json")
+        if (manifest.get("release_id") != release_id
+                or manifest.get("render_profile") != json.loads(job["settings_json"])["profile_key"]
+                or not isinstance(manifest.get("files"), list) or not manifest["files"]):
+            abort(409, description="DEVICE-002 虛擬畫面 Manifest 與這筆工作不一致")
+        # The job and release are revalidated on each download, not a production path.
+        download_url = url_for("rendering.virtual_preview_file", job_id=job_id, filename="frame")
+        download_url = download_url.removesuffix("frame")
+    manifest["download_base_url"] = download_url
     manifest["receiver"] = {
         "mode": "read_only",
         "server_time": datetime.now(timezone.utc).isoformat(),
@@ -376,23 +430,48 @@ def virtual_display_manifest():
     return response
 
 
+def _read_display_manifest(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        abort(404)
+    except (OSError, json.JSONDecodeError):
+        abort(500, description="DEVICE-002 發布 Manifest 無法讀取")
+
+
+@bp.get("/api/v1/virtual-display/jobs/<job_id>/files/<path:filename>")
+@login_required
+def virtual_preview_file(job_id: str, filename: str):
+    job = _virtual_preview_job(job_id)
+    if job["status"] != "completed":
+        abort(404)
+    release_id = _virtual_preview_result(job).get("preview_release_id")
+    if not isinstance(release_id, str):
+        abort(404)
+    return _display_file(_virtual_preview_root(release_id), filename)
+
+
 @bp.get("/api/v1/virtual-display/releases/<release_id>/files/<path:filename>")
 @login_required
 def virtual_display_file(release_id: str, filename: str):
     if _release_payload_pruned(release_id):
         abort(410, description="DEVICE-010 Release Payload 已依保留政策移除")
-    release_root = current_app.config["INKTIME_RELEASE_DIR"]
     try:
-        manifest_path = safe_join(release_root, f"{release_id}/manifest.json")
-        payload_path = safe_join(release_root, f"{release_id}/{filename}")
+        release_dir = safe_join(current_app.config["INKTIME_RELEASE_DIR"], release_id)
     except UnsafePathError:
         abort(400, description="PATH-001 路徑超出允許範圍")
-    if not manifest_path.is_file() or not payload_path.is_file() or payload_path == manifest_path:
-        abort(404)
+    return _display_file(release_dir, filename)
+
+
+def _display_file(release_dir: Path, filename: str):
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        abort(500, description="DEVICE-002 發布 Manifest 無法讀取")
+        manifest_path = safe_join(release_dir, "manifest.json")
+        payload_path = safe_join(release_dir, filename)
+    except UnsafePathError:
+        abort(400, description="PATH-001 路徑超出允許範圍")
+    if payload_path == manifest_path:
+        abort(404)
+    manifest = _read_display_manifest(manifest_path)
     file_entry = next(
         (
             item
@@ -406,15 +485,18 @@ def virtual_display_file(release_id: str, filename: str):
     expected_size = int(file_entry.get("size", -1))
     if not 0 <= expected_size <= 64 * 1024 * 1024:
         abort(500, description="DEVICE-002 發布檔案大小不合法")
-    with payload_path.open("rb") as stream:
-        payload = stream.read(expected_size + 1)
+    try:
+        with payload_path.open("rb") as stream:
+            payload = stream.read(expected_size + 1)
+    except FileNotFoundError:
+        abort(404)
     actual_sha256 = sha256(payload).hexdigest()
     if (
-        len(payload) != int(file_entry.get("size", -1))
+        len(payload) != expected_size
         or actual_sha256 != str(file_entry.get("sha256", "")).lower()
     ):
         abort(409, description="DEVICE-002 電子紙 Payload 大小或 SHA-256 驗證失敗")
-    response = send_file(payload_path, mimetype="application/octet-stream", max_age=0)
+    response = send_file(BytesIO(payload), mimetype="application/octet-stream", max_age=0, conditional=False)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-InkTime-Payload-SHA256"] = actual_sha256
     response.headers["X-InkTime-Payload-Bytes"] = str(len(payload))

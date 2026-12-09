@@ -304,12 +304,24 @@
     const pollStarted = performance.now();
     state.polls += 1;
     updateStats();
+    let keepPolling = true;
     try {
       const manifestResponse = await fetch(config.manifestUrl, {
         credentials: 'same-origin',
         cache: 'no-store',
         headers: {'Accept': 'application/json'},
       });
+      if (config.jobScoped && [404, 410].includes(manifestResponse.status)) {
+        const message = manifestResponse.status === 410
+          ? '本次測試畫面已過期或清除，請從維護頁重新執行。'
+          : '找不到本次測試畫面，請查看工作詳情。';
+        setConnection('error', '畫面無法取得');
+        document.getElementById('placeholder-title').textContent = '畫面無法取得';
+        document.getElementById('placeholder-detail').textContent = message;
+        debug('warn', message, 'preview-unavailable');
+        keepPolling = false;
+        return;
+      }
       if (manifestResponse.status === 404) {
         setConnection('waiting', '等待發布');
         debug('warn', '尚無可接收 Release；接收器保持輪詢。', 'waiting-release');
@@ -317,6 +329,19 @@
       }
       if (!manifestResponse.ok) throw new Error(await responseMessage(manifestResponse));
       const manifest = await manifestResponse.json();
+      if (config.jobScoped && manifest.preview_status) {
+        if (manifest.preview_status === 'pending') {
+          setConnection('waiting', '等待本次測試');
+          return;
+        }
+        const label = manifest.preview_status === 'no_content' ? '這次沒有產生畫面' : '這次沒有可顯示結果';
+        setConnection(manifest.preview_status === 'no_content' ? 'waiting' : 'error', label);
+        document.getElementById('placeholder-title').textContent = label;
+        document.getElementById('placeholder-detail').textContent = manifest.message || label;
+        debug('warn', manifest.message || label, 'preview-terminal');
+        keepPolling = false;
+        return;
+      }
       const currentFile = manifest.files?.[state.frameIndex];
       const currentKey = currentFile ? `${manifest.release_id}:${currentFile.name}:${currentFile.sha256}` : '';
       if (manifest.release_id === state.lastReleaseId && currentKey === state.lastFrameKey) {
@@ -328,13 +353,15 @@
       debug('info', `收到新 Manifest ${manifest.release_id}，從第 1 張開始顯示。`);
       await displayFrame(manifest, 0, {newRelease: manifest.release_id !== state.lastReleaseId});
       elements.stats.latency.textContent = `${Math.round(performance.now() - pollStarted)} ms`;
+      // Test manifests are immutable once produced; only the live production view polls forever.
+      if (config.jobScoped) keepPolling = false;
     } catch (error) {
       state.errors += 1;
       setConnection('error', '接收錯誤');
       updateStats();
       debug('error', window.inktimePlainMessage(error instanceof Error ? error.message : String(error)));
     } finally {
-      window.setTimeout(receive, pollMilliseconds);
+      if (keepPolling) window.setTimeout(receive, pollMilliseconds);
     }
   }
 

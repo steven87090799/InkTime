@@ -53,6 +53,24 @@ def provider(session=None, **kwargs):
                                    session=session or Session(), pricing=official_openai_pricing(), **kwargs)
 
 
+def test_sdk_initializes_with_an_environment_socks_proxy(monkeypatch):
+    # Construct the real SDK transport but never contact the proxy or a provider.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "socks5://127.0.0.1:9")
+
+    direct = OpenAIResponsesProvider(
+        name="OpenAI Direct", kind="openai", provider_id="direct-test",
+        base_url="https://api.openai.com/v1", api_key="sk-private-test",
+        pricing=official_openai_pricing(),
+    )
+    try:
+        assert direct.session.client.is_closed() is False
+    finally:
+        direct.session.close()
+
+
 @pytest.fixture
 def image(tmp_path):
     path = tmp_path / "synthetic.jpg"

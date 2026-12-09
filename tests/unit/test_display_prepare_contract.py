@@ -28,17 +28,13 @@ def test_display_prepare_consumes_every_supported_field():
     assert config.preparation_times(__import__("datetime").date(2026, 7, 22))[0].endswith("07:15:00")
 
 
-def test_schedule_preview_template_selects_multi_device_without_reselection():
+def test_schedule_preview_template_exposes_playlist_control_and_status():
     template = (
         Path(__file__).resolve().parents[2] / "inktime/app/web/templates/schedules.html"
     ).read_text(encoding="utf-8")
 
-    assert "choosePreviewDevice" in template
-    assert "window.inktimeConfirm" in template
-    assert "input:true" in template
-    assert "deviceIds.includes(value)" in template
-    assert "device_id:selectedDeviceId" in template
-    assert "playlistPreviewText" in template
+    assert 'class="secondary preview-playlist"' in template
+    assert 'class="test-status" aria-live="polite"' in template
 
 
 class EmptyRenderService:
