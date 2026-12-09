@@ -3,9 +3,9 @@ name: Publish commit roadmap
 "on":
   push:
     branches: [main]
-    paths:
-      - docs/reference/COMMIT_ROADMAP_ZH_TW.html
-      - .github/workflows/publish-commit-roadmap.yml
+  workflow_run:
+    workflows: [Publish InkTime Container Image]
+    types: [completed]
   workflow_dispatch:
 
 permissions: {}
@@ -15,26 +15,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    if: github.ref == 'refs/heads/main'
+  build:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24)
+        with:
+          python-version: "3.12"
+      - name: Install the locked Traditional Chinese converter
+        run: |
+          grep -i '^opencc==' requirements-locks/linux-amd64-py312.txt > "${RUNNER_TEMP}/roadmap-requirements.txt"
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r "${RUNNER_TEMP}/roadmap-requirements.txt"
+      - name: Generate the roadmap from main and version tags
+        run: python -m scripts.ci.build_commit_roadmap "${RUNNER_TEMP}/inktime-pages/index.html"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/inktime-pages
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      - name: Prepare the static roadmap
-        run: install -D -m 0644 docs/reference/COMMIT_ROADMAP_ZH_TW.html "${RUNNER_TEMP}/inktime-pages/index.html"
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: ${{ runner.temp }}/inktime-pages
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deployment

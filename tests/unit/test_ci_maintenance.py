@@ -1,17 +1,53 @@
 import io
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import zipfile
 
 import pytest
 import yaml
 
-from scripts.ci import repair_dependency_locks, reuse_validation
+from scripts.ci import build_commit_roadmap, repair_dependency_locks, reuse_validation
 from scripts.ci.repair_dependency_locks import eligible_pull, validate_requirements
 from scripts.ci.summarize_test_timings import summarize
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_roadmap_reuses_chinese_text_and_describes_english_dependency_commit():
+    date = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    chinese = build_commit_roadmap.Commit(
+        "1" * 40, date, "fix: 修复照片上传", "第二段描述。\n\nRoadmap-Summary: 上传照片时显示正确的进度。", (),
+    )
+    dependency = build_commit_roadmap.Commit(
+        "2" * 40, date, "build(deps): bump playwright from 1.64.1 to 1.65.2", "", (),
+    )
+    assert build_commit_roadmap.describe_commit(chinese) == ("修復照片上傳", "上傳照片時顯示正確的進度。")
+    assert build_commit_roadmap.describe_commit(dependency) == (
+        "將 playwright 更新至 1.65.2", "把 playwright 的版本由 1.64.1 更新為 1.65.2。",
+    )
+
+
+def test_roadmap_assigns_commits_once_when_tagging_and_promoting_a_release(monkeypatch):
+    date = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    base = build_commit_roadmap.Commit("1" * 40, date, "初版", "", ())
+    change = build_commit_roadmap.Commit("2" * 40, date, "新版", "", (base.sha,))
+    commits = [change, base]
+    tags = {"v1.0.0": [base.sha]}
+
+    def git(*args):
+        if args[0] == "for-each-ref":
+            return "\n".join(reversed(tags))
+        return "\n".join(tags[args[1].removeprefix("refs/tags/")])
+
+    monkeypatch.setattr(build_commit_roadmap, "git", git)
+    assert build_commit_roadmap.group_history(change.sha, commits) == {"unreleased": [change], "v1.0.0": [base]}
+    tags["v1.1.0-rc.1"] = [change.sha, base.sha]
+    tags["v1.1.0"] = tags["v1.1.0-rc.1"]
+    groups = build_commit_roadmap.group_history(change.sha, commits)
+    assert list(groups) == ["v1.1.0", "v1.1.0-rc.1", "v1.0.0"]
+    assert groups == {"v1.1.0": [], "v1.1.0-rc.1": [change], "v1.0.0": [base]}
 
 
 @pytest.mark.parametrize("changes,expected", [
