@@ -462,6 +462,34 @@ def test_backup_failure_cleans_temporary_files_without_publishing(tmp_path, monk
     assert list(service.backup_dir.iterdir()) == [existing]
 
 
+def test_backup_second_temp_allocation_failure_preserves_old_archive(tmp_path, monkeypatch):
+    import errno
+
+    import inktime.app.services.backups as module
+
+    database, service = make_service(tmp_path)
+    seed(database)
+    existing = service.create()
+    original = existing.read_bytes()
+    create_temp = module.tempfile.NamedTemporaryFile
+    handles = []
+
+    def fail_archive_allocation(*args, **kwargs):
+        if kwargs.get("prefix") == ".inktime-archive-":
+            raise OSError(errno.ENOSPC, "no space left for temporary archive")
+        handle = create_temp(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(module.tempfile, "NamedTemporaryFile", fail_archive_allocation)
+    with pytest.raises(OSError) as error:
+        service.create()
+    assert error.value.errno == errno.ENOSPC
+    assert len(handles) == 1 and handles[0].closed
+    assert list(service.backup_dir.iterdir()) == [existing]
+    assert existing.read_bytes() == original
+
+
 def test_backup_open_fd_keeps_destination_inode_and_rejects_source_symlink(tmp_path):
     import os
     import tempfile

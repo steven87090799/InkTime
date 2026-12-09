@@ -91,6 +91,7 @@
 .simulator-meta div span { color: var(--muted); font-size: 11px; }
 .simulator-meta div strong { font-size: 13px; }
 .simulator-meta a { text-decoration: none; text-align: center; }
+.simulator-meta[hidden], #download-result[hidden] { display: none; }
 .simulator-notes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
 .simulator-notes > div { display: grid; grid-template-columns: auto 1fr; gap: 12px; }
 .simulator-notes p { margin: 0; color: var(--muted); font-size: 13px; }

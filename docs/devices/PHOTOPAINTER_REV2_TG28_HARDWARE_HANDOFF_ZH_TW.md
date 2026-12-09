@@ -121,10 +121,9 @@ InkTime 暖啟動可能刷新，但完整斷電後只開 ALDO3，電子紙 contr
    自己也把 `axp_basic_sleep_start()` 註解掉；只有功耗測試範例會設定 REG26 PMIC sleep
    並關閉多路 LDO。InkTime 與官方功能程式一樣採 ESP deep sleep、EPD `POWER_OFF`，
    不能用官方規格反推 InkTime 已達標。
-2. **Audio_VCC 可能是未量測的常駐負載。** schematic 證明 ALDO3 供 ES7210／ES8311（2026-09-06 更正），
-   但 InkTime 目前只將 GPIO7 PA 拉 LOW。先增加 REG90／REG94 的唯讀診斷與 A/B 電流
-   證據；未量測前不要擴大 PMIC write allowlist。若證明差異顯著，再以獨立測試分支只做
-   REG90[2] read-modify-write，並驗證 cold boot、I²C、音訊保留與 full recovery。
+2. **Audio_VCC 維持供電。** ALDO3 供 ES7210／ES8311。實板冷啟動已確認關閉
+   REG90[2] 會使共用 I²C 失效。維持 ALDO3 上電、GPIO7 LOW、I²S 輸入且不初始化，
+   依[現行安全契約](PHOTOPAINTER_SAFETY_CONTRACT.md)使用唯讀診斷。
 3. **ALDO4／EPD_VCC 待機成本未知。** 不可直接套用 factory 的全 LDO shutdown；先前廣泛
    rail 變更曾讓共享 I²C 在 ESP-only reset 後卡 low。優先量測；若 ALDO4 是主要差異，
    才設計「sleep 前 snapshot REG80／90／91、受控 PMIC sleep、wake 後 readback／restore」

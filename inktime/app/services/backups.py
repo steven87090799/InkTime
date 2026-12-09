@@ -209,12 +209,12 @@ class BackupService:
             dir=self.backup_dir, prefix=".inktime-db-", suffix=".sqlite3", delete=False
         )
         temporary_db = Path(db_handle.name)
-        zip_handle = tempfile.NamedTemporaryFile(
-            dir=self.backup_dir, prefix=".inktime-archive-", suffix=".zip", delete=False
-        )
-        temporary_archive = Path(zip_handle.name)
-        zip_handle.close()
+        temporary_archive: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.backup_dir, prefix=".inktime-archive-", suffix=".zip", delete=False
+            ) as zip_handle:
+                temporary_archive = Path(zip_handle.name)
             counts = self._copy_database(db_handle.fileno(), include_secrets=include_secrets)
             db_handle.close()
             settings = self._settings_export(temporary_db, include_secrets=include_secrets)
@@ -283,7 +283,8 @@ class BackupService:
         finally:
             db_handle.close()
             temporary_db.unlink(missing_ok=True)
-            temporary_archive.unlink(missing_ok=True)
+            if temporary_archive is not None:
+                temporary_archive.unlink(missing_ok=True)
 
     @staticmethod
     def _schema_version(path: Path) -> int:

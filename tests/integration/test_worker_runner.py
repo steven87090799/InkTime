@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -472,36 +474,83 @@ def test_release_requested_by_ui_runs_as_background_job(client, app, monkeypatch
     assert published and published[0][0] == []
 
 
-@pytest.mark.parametrize("size,has_content", [((800, 480), True), ((480, 800), False)])
-def test_virtual_display_inbox_scans_and_publishes_without_provider(client, app, tmp_path, size, has_content):
+@pytest.mark.parametrize("mode,has_content", [("photo_only", True), ("photo_caption", False)])
+def test_virtual_display_inbox_scans_and_previews_without_provider_or_formal_release(
+    client, app, tmp_path, mode, has_content,
+):
     from tests.conftest import create_admin, csrf, login
 
     root = tmp_path / "simulation-photos"
     root.mkdir()
-    Image.effect_noise(size, 100).convert("RGB").save(root / "receiver-test.png")
+    Image.effect_noise((800, 480), 100).convert("RGB").save(root / "receiver-test.png")
     app.config["INKTIME_PHOTO_DIR"] = root
     create_admin(app)
     login(client)
+
+    publisher = app.extensions["inktime_release_publisher"]
+    settings = app.extensions["inktime_settings_repository"]
+    settings.update("render.content_mode", mode, changed_by="test", source_ip="test")
+    settings.update("render.profile", "safe_4c", changed_by="test", source_ip="test")
+    old_release = publisher.publish(
+        [("formal", Image.new("RGB", (480, 800), "gold"))],
+        profile_key="safe_4c", dither="none", color_distance="rgb", dither_strength=0,
+    )
+    old_release_id = old_release["release_id"]
+    pointers = publisher.pointer_snapshot(["safe_4c"])
 
     response = client.post(
         "/api/v1/maintenance/virtual-display",
         headers={"X-CSRF-Token": csrf(client)},
     )
-
     assert response.status_code == 202
-    assert response.json["receiver_url"] == "/virtual-display"
     job_id = response.json["id"]
+    assert response.json["receiver_url"] == f"/virtual-display?job_id={job_id}"
+    assert client.get(response.json["receiver_url"]).status_code == 200
+    assert client.get(response.json["detail_url"]).status_code == 200
+    manifest_url = f"/api/v1/virtual-display/manifest?job_id={job_id}"
+    pending = client.get(manifest_url)
+    assert pending.status_code == 202
+    assert pending.json["preview_status"] == "pending"
+    assert "release_id" not in pending.json
+
     assert WorkerRunner(app).run_once() == 1
     job = app.extensions["inktime_job_repository"].get(job_id)
     assert job["status"] == "completed"
-    profile_key = str(app.extensions["inktime_settings_repository"].get("render.profile"))
-    manifest = client.get(f"/api/v1/virtual-display/manifest?profile={profile_key}")
-    assert manifest.status_code == 404
+    assert publisher.pointer_snapshot(["safe_4c"]) == pointers
+    formal = client.get("/api/v1/virtual-display/manifest?profile=safe_4c")
+    assert formal.json["release_id"] == old_release_id
+
+    manifest = client.get(manifest_url)
+    assert manifest.status_code == 200
     with app.extensions["inktime_database"].session() as connection:
         item = connection.execute("SELECT result_json,attempts FROM job_items WHERE job_id=?", (job_id,)).fetchone()
-    assert json.loads(item["result_json"])["outcome"] == "no_content"
-    assert item["attempts"] == 1
-    assert WorkerRunner(app).run_once() == 0
-    with app.extensions["inktime_database"].session() as connection:
         assert connection.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM api_usage").fetchone()[0] == 0
+        for table in ("releases", "display_history", "photo_selection_runs", "device_render_releases"):
+            assert connection.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] == 0  # noqa: S608
+    result = json.loads(item["result_json"])
+    if has_content:
+        release_id = result["preview_release_id"]
+        assert release_id == manifest.json["release_id"] != old_release_id
+        assert not (publisher.root / release_id).exists()
+        entry = manifest.json["files"][0]
+        assert entry["sha256"] != old_release["files"][0]["sha256"]
+        payload = client.get(manifest.json["download_base_url"] + entry["name"])
+        assert payload.status_code == 200
+        assert sha256(payload.data).hexdigest() == entry["sha256"]
+        assert len(payload.data) == 96_000
+        store = app.extensions["inktime_virtual_preview_store"]
+        archived_dir = store.release_directory(release_id)
+        os.utime(archived_dir, (1, 1))
+        assert client.get(manifest_url).status_code == 410
+        assert store.cleanup() == 1
+        assert not archived_dir.exists()
+        assert publisher.pointer_snapshot(["safe_4c"]) == pointers
+    else:
+        assert result["outcome"] == "no_content"
+        assert manifest.json["preview_status"] == "no_content"
+        assert "v6 AI 安全分析" in manifest.json["message"]
+        assert "release_id" not in manifest.json
+        assert "掃描完成，但這次沒有產生虛擬畫面" in client.get(response.json["detail_url"]).text
+    assert item["attempts"] == 1
+    assert WorkerRunner(app).run_once() == 0
