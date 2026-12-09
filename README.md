@@ -1,6 +1,6 @@
 # InkTime｜照片分析與電子紙回憶管理平台
 
-> 本分支文件更新 2026-11-03；原始碼基準以目前 checkout 為準；部署中的版本請從 Web「診斷」頁確認 Git revision。SQLite Migration 83、AI Schema v6、ESP32 2.8.10（HTTP JSON 接收修復；尚未刷機）；「補齊模型資訊」可選每月 US$40 的 OpenAI 近期顯示優先模式，或使用專用免費模型。[GPS／地標原型與成本研究](docs/experiments/GPS_LOCATION_20261022.md) 仍需手動啟用。詳細版本、預設值與驗收邊界見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)。
+> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 83、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.10 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
 
 [English README](README.en.md) · [HTML 手冊與文件入口](USER_MANUAL.html) · [完整 Markdown 文件地圖](docs/README.md) · [完整程式流程圖](#完整程式流程圖從啟動照片分析到電子紙顯示) · [快速開始](docs/getting-started/QUICK_START_ZH_TW.md) · [電子紙模擬器](docs/guides/EPAPER_SIMULATOR_ZH_TW.md) · [N100 Docker 部署規格](docs/operations/DOCKER_GUIDE_ZH_TW.md) · [完整上線指南](docs/operations/PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md) · [NAS Tag 更新](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md) · [ESP32／電子紙指南](docs/devices/ESP32_GUIDE_ZH_TW.md) · [ESP32 自動配對與憑證](docs/devices/ESP32_AUTOMATIC_PAIRING_ZH_TW.md) · [Waveshare PhotoPainter](docs/devices/WAVESHARE_PHOTOPAINTER_ZH_TW.md) · [ESP32 TLS／配網信任根](docs/devices/ESP32_TLS_PROVISIONING_ZH_TW.md) · [OpenRouter Provider](docs/providers/OPENROUTER_ZH_TW.md) · [模型 Benchmark](docs/providers/MODEL_BENCHMARK_ZH_TW.md) · [資源與低功耗](docs/operations/N100_RESOURCE_GUIDE_ZH_TW.md) · [Log 指南](docs/operations/LOGGING_GUIDE_ZH_TW.md)
 
@@ -18,7 +18,19 @@ InkTime 會在本地掃描相簿、擷取 EXIF 與品質特徵，先辨識重複
 | 決定是否使用 AI 與付費 | [分析模式與資料去向](#分析模式與資料去向)、[成本](#token-與成本控制) | [Provider](docs/guides/API_PROVIDER_GUIDE_ZH_TW.md)、[成本指南](docs/reference/TOKEN_COST_GUIDE_ZH_TW.md) |
 | 看懂系統怎麼運作 | [架構](#架構)、[完整流程](#完整程式流程圖從啟動照片分析到電子紙顯示) | [架構責任與流程](docs/architecture/ARCHITECTURE_ZH_TW.md) |
 | 維護既有部署 | [更新與備份](#更新遷移與回滾)、[狀態判讀](#如何確認系統真的完成工作) | [NAS 更新](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md)、[備份還原](docs/operations/BACKUP_RESTORE_ZH_TW.md) |
+| 查版本、下載安裝包 | [選擇版本](#選擇版本) | [版本紀錄](docs/reference/CHANGELOG.md)、[GitHub Releases](https://github.com/steven87090799/InkTime/releases) |
 | 修改程式且少讀文件 | [AI 修改入口](#ai-修改入口) | [AGENTS.md](AGENTS.md)；已知位置直接處理 |
+
+## 選擇版本
+
+| 需求 | 使用的版本 | 如何取得 |
+|---|---|---|
+| NAS 跟進穩定發布 | `ghcr.io/steven87090799/inktime:latest` | 現有 UGREEN Compose 專案維持 `pull_policy: always`；穩定版本發布後按「重新部署」。[最新正式版](https://github.com/steven87090799/InkTime/releases/latest) |
+| 固定一版 NAS 映像 | 已發布的 `vX.Y.Z` | 在 Releases 下載同版 NAS 安裝包及 `SHA256SUMS`，保留固定標籤以利核對與回復。[所有版本](https://github.com/steven87090799/InkTime/releases) |
+| 試用預發布 | 明確指定 Releases 的 `vX.Y.Z-rc.N` 標籤 | 依該版說明拉取候選映像，並在上線前核對測試範圍。[NAS 部署指南](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md) |
+| 更新相框韌體 | 對應硬體的 ESP32 韌體及板型 | 依板型與分割配置選擇產物，核對來源提交、雜湊與安全更新步驟。[PhotoPainter 指南](docs/devices/WAVESHARE_PHOTOPAINTER_ZH_TW.md) |
+
+部署前檢查 Releases 的安裝包及 `release.json`，其中列出映像標籤、digest、來源提交、平台與部署契約。部署後使用 Web「診斷」與 `/health/ready` 核對執行版本和服務健康。相框端的缺圖提醒、排程重試與電量回報修正要在更新對應韌體後驗收，可用裝置同步、畫面實測及 Web 裝置管理頁逐項確認。
 
 ## 分析模式與資料去向
 
@@ -676,7 +688,7 @@ flowchart TD
 
 需求：Docker Engine 24+ 與 Compose v2。先選擇正式 NAS 或本機開發流程。
 
-UGREEN Compose 專案可使用預設的 `latest` 與 `pull_policy: always`：完成一次 `.env`、私有 GHCR 憑證與資料／照片路徑設定後，每次穩定版發布只要按「重新部署」即可追上新版。這條簡便路徑不會執行下方更新器的前置檢查或建立更新前 recovery point；完整說明見[NAS 更新指南](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md)。
+UGREEN Compose 專案可使用預設的 `latest` 與 `pull_policy: always`。先設定 `.env` 和資料／照片路徑。GHCR 套件若要求授權，請在 NAS 的 Registry 設定登入。更新前先備份並保留現有資料掛載、唯讀照片掛載、環境變數和連接埠，穩定版發布後按「重新部署」。需要更新器的前置檢查與 recovery point 時，使用下方 CLI 流程。完整步驟見[NAS 更新指南](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md)。
 
 若要使用更新器的前置驗證與 recovery point，準備同版部署檔、`.env.nas`、已存在且互不巢狀的 canonical 資料／照片目錄與實際 URL，再確認 GHCR 版本已發布後執行：
 
