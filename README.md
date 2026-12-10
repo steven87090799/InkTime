@@ -1,6 +1,6 @@
 # InkTime｜照片分析與電子紙回憶管理平台
 
-> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 83、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.10 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
+> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 83、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.11 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
 
 [English README](README.en.md) · [HTML 手冊與文件入口](USER_MANUAL.html) · [完整 Markdown 文件地圖](docs/README.md) · [完整程式流程圖](#完整程式流程圖從啟動照片分析到電子紙顯示) · [快速開始](docs/getting-started/QUICK_START_ZH_TW.md) · [電子紙模擬器](docs/guides/EPAPER_SIMULATOR_ZH_TW.md) · [N100 Docker 部署規格](docs/operations/DOCKER_GUIDE_ZH_TW.md) · [完整上線指南](docs/operations/PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md) · [NAS Tag 更新](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md) · [ESP32／電子紙指南](docs/devices/ESP32_GUIDE_ZH_TW.md) · [ESP32 自動配對與憑證](docs/devices/ESP32_AUTOMATIC_PAIRING_ZH_TW.md) · [Waveshare PhotoPainter](docs/devices/WAVESHARE_PHOTOPAINTER_ZH_TW.md) · [ESP32 TLS／配網信任根](docs/devices/ESP32_TLS_PROVISIONING_ZH_TW.md) · [OpenRouter Provider](docs/providers/OPENROUTER_ZH_TW.md) · [模型 Benchmark](docs/providers/MODEL_BENCHMARK_ZH_TW.md) · [資源與低功耗](docs/operations/N100_RESOURCE_GUIDE_ZH_TW.md) · [Log 指南](docs/operations/LOGGING_GUIDE_ZH_TW.md)
 

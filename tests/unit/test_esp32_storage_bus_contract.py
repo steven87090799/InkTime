@@ -432,7 +432,8 @@ def test_batch_preflight_and_mount_recovery_are_fail_closed():
     load = support[support.index("bool PhotoPainterSupport::loadFormalFrame("):
                    support.index("bool PhotoPainterSupport::convertFrame(")]
     assert "attempt < 2" in load
-    assert load.count("&& FFat.rename(backupPath, finalPath)) continue;") == 3
+    assert 'const char* path = primary ? finalPath : backupPath;' in load
+    assert load.index("validateFormalFrameHeader(") < load.index("if (invalidPrimary) FFat.remove(finalPath)")
     sweep = support[support.index("void PhotoPainterSupport::recoverFormalFrameArtifacts()"):
                     support.index("bool PhotoPainterSupport::runFormalFrameGc(")]
     assert "count < kFormalFrameGcMaxScansPerWake" in sweep

@@ -923,28 +923,30 @@ bool PhotoPainterSupport::loadFormalFrame(
     cacheStatus_ = CacheStatus::Error;
     return false;
   }
-  if (!FFat.exists(finalPath) && FFat.exists(backupPath)) FFat.rename(backupPath, finalPath);
+  bool invalidPrimary = false;
+  cacheStatus_ = CacheStatus::Miss;
   for (uint8_t attempt = 0; attempt < 2; ++attempt) {
-    File file = FFat.open(finalPath, FILE_READ);
-    if (!file || static_cast<size_t>(file.size())
-        != sizeof(FormalFrameHeader) + kPhotoPainterFrameBytes) {
-      if (file) file.close();
-      if (FFat.exists(finalPath)) FFat.remove(finalPath);
-      if (attempt == 0 && FFat.exists(backupPath)
-          && FFat.rename(backupPath, finalPath)) continue;
-      cacheStatus_ = CacheStatus::Miss;
-      return false;
+    const bool primary = attempt == 0;
+    const char* path = primary ? finalPath : backupPath;
+    if (!FFat.exists(path)) continue;
+    File file = FFat.open(path, FILE_READ);
+    if (!file) {
+      cacheStatus_ = CacheStatus::Error;
+      continue;
+    }
+    if (static_cast<size_t>(file.size()) != sizeof(FormalFrameHeader) + kPhotoPainterFrameBytes) {
+      file.close();
+      if (primary) invalidPrimary = true;
+      cacheStatus_ = CacheStatus::Invalid;
+      continue;
     }
     FormalFrameHeader header = {};
     const size_t headerReceived = file.read(reinterpret_cast<uint8_t*>(&header), sizeof(header));
     storageReadBytes_ += static_cast<uint32_t>(headerReceived);
     if (headerReceived != sizeof(header)) {
       file.close();
-      FFat.remove(finalPath);
-      if (attempt == 0 && FFat.exists(backupPath)
-          && FFat.rename(backupPath, finalPath)) continue;
-      cacheStatus_ = CacheStatus::Invalid;
-      return false;
+      cacheStatus_ = CacheStatus::Error;
+      continue;
     }
     uint8_t* framebuffer = allocateWireBuffer(kPhotoPainterFrameBytes);
     if (framebuffer == nullptr) {
@@ -963,17 +965,26 @@ bool PhotoPainterSupport::loadFormalFrame(
       total += received;
     }
     file.close();
-    if (total != kPhotoPainterFrameBytes
-        || validateFormalFrameHeader(
-             header, sourceSha256, rotation, framebuffer, total) != CacheValidation::Valid) {
+    if (total != kPhotoPainterFrameBytes) {
       heap_caps_free(framebuffer);
-      FFat.remove(finalPath);
-      if (attempt == 0 && FFat.exists(backupPath)
-          && FFat.rename(backupPath, finalPath)) continue;
-      cacheStatus_ = CacheStatus::Invalid;
-      return false;
+      cacheStatus_ = CacheStatus::Error;
+      continue;
     }
-    FFat.remove(backupPath);
+    if (validateFormalFrameHeader(header, sourceSha256, rotation, framebuffer, total)
+        != CacheValidation::Valid) {
+      heap_caps_free(framebuffer);
+      if (primary) invalidPrimary = true;
+      cacheStatus_ = CacheStatus::Invalid;
+      continue;
+    }
+    if (primary) {
+      FFat.remove(backupPath);
+    } else {
+      // Only a fully verified backup may replace an invalid primary. An open
+      // error or short read leaves both copies in place for the next wake.
+      if (invalidPrimary) FFat.remove(finalPath);
+      if (!FFat.exists(finalPath)) FFat.rename(backupPath, finalPath);
+    }
     *output = framebuffer;
     cacheStatus_ = CacheStatus::Hit;
     return true;
