@@ -29,7 +29,11 @@ def test_wake_recovery_across_boots(tmp_path, profile):
         functions += section(sketch, "static void stopNetworkBeforeDisplay(Config *onlineConfig) {", "static constexpr uint32_t kPairingPoll")
         functions += section(sketch, "static void saveCompletedRefresh", "void reportDeviceStatus(Config &cfg, bool displayUpdated) {")
         if profile == "enhanced":
+            functions += section(sketch, "static time_t scheduleOfflineRecovery(", "\n#endif")
             functions += section(sketch, "static void offlineScheduleDeadlines", "\n#endif")
+            functions += "bool manualDownload(Config& cfg, bool userButtonWake) {\n"
+            functions += section(sketch, "    if (userButtonWake &&", "    if (timerRequestedNetwork")
+            functions += "  return false;\n}\n"
             functions += "void timerDecision(bool& recoverOfflineClock, time_t rtcEpoch) {\n"
             functions += section(sketch, "    recoverOfflineClock = !photoPainter.readRtc", "    enhancedNetworkWakeRequested = true;")
             functions += "    enhancedNetworkWakeRequested = true;\n}\n"

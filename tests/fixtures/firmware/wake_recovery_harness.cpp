@@ -6,8 +6,12 @@
 #include <sys/time.h>
 #include "offline_schedule_core.h"
 
-using String = std::string;
-struct Config { int tz_offset_minutes = 0, prefetch_lead_minutes = 5; } cfg;
+struct String : std::string {
+  using std::string::string;
+  using std::string::operator=;
+  bool isEmpty() const { return empty(); }
+};
+struct Config { int tz_offset_minutes = 0, prefetch_lead_minutes = 5; String button_wake_action = "local_next"; } cfg;
 constexpr time_t kPairingMinimumEpoch = 1600000000;
 constexpr uint64_t kNtpDueIntervalSeconds = 7 * 86400;
 constexpr time_t monday = 1800000000;
@@ -35,6 +39,8 @@ constexpr int SNTP_SYNC_STATUS_COMPLETED = 1;
 int sntp_get_sync_status() { return ntpAvailable ? 1 : 0; }
 struct { bool ntp_sync_attempted, ntp_sync_succeeded; uint32_t ntp_sync_ms; } runtimeTelemetry;
 struct {
+  bool held = false;
+  bool forceNetworkRefresh() const { return held; }
   bool readRtc(time_t& value) { value = rtc; return value != 0; }
   bool writeRtc(time_t value) {
     if (rtcWritable) rtc = incorrectReadback ? value - 60 : value;
@@ -53,6 +59,10 @@ struct {
   std::map<String, uint32_t> values;
   bool begin(const char*, bool) { return true; }
   void end() {}
+  bool getBool(const char* key, bool fallback) { return values.count(key) ? values.at(key) != 0 : fallback; }
+  size_t putBool(const char* key, bool value) { values[key] = value; return 1; }
+  bool isKey(const char* key) { return values.count(key); }
+  bool remove(const char* key) { return values.erase(key); }
   size_t putULong(const char* key, uint32_t value) { values[key] = value; return 4; }
   uint32_t getULong(const char* key, uint32_t fallback) {
     return values.count(key) ? values.at(key) : fallback;
@@ -62,15 +72,22 @@ void recordNvsWrite() {}
 
 bool enhancedNetworkWakeRequested, enhancedOfflineRetryWakeRequested;
 Config g_cfg;
-static int64_t retry;
-bool loadOfflineRetryState(uint8_t&, int64_t& epoch, int64_t& bound) {
-  epoch = retry; bound = 0; return retry != 0;
+static int64_t retry, storedBound;
+static uint8_t storedAttempt;
+bool loadOfflineRetryState(uint8_t& attempt, int64_t& epoch, int64_t& bound) {
+  epoch = retry; bound = storedBound; attempt = storedAttempt; return retry != 0;
 }
-time_t scheduleOfflineRecovery(time_t at, int64_t server = 0, int64_t slot = 0, bool persist = true) {
-  const auto plan = inktime::buildOfflineRetryPlan(at, 0, server, slot);
-  if (persist) retry = plan.sleepUntilEpoch;
-  return plan.sleepUntilEpoch;
+void saveOfflineRetryState(uint8_t attempt, int64_t epoch, int64_t bound) {
+  storedAttempt = attempt; retry = epoch; storedBound = bound;
 }
+static bool offlineScheduleTxnBlocked, offlineDeliveryModeMismatchDetected, offlineScheduleTransientFailure;
+static bool currentPrefetchOnly, currentDisplaySkipped;
+static String lastDeviceErrorCode, lastDeviceErrorMessage;
+static int downloads;
+bool downloadOfflineScheduleAndFrames(Config&) { ++downloads; return true; }
+bool downloadLatestPhotoBin(Config&) { assert(false); return false; }
+bool shouldSkipCurrentDisplay(Config&) { return false; }
+bool loadOfflineScheduledLocalFrame(Config&, time_t, bool) { return true; }
 static bool active = true, fixed = true;
 bool activeOfflineEpochs(time_t, time_t& display, time_t& end, time_t& prefetch) {
   display = monday + 7200; end = monday + 86400; prefetch = 0; return active;
@@ -112,7 +129,7 @@ int main() {
   rtc = wake;
   timerDecision(recovery, 0);
   assert(!recovery && enhancedNetworkWakeRequested && retry > rtc);
-  active = false; retry = 0;
+  active = false; retry = 0; storedAttempt = 0;
   offlineScheduleDeadlines(cfg, monday, wake, sync, false);
   assert(wake == monday + 900 && sync == wake && retry == 0);
   offlineScheduleDeadlines(cfg, monday, wake, sync, true);
@@ -120,18 +137,27 @@ int main() {
   retry = 0; active = true; fixed = false;
   offlineScheduleDeadlines(cfg, monday, wake, sync, false);
   assert(sync == monday + 6900 && wake == sync);
+  assert(!manualDownload(cfg, true) && downloads == 0);
+  photoPainter.held = true;
+  assert(manualDownload(cfg, true) && downloads == 1);
+  photoPainter.held = false;
+  cfg.button_wake_action = "check_new";
+  assert(manualDownload(cfg, true) && downloads == 2);
+  assert(!manualDownload(cfg, false) && downloads == 2);
 #else
   assert(syncTime(cfg, local) && now == monday + 86400 && ntpRequests == 0);
   now = monday + 8 * 86400;
   assert(syncTime(cfg, local) && ntpRequests == 1);
   // Cold boot with only a persisted TLS time floor. A second seed in syncTime
   // must not mistake this snapshot for a running system clock.
-  now = 0; usingSavedClock = false;
+  now = 0;
   assert(!seedTimeFromRtc(cfg, local) && now == snapshot);
   ntpAvailable = false;
   assert(!syncTime(cfg, local) && ntpRequests == 2);
+  now += 86400;  // Deep sleep advanced the untrusted clock after a failed NTP attempt.
+  assert(!seedTimeFromRtc(cfg, local) && prefs.getBool("clock_floor", false));
   ntpAvailable = true;
-  assert(syncTime(cfg, local) && !usingSavedClock && ntpRequests == 3);
+  assert(syncTime(cfg, local) && !prefs.isKey("clock_floor") && ntpRequests == 3);
 #endif
   stopNetworkBeforeDisplay(nullptr);
   assert(networkClosedForDisplay && reports == 0);

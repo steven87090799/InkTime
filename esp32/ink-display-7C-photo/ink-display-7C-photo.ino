@@ -664,7 +664,7 @@ static void clearConfigNVS() {
     if (legacyCleared) recordNvsWrite();
     if (legacyCleared && prefs.begin("dashcfg", true)) {
       const char* keys[] = {
-        "last_epoch", "last_ntp", "wifi_bssid", "wifi_channel",
+        "last_epoch", "last_ntp", "clock_floor", "wifi_bssid", "wifi_channel",
         "offretry_try", "offretry_epoch", "offretry_next", "pwr_retry", "refresh_ms",
         "ack_item", "ack_version", "ack_event", "ack_attempt", "ack_next",
         "ssid", "pass", "hostport", "ca_pem", "devtoken", "tzmin", "tz",
@@ -3177,11 +3177,6 @@ static bool localTimeFromSystemClock(struct tm& outLocal) {
   return true;
 }
 
-#if !INKTIME_PHOTOPAINTER_ENABLED
-// A saved NTP sample can bootstrap TLS, but cannot measure time spent asleep.
-static bool usingSavedClock = false;
-#endif
-
 static bool seedTimeFromRtc(const Config& cfg, struct tm& outLocal) {
 #if INKTIME_PHOTOPAINTER_ENABLED
   time_t rtcEpoch = 0;
@@ -3194,11 +3189,21 @@ static bool seedTimeFromRtc(const Config& cfg, struct tm& outLocal) {
   }
 #else
   applyFixedTimezoneWithoutNtp(cfg.tz_offset_minutes);
-  if (localTimeFromSystemClock(outLocal)) return !usingSavedClock;
+  if (localTimeFromSystemClock(outLocal)) {
+    if (!prefs.begin("dashcfg", true)) return false;
+    const bool trusted = !prefs.getBool("clock_floor", false);
+    prefs.end();
+    return trusted;
+  }
   time_t storedEpoch = 0;
   if (loadLastTimeEpoch(storedEpoch)
       && storedEpoch >= static_cast<time_t>(kPairingMinimumEpoch)) {
-    usingSavedClock = true;
+    // A cold-boot TLS time floor may survive a subsequent deep sleep.
+    // Persist its provenance before changing the clock, even across resets.
+    if (!prefs.begin("dashcfg", false)) return false;
+    const bool marked = prefs.getBool("clock_floor", false) || prefs.putBool("clock_floor", true) > 0U;
+    prefs.end();
+    if (!marked) return false;
     struct timeval value = {storedEpoch, 0};
     settimeofday(&value, nullptr);
     localtime_r(&storedEpoch, &outLocal);
@@ -3253,7 +3258,10 @@ bool syncTime(const Config &cfg, struct tm &outLocal, bool forceNtp = false) {
               || readback < nowEpoch || readback - nowEpoch > 2) return false;
         }
 #else
-        usingSavedClock = false;
+        if (prefs.begin("dashcfg", false)) {
+          if (prefs.isKey("clock_floor") && prefs.remove("clock_floor")) recordNvsWrite();
+          prefs.end();
+        }
 #endif
       }
       runtimeTelemetry.ntp_sync_succeeded = true;
