@@ -213,7 +213,7 @@ GxEPD2_7C<
 #define DEVICE_PAIRING_CLAIM_PATH "/api/device/v1/pairing/claim"
 #define DEVICE_PAIRING_CONFIRM_PATH "/api/device/v1/pairing/confirm"
 #define DEVICE_PAIRING_REPAIR_PERMISSION_PATH "/api/device/v1/pairing/repair-permission"
-#define INKTIME_FIRMWARE_VERSION "2.8.10"
+#define INKTIME_FIRMWARE_VERSION "2.8.11"
 
 static constexpr uint8_t kQueueAckBatchMaxEvents = 8U;
 static constexpr size_t kQueueAckBatchMaxBodyBytes = 12U * 1024U;
@@ -664,8 +664,8 @@ static void clearConfigNVS() {
     if (legacyCleared) recordNvsWrite();
     if (legacyCleared && prefs.begin("dashcfg", true)) {
       const char* keys[] = {
-        "last_epoch", "last_ntp", "wifi_bssid", "wifi_channel",
-        "offretry_try", "offretry_epoch", "offretry_next", "pwr_retry",
+        "last_epoch", "last_ntp", "clock_floor", "wifi_bssid", "wifi_channel",
+        "offretry_try", "offretry_epoch", "offretry_next", "pwr_retry", "refresh_ms",
         "ack_item", "ack_version", "ack_event", "ack_attempt", "ack_next",
         "ssid", "pass", "hostport", "ca_pem", "devtoken", "tzmin", "tz",
         "hour", "minute", "rot180", "prefetch", "delivery", "button", "cfgver", "scnt",
@@ -787,7 +787,8 @@ static void clearOfflineRetryState() {
 }
 
 static time_t scheduleOfflineRecovery(
-  time_t nowEpoch, int64_t serverRetryEpoch = 0, int64_t nextSlotEpoch = 0) {
+  time_t nowEpoch, int64_t serverRetryEpoch = 0, int64_t nextSlotEpoch = 0,
+  bool persist = true) {
   if (nowEpoch <= 0) return 0;
   uint8_t attempt = 0U;
   int64_t storedEpoch = 0;
@@ -803,7 +804,7 @@ static time_t scheduleOfflineRecovery(
   }
   const inktime::OfflineRetryPlan plan = inktime::buildOfflineRetryPlan(
     static_cast<uint64_t>(nowEpoch), attempt, serverRetryEpoch, slotBound);
-  saveOfflineRetryState(plan.nextAttempt, static_cast<int64_t>(plan.sleepUntilEpoch), slotBound);
+  if (persist) saveOfflineRetryState(plan.nextAttempt, static_cast<int64_t>(plan.sleepUntilEpoch), slotBound);
   return static_cast<time_t>(plan.sleepUntilEpoch);
 }
 #endif
@@ -3187,14 +3188,26 @@ static bool seedTimeFromRtc(const Config& cfg, struct tm& outLocal) {
     return true;
   }
 #else
+  applyFixedTimezoneWithoutNtp(cfg.tz_offset_minutes);
+  if (localTimeFromSystemClock(outLocal)) {
+    if (!prefs.begin("dashcfg", true)) return false;
+    const bool trusted = !prefs.getBool("clock_floor", false);
+    prefs.end();
+    return trusted;
+  }
   time_t storedEpoch = 0;
   if (loadLastTimeEpoch(storedEpoch)
       && storedEpoch >= static_cast<time_t>(kPairingMinimumEpoch)) {
-    applyFixedTimezoneWithoutNtp(cfg.tz_offset_minutes);
+    // A cold-boot TLS time floor may survive a subsequent deep sleep.
+    // Persist its provenance before changing the clock, even across resets.
+    if (!prefs.begin("dashcfg", false)) return false;
+    const bool marked = prefs.getBool("clock_floor", false) || prefs.putBool("clock_floor", true) > 0U;
+    prefs.end();
+    if (!marked) return false;
     struct timeval value = {storedEpoch, 0};
     settimeofday(&value, nullptr);
     localtime_r(&storedEpoch, &outLocal);
-    return true;
+    return false;
   }
 #endif
   return localTimeFromSystemClock(outLocal);
@@ -3238,7 +3251,17 @@ bool syncTime(const Config &cfg, struct tm &outLocal, bool forceNtp = false) {
         saveLastTimeEpoch(nowEpoch);
         saveLastNtpEpoch(nowEpoch);
 #if INKTIME_PHOTOPAINTER_ENABLED
-        photoPainter.writeRtc(nowEpoch);
+        const bool rtcWritten = photoPainter.writeRtc(nowEpoch);
+        if (forceNtp) {
+          time_t readback = 0;
+          if (!rtcWritten || !photoPainter.readRtc(readback)
+              || readback < nowEpoch || readback - nowEpoch > 2) return false;
+        }
+#else
+        if (prefs.begin("dashcfg", false)) {
+          if (prefs.isKey("clock_floor") && prefs.remove("clock_floor")) recordNvsWrite();
+          prefs.end();
+        }
 #endif
       }
       runtimeTelemetry.ntp_sync_succeeded = true;
@@ -3253,7 +3276,7 @@ bool syncTime(const Config &cfg, struct tm &outLocal, bool forceNtp = false) {
   runtimeTelemetry.ntp_sync_ms = millis() - started;
 #if INKTIME_PHOTOPAINTER_ENABLED
   time_t rtcEpoch = 0;
-  if (photoPainter.readRtc(rtcEpoch)
+  if (!forceNtp && photoPainter.readRtc(rtcEpoch)
       && rtcEpoch >= static_cast<time_t>(kPairingMinimumEpoch)) {
     applyFixedTimezoneWithoutNtp(cfg.tz_offset_minutes);
     struct timeval value = {rtcEpoch, 0};
@@ -3265,7 +3288,7 @@ bool syncTime(const Config &cfg, struct tm &outLocal, bool forceNtp = false) {
     return true;
   }
 #endif
-  return false;
+  return !forceNtp && seeded && localTimeFromSystemClock(outLocal);
 }
 
 static bool normalizedBackendBase(const Config &cfg, String &base) {
@@ -3311,13 +3334,9 @@ static void closeWakeHttpSession() {
 }
 
 static void stopNetworkBeforeDisplay(Config *onlineConfig) {
-#if INKTIME_PHOTOPAINTER_ENABLED
-  // This is the last authenticated status opportunity before the radio is
-  // shut down. An offline/local-button display passes no configuration.
+  // Both 7.3-inch profiles have one online report before panel refresh.
+  // A local button wake passes no configuration and keeps the radio off.
   if (onlineConfig != nullptr && !deviceAuthInvalid) reportDeviceStatus(*onlineConfig, false);
-#else
-  (void)onlineConfig;
-#endif
   closeWakeHttpSession();
   WiFi.disconnect(false, false);
   WiFi.mode(WIFI_OFF);
@@ -5945,6 +5964,40 @@ static bool offlineFixedDailySyncDue(const Config& cfg, time_t nowEpoch) {
   return strategy == "fixed_daily" && fixedDailySyncDue(syncTime, nowEpoch);
 }
 
+// Reporting and timer setup must select the same deadlines. Only timer setup
+// advances a new fallback plan; collecting telemetry is read-only.
+static void offlineScheduleDeadlines(
+    const Config& cfg, time_t nowEpoch, time_t& wake, time_t& sync, bool persistRecovery) {
+  wake = 0;
+  sync = 0;
+  const auto consider = [nowEpoch](time_t& earliest, time_t candidate) {
+    if (candidate > nowEpoch && (!earliest || candidate < earliest)) earliest = candidate;
+  };
+
+  time_t display = 0, end = 0, nextPrefetch = 0;
+  if (activeOfflineEpochs(nowEpoch, display, end, nextPrefetch)) {
+    String strategy, syncTime;
+    if (runtimeSyncFields(cfg, strategy, syncTime)) {
+      if (strategy == "fixed_daily") {
+        consider(sync, fixedDailySyncEpoch(syncTime, nowEpoch));
+      } else if (display > nowEpoch) {
+        consider(sync, display - static_cast<time_t>(cfg.prefetch_lead_minutes) * 60);
+      }
+    }
+    consider(sync, nextPrefetch);
+    consider(wake, display);
+    consider(wake, end);
+  }
+  uint8_t attempt = 0;
+  int64_t retryEpoch = 0, slotBound = 0;
+  if (loadOfflineRetryState(attempt, retryEpoch, slotBound)
+      && inktime::validStoredOfflineRetryEpoch(nowEpoch, retryEpoch, slotBound)) {
+    consider(sync, static_cast<time_t>(retryEpoch));
+  }
+  consider(wake, sync);
+  if (!wake) wake = sync = scheduleOfflineRecovery(nowEpoch, 0, 0, persistRecovery);
+}
+
 #endif
 
 static void nextRuntimeEpochs(
@@ -5957,48 +6010,10 @@ static void nextRuntimeEpochs(
   if (nowEpoch <= 0) return;
 #if INKTIME_PHOTOPAINTER_ENABLED
   if (cfg.delivery_mode == "inktime_offline_schedule") {
-    String strategy;
-    String syncTime;
-    if (!runtimeSyncFields(cfg, strategy, syncTime)) return;
-    if (strategy == "fixed_daily") {
-      nextSyncOut = fixedDailySyncEpoch(syncTime, nowEpoch);
-    } else {
-      time_t nextDisplay = 0;
-      time_t targetEnd = 0;
-      time_t nextSchedulePrefetch = 0;
-      if (activeOfflineEpochs(nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) {
-        if (nextDisplay > nowEpoch) {
-          const time_t lead = static_cast<time_t>(cfg.prefetch_lead_minutes) * 60;
-          const time_t displaySync = nextDisplay > lead ? nextDisplay - lead : nextDisplay;
-          if (displaySync > nowEpoch) nextSyncOut = displaySync;
-        }
-        if (nextSchedulePrefetch > nowEpoch
-            && (nextSyncOut == 0 || nextSchedulePrefetch < nextSyncOut)) {
-          nextSyncOut = nextSchedulePrefetch;
-        }
-      }
-    }
-    time_t nextDisplay = 0;
-    time_t targetEnd = 0;
-    time_t nextSchedulePrefetch = 0;
-    if (activeOfflineEpochs(nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) {
-      const auto consider = [nowEpoch, &nextWakeOut](time_t candidate) {
-        if (candidate > nowEpoch && (nextWakeOut == 0 || candidate < nextWakeOut)) {
-          nextWakeOut = candidate;
-        }
-      };
-      if (nextDisplay > nowEpoch) {
-        const time_t lead = static_cast<time_t>(cfg.prefetch_lead_minutes) * 60;
-        consider(nextDisplay > lead ? nextDisplay - lead : nextDisplay);
-      }
-      consider(nextSchedulePrefetch);
-      consider(targetEnd);
-      if (nextSyncOut > 0) consider(static_cast<time_t>(nextSyncOut));
-    }
-    if (nextSyncOut > nowEpoch
-        && (nextWakeOut == 0 || nextSyncOut < nextWakeOut)) {
-      nextWakeOut = nextSyncOut;
-    }
+    time_t wake = 0, sync = 0;
+    offlineScheduleDeadlines(cfg, nowEpoch, wake, sync, false);
+    nextWakeOut = wake;
+    nextSyncOut = sync;
     return;
   }
 #endif
@@ -6315,7 +6330,7 @@ bool downloadDailyPhotoBin(Config &cfg) {
     return failOfflineScheduleTransaction("離線排程 transaction 尚未完成 recovery");
   }
   if (cfg.delivery_mode == "inktime_offline_schedule") {
-    if (userButtonWake && cfg.button_wake_action == "check_new") {
+    if (userButtonWake && (cfg.button_wake_action == "check_new" || photoPainter.forceNetworkRefresh())) {
       // A button check may replace the active schedule, but a missing or
       // unavailable remote schedule must leave the cached formal day usable.
       const bool downloaded = downloadOfflineScheduleAndFrames(cfg);
@@ -6391,6 +6406,21 @@ static void appendStatusReportedAt(JsonDocument &payload, time_t epoch) {
   char reportedAt[25] = {};
   if (strftime(reportedAt, sizeof(reportedAt), "%Y-%m-%dT%H:%M:%SZ", &utcTime) == 0) return;
   payload["status_reported_at"] = reportedAt;
+}
+
+// The radio is off when a normal photo finishes refreshing. Keep the last
+// completed duration across deep sleep, without keeping an RTC domain powered.
+static void saveCompletedRefresh(uint32_t durationMs) {
+  if (!durationMs || !prefs.begin("dashcfg", false)) return;
+  if (prefs.putULong("refresh_ms", durationMs) > 0U) recordNvsWrite();
+  prefs.end();
+}
+
+static uint32_t pendingRefreshDuration() {
+  if (!prefs.begin("dashcfg", true)) return 0;
+  const uint32_t duration = prefs.getULong("refresh_ms", 0U);
+  prefs.end();
+  return duration;
 }
 
 void reportDeviceStatus(Config &cfg, bool displayUpdated) {
@@ -6517,7 +6547,10 @@ void reportDeviceStatus(Config &cfg, bool displayUpdated) {
   payload["sd_write_bytes"] = photoPainter.storageWriteBytes();
   payload["sd_write_ms"] = photoPainter.storageWriteDurationMs();
 #endif
-  payload["last_refresh_duration_ms"] = lastRefreshDurationMs;
+  // This field describes the last completed refresh. display_updated and
+  // release_id still refer to this wake; never confirm the new photo early.
+  const uint32_t pendingDuration = pendingRefreshDuration();
+  payload["last_refresh_duration_ms"] = pendingDuration ? pendingDuration : lastRefreshDurationMs;
   payload["epd_transfer_ms"] = runtimeTelemetry.epd_transfer_ms;
   const uint32_t awakeTotalMs = millis();
   payload["awake_total_ms"] = awakeTotalMs;
@@ -6542,6 +6575,14 @@ void reportDeviceStatus(Config &cfg, bool displayUpdated) {
   }
   statusHttp.addHeader("Content-Type", "application/json");
   const int status = countedHttpPost(statusHttp, body);
+  if (pendingDuration && status == HTTP_CODE_OK) {
+    JsonDocument receipt;
+    if (!readDeviceHttpJson(statusHttp, receipt, 1024U)
+        && String(receipt["status"] | "") == "ok" && prefs.begin("dashcfg", false)) {
+      if (prefs.remove("refresh_ms")) recordNvsWrite();
+      prefs.end();
+    }
+  }
   (void)handleDeviceAuthStatus(cfg, status);
   statusHttp.end();
 }
@@ -6607,6 +6648,7 @@ bool drawFromFrameData(const Config &cfg) {
   const bool updated = photoPainter.displayFrame(frameData, frameDataSize);
   lastRefreshDurationMs = photoPainter.lastRefreshDurationMs();
   runtimeTelemetry.epd_transfer_ms = lastRefreshDurationMs;
+  if (updated) saveCompletedRefresh(lastRefreshDurationMs);
   return updated;
 #else
 
@@ -6658,6 +6700,7 @@ bool drawFromFrameData(const Config &cfg) {
   lastRefreshDurationMs = millis() - refreshStarted;
   runtimeTelemetry.epd_transfer_ms = lastRefreshDurationMs;
   display.hibernate();
+  saveCompletedRefresh(lastRefreshDurationMs);
   return true;
 #endif
 }
@@ -6684,54 +6727,9 @@ void sleepUntilNextSchedule(const Config &cfg, bool hasTime, const struct tm &no
     }
     if (nowEpoch > 0) {
       clearPowerRecoveryAttempt();
-      time_t nextDisplay = 0;
-      time_t targetEnd = 0;
-      time_t nextSchedulePrefetch = 0;
-      if (activeOfflineEpochs(nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) {
-        time_t wakeEpoch = 0;
-        const auto considerWake = [&wakeEpoch, nowEpoch](time_t candidate) {
-          if (candidate > nowEpoch && (wakeEpoch == 0 || candidate < wakeEpoch)) {
-            wakeEpoch = candidate;
-          }
-        };
-        if (nextDisplay > nowEpoch) {
-          const uint64_t leadSeconds = static_cast<uint64_t>(cfg.prefetch_lead_minutes) * 60ULL;
-          const time_t prefetchEpoch = nextDisplay > static_cast<time_t>(leadSeconds)
-            ? nextDisplay - static_cast<time_t>(leadSeconds)
-            : nextDisplay;
-          considerWake(prefetchEpoch > nowEpoch ? prefetchEpoch : nextDisplay);
-        }
-        // The next schedule's server/IANA-computed technical deadline is an
-        // independent wake candidate and may occur before today's end.
-        considerWake(nextSchedulePrefetch);
-        considerWake(targetEnd);
-        String syncStrategy;
-        String syncTime;
-        if (runtimeSyncFields(cfg, syncStrategy, syncTime)
-            && syncStrategy == "fixed_daily") {
-          considerWake(fixedDailySyncEpoch(syncTime, nowEpoch));
-        }
-        uint8_t retryAttempt = 0;
-        int64_t retryEpoch = 0;
-        int64_t retryNextSlot = 0;
-        if (loadOfflineRetryState(retryAttempt, retryEpoch, retryNextSlot)
-            && inktime::validStoredOfflineRetryEpoch(
-              static_cast<uint64_t>(nowEpoch), retryEpoch, retryNextSlot)) {
-          considerWake(static_cast<time_t>(retryEpoch));
-        }
-        if (wakeEpoch > nowEpoch) {
-          goDeepSleepUntilEpoch(nowEpoch, wakeEpoch);
-          return;
-        }
-        // An exhausted day uses the same persisted bounded recovery plan as
-        // a missing schedule, instead of a one-minute storm.
-        const time_t recoveryEpoch = scheduleOfflineRecovery(nowEpoch);
-        if (recoveryEpoch > nowEpoch) goDeepSleepUntilEpoch(nowEpoch, recoveryEpoch);
-        else goDeepSleepSeconds(nextPowerRecoverySeconds());
-        return;
-      }
-      const time_t recoveryEpoch = scheduleOfflineRecovery(nowEpoch);
-      if (recoveryEpoch > nowEpoch) goDeepSleepUntilEpoch(nowEpoch, recoveryEpoch);
+      time_t wakeEpoch = 0, syncEpoch = 0;
+      offlineScheduleDeadlines(cfg, nowEpoch, wakeEpoch, syncEpoch, true);
+      if (wakeEpoch > nowEpoch) goDeepSleepUntilEpoch(nowEpoch, wakeEpoch);
       else goDeepSleepSeconds(nextPowerRecoverySeconds());
       return;
     }
@@ -7292,6 +7290,7 @@ void setup() {
 
 #if INKTIME_PHOTOPAINTER_ENABLED
   const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  bool recoverOfflineClock = false;
   const bool timerWake = wakeCause == ESP_SLEEP_WAKEUP_TIMER;
   if (!offlineScheduleTxnBlocked && g_cfg.auth_state == "paired" && !deviceAuthInvalid
       && g_cfg.delivery_mode == "inktime_offline_schedule"
@@ -7307,28 +7306,28 @@ void setup() {
       && g_cfg.delivery_mode == "inktime_offline_schedule" && timerWake
       && !photoPainter.forceNetworkRefresh()) {
     time_t rtcEpoch = 0;
-    if (!photoPainter.readRtc(rtcEpoch)) {
-      runOfflineLocalCycle();
-      return;
-    }
-    applyFixedTimezoneWithoutNtp(g_cfg.tz_offset_minutes);
-    struct timeval value = {rtcEpoch, 0};
-    settimeofday(&value, nullptr);
-    uint8_t retryAttempt = 0U;
-    int64_t retryEpoch = 0;
-    int64_t retryNextSlot = 0;
-    enhancedOfflineRetryWakeRequested = loadOfflineRetryState(retryAttempt, retryEpoch, retryNextSlot)
-      && inktime::offlineRetryWakeDue(static_cast<uint64_t>(rtcEpoch), retryEpoch, retryNextSlot);
-    if (enhancedOfflineRetryWakeRequested) {
-      // Advance the fallback before connecting so a failed wake cannot reuse
-      // the same deadline. A new server deadline or successful fetch replaces it.
-      scheduleOfflineRecovery(rtcEpoch);
-    }
-    const bool networkWake = enhancedOfflineRetryWakeRequested || offlinePrefetchWake(g_cfg, rtcEpoch)
-      || offlineFixedDailySyncDue(g_cfg, rtcEpoch);
-    if (!networkWake) {
-      runOfflineLocalCycle();
-      return;
+    recoverOfflineClock = !photoPainter.readRtc(rtcEpoch)
+      || rtcEpoch < static_cast<time_t>(kPairingMinimumEpoch);
+    if (!recoverOfflineClock) {
+      applyFixedTimezoneWithoutNtp(g_cfg.tz_offset_minutes);
+      struct timeval value = {rtcEpoch, 0};
+      settimeofday(&value, nullptr);
+      uint8_t retryAttempt = 0U;
+      int64_t retryEpoch = 0;
+      int64_t retryNextSlot = 0;
+      enhancedOfflineRetryWakeRequested = loadOfflineRetryState(retryAttempt, retryEpoch, retryNextSlot)
+        && inktime::offlineRetryWakeDue(static_cast<uint64_t>(rtcEpoch), retryEpoch, retryNextSlot);
+      if (enhancedOfflineRetryWakeRequested) {
+        // Advance the fallback before connecting so a failed wake cannot reuse
+        // the same deadline. A new server deadline or successful fetch replaces it.
+        scheduleOfflineRecovery(rtcEpoch);
+      }
+      const bool networkWake = enhancedOfflineRetryWakeRequested || offlinePrefetchWake(g_cfg, rtcEpoch)
+        || offlineFixedDailySyncDue(g_cfg, rtcEpoch);
+      if (!networkWake) {
+        runOfflineLocalCycle();
+        return;
+      }
     }
     enhancedNetworkWakeRequested = true;
   }
@@ -7369,11 +7368,13 @@ void setup() {
     applyFixedTimezoneWithoutNtp(g_cfg.tz_offset_minutes);
     time_t rtcEpoch = 0;
     struct tm offlineTime = {};
-    bool hasOfflineTime = photoPainter.readRtc(rtcEpoch);
+    bool hasOfflineTime = photoPainter.readRtc(rtcEpoch)
+      && rtcEpoch >= static_cast<time_t>(kPairingMinimumEpoch);
     if (hasOfflineTime) {
       struct timeval value = {rtcEpoch, 0};
       settimeofday(&value, nullptr);
       localtime_r(&rtcEpoch, &offlineTime);
+      if (enhancedNetworkWakeRequested) scheduleOfflineRecovery(rtcEpoch);
     }
     if (!explicitRecoveryRequested && !offlineScheduleTxnBlocked
         && g_cfg.delivery_mode == "inktime_offline_schedule" && hasOfflineTime
@@ -7441,7 +7442,18 @@ void setup() {
   struct tm timeinfo;
   String wakeOrigin;
   (void)ensureWakeHttpSession(g_cfg, wakeOrigin);
+#if INKTIME_PHOTOPAINTER_ENABLED
+  bool hasTime = syncTime(g_cfg, timeinfo, recoverOfflineClock);
+  if (recoverOfflineClock && !hasTime) {
+    lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-RTC";
+    lastDeviceErrorMessage = "網路校時或 RTC 寫回驗證失敗，將退避後再試";
+    reportDeviceStatus(g_cfg, false);
+    goDeepSleepSeconds(nextPowerRecoverySeconds());
+    return;
+  }
+#else
   bool hasTime = syncTime(g_cfg, timeinfo);
+#endif
 
   bool ok = downloadDailyPhotoBin(g_cfg);
   if (ok) INK_LOG_INFO("payload_ready", "Display payload is ready");
