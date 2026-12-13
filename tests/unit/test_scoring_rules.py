@@ -131,7 +131,9 @@ def test_provider_router_reads_latest_scoring_rules_from_settings(app):
     assert router.channels[0].provider.scoring_rules == "網頁儲存的自訂評分規則"
 
 
-@pytest.mark.parametrize("kind,supports_schema", [("openai", True), ("openrouter", True), ("ollama", False)])
+@pytest.mark.parametrize("kind,supports_schema", [
+    ("openai", True), ("openrouter", True), ("openai_compatible", True), ("ollama", False),
+])
 @pytest.mark.parametrize("controls", [None, {
     "caption_min_chars": 12, "caption_target_chars": 25, "caption_max_chars": 40,
     "copy_default_style": "minimal", "copy_custom_rules": "保持簡短",
@@ -169,7 +171,7 @@ def test_prompt_inspector_matches_wire_without_changing_fixed_schema(tmp_path, k
             assert "visual_orientation" in schema["required"]
             assert schema["additionalProperties"] is False
             assert schema["properties"]["memory_score"] == {"type": "number", "minimum": 0, "maximum": 100}
-            assert ("uniqueItems" in schema["properties"]["types"]) is (kind != "openrouter")
+            assert ("uniqueItems" in schema["properties"]["types"]) is (kind == "openai_compatible")
     finally:
         provider.close()
 
