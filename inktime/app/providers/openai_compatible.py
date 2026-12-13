@@ -89,10 +89,9 @@ def _json_schema_for_provider(
     )
     if stage != "provider_contract_level2" and _analysis_schema_version(prompt_version) == 6 and landmark_contract_enabled(prompt_version):
         schema = with_landmark_schema(schema)
-    if kind == "openrouter":
-        # OpenRouter's free router rejects ``uniqueItems`` even though it is a
-        # standard JSON Schema keyword.  Keep InkTime's local canonicalization
-        # and value validation, and omit only this unsupported wire constraint.
+    if kind in {"openai", "openrouter"}:
+        # OpenAI Structured Outputs and OpenRouter's free router reject
+        # ``uniqueItems``. InkTime still validates and normalizes the results locally.
         return _without_schema_keyword(schema, "uniqueItems")
     return schema
 

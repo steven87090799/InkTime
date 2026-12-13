@@ -8,7 +8,7 @@ import pytest
 import requests
 
 from inktime.app.domain.analysis.captions import OBSERVATION_PROMPT_VERSION
-from inktime.app.domain.analysis.schema import validate_model_response
+from inktime.app.domain.analysis.schema import json_schema_for_stage, validate_model_response
 from inktime.app.providers.base import IncompleteProviderResponse, Usage, assert_complete_response
 from inktime.app.providers.config import normalize_options, validate_base_url
 from inktime.app.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError, calculate_usage_cost
@@ -218,10 +218,29 @@ def test_json_repair_is_text_only_and_bounded(image):
     assert p.last_request_metrics["image_bytes"] == 0
 
 
+@pytest.mark.parametrize(("stage", "array_field"), [
+    ("provider_contract_level2", "detected_shapes"),
+    ("single", "types"),
+])
+def test_responses_schema_omits_unique_items_only_on_the_wire(image, stage, array_field):
+    p = provider()
+    p.analyze(image_path=image, model="gpt-6-luna", detail="high", stage=stage)
+
+    wire_format = p.session.calls[0][1]["json"]["text"]["format"]
+    wire_array = wire_format["schema"]["properties"][array_field]
+    local_array = json_schema_for_stage(stage)["schema"]["properties"][array_field]
+
+    assert wire_format["strict"] is True
+    assert "uniqueItems" not in json.dumps(wire_format)
+    assert wire_array == {key: value for key, value in local_array.items() if key != "uniqueItems"}
+    assert local_array["uniqueItems"] is True
+
+
 def test_batch_create_and_requests_use_responses(image):
     p = provider(Session({"id": "batch-test"}))
     body = p.build_analysis_request_body(image_path=image, model="gpt-6-luna", detail="high", stage="single")
     assert "service_tier" not in body
+    assert "uniqueItems" not in json.dumps(body["text"]["format"])
     p.create_batch("file-test")
     assert p.session.calls[0][1]["json"]["endpoint"] == "/v1/responses"
 
@@ -307,6 +326,7 @@ def test_legacy_openai_chat_also_disables_storage_without_changing_openrouter(im
                                  base_url="https://api.openai.com/v1", session=Session())
     body = p.build_analysis_request_body(image_path=image, model="gpt-4o", detail="high", stage="single")
     assert body["store"] is False and "messages" in body
+    assert "uniqueItems" not in json.dumps(body["response_format"])
 
 
 def test_worker_credit_pause_defers_photo_without_failing_or_losing_progress():
