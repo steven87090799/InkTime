@@ -1277,7 +1277,9 @@ class ResilienceRepository:
                         ).fetchall()
                     elif table == "selection_decision_traces":
                         ids = connection.execute(
-                            "SELECT id FROM selection_decision_traces WHERE created_at<? AND release_id IS NULL ORDER BY created_at,id LIMIT ?",
+                            "SELECT id FROM selection_decision_traces t WHERE created_at<? AND release_id IS NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM selection_decision_candidates c WHERE c.trace_id=t.trace_id) "
+                            "ORDER BY created_at,id LIMIT ?",
                             (cutoff, int(policy["cleanup_batch_size"])),
                         ).fetchall()
                     elif table == "device_content_queue_events":

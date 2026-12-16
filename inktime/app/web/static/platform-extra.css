@@ -517,3 +517,5 @@ pre { white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow
 .provider-capability small { margin-top: 4px; }
 .provider-form-actions { position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: 10px; padding: 18px 30px; background: color-mix(in srgb, var(--card) 94%, transparent); backdrop-filter: blur(12px); box-shadow: 0 -10px 28px rgba(0,0,0,.12); }
 @media (max-width: 760px) { .provider-form-head { display: grid; gap: 10px; padding: 22px 20px; } .provider-form-section { padding: 22px 20px; } .provider-field-grid, .provider-runtime-grid, .provider-capability-grid { grid-template-columns: 1fr; } .provider-choice-guide { grid-template-columns: repeat(2, minmax(0, 1fr)); } .provider-form-actions { padding: 15px 20px; } }
+
+.glossary-entry[hidden] { display: none; }

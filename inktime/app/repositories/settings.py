@@ -2056,6 +2056,9 @@ class SettingsRepository:
             if not definition.get("runtime_wired", True):
                 raise PermissionError(f"{key} 尚未接上 Runtime，僅供唯讀")
             normalized[key] = self._coerce(key, value)
+        context = nullcontext(connection) if connection is not None else self.database.session()
+        with context as active_connection:
+            current = self._values_from_connection(active_connection)
         # Older API clients still submit analysis.ai_mode.  Treat that as an
         # explicit compatibility request for the new authority, never as an
         # implicit provider discovery rule.
@@ -2064,11 +2067,8 @@ class SettingsRepository:
 
             normalized["analysis.execution_mode"] = legacy_execution_mode(
                 normalized["analysis.ai_mode"],
-                local_processing_enabled=bool(normalized.get("analysis.prefilter_enabled", True)),
+                local_processing_enabled=bool(normalized.get("analysis.prefilter_enabled", current.get("analysis.prefilter_enabled", True))),
             )
-        context = nullcontext(connection) if connection is not None else self.database.session()
-        with context as active_connection:
-            current = self._values_from_connection(active_connection)
         merged = current | normalized
         self._validate_all(merged)
         changed = {key: value for key, value in normalized.items() if current.get(key) != value}
@@ -2349,6 +2349,9 @@ class SettingsRepository:
         context = nullcontext(connection) if connection is not None else self.database.session()
         with context as active_connection:
             current = self._values_from_connection(active_connection)
+            revisions = {row["key"]: row["updated_at"] for row in active_connection.execute(
+                "SELECT key,updated_at FROM settings"
+            ) if row["key"] in snapshot_changed_keys}
         unknown_keys = sorted(key for key in recorded_keys if key not in SETTING_DEFINITIONS)
         sensitive_unrestorable_keys = sorted(
             key
@@ -2384,6 +2387,9 @@ class SettingsRepository:
             }
             for key in sorted(changed)
         ]
+        preview_id = sha256(json.dumps(
+            [snapshot_id, diff, revisions], sort_keys=True, ensure_ascii=False
+        ).encode()).hexdigest()
         overwrites_later_changes = any(item["changed_since_snapshot"] for item in diff)
         return {
             "snapshot_id": snapshot_id,
@@ -2393,6 +2399,7 @@ class SettingsRepository:
             "sensitive_unrestorable_keys": sensitive_unrestorable_keys,
             "updates": changed,
             "diff": diff,
+            "preview_id": preview_id,
             "rollback_scope": "snapshot_changed_keys_only",
             "overwrites_changes_after_snapshot": overwrites_later_changes,
             "rollback_notice": (

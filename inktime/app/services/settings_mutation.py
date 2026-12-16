@@ -55,19 +55,10 @@ class SettingsMutationService:
         reject_control_center: bool = False,
         expected_revisions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        changed, _current, _merged = self.settings.prepare_updates(
-            updates,
-            reject_control_center=reject_control_center,
-        )
-        if not changed:
-            return {
-                "updated": 0,
-                "changed_keys": [],
-                "snapshot_id": None,
-                "runtime_effects": {},
-            }
-        effects: dict[str, int] = {}
         with self.database.transaction() as connection:
+            changed, _current, _merged = self.settings.prepare_updates(
+                updates, reject_control_center=reject_control_center, connection=connection,
+            )
             if expected_revisions is not None:
                 for key in updates:
                     row = connection.execute("SELECT updated_at FROM settings WHERE key=?", (key,)).fetchone()
@@ -212,12 +203,15 @@ class SettingsMutationService:
         self,
         snapshot_id: str,
         *,
+        preview_id: str,
         changed_by: str,
         source_ip: str,
         reason: str | None = None,
     ) -> dict[str, Any]:
         with self.database.transaction(operation="settings_snapshot_rollback") as connection:
             preview = self.settings.rollback_preview(snapshot_id, connection=connection)
+            if preview_id != preview["preview_id"]:
+                raise ValueError("CONFIG_CONFLICT 設定已變更，請重新預覽回復差異")
             result, effects = self.update_many_in_transaction(
                 connection,
                 preview["updates"],

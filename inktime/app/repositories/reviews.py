@@ -182,9 +182,9 @@ class ReviewRepository:
             params.append(category[:80])
         ai_status = str(filters.get("ai_status") or "").strip()
         if ai_status == "completed":
-            clauses.append("a.id IS NOT NULL")
+            clauses.append("a.score_kind='semantic'")
         elif ai_status == "missing":
-            clauses.append("a.id IS NULL")
+            clauses.append("a.score_kind IS NOT 'semantic'")
         elif ai_status:
             raise ValueError("REVIEW-001 ai_status 不合法")
         if filters.get("content_excluded") is not None:
@@ -218,11 +218,6 @@ class ReviewRepository:
     @staticmethod
     def _projection() -> str:
         return """
-            WITH latest_analysis AS (
-                SELECT pa.*
-                FROM photo_analysis pa
-                WHERE pa.id=__PREFERRED_ANALYSIS__
-            )
             SELECT p.id,p.library_id,p.width,p.height,p.format,p.sha256,p.favorite,p.eligible,
                    p.exclusion_status,p.reject_reason,p.reject_rule,p.reject_details_json,
                    p.lifecycle_status,p.captured_at,p.captured_date,p.captured_month_day,
@@ -250,10 +245,10 @@ class ReviewRepository:
                    p.visual_orientation_ambiguous,p.visual_orientation_evidence_json,
                    p.exif_orientation_original,p.orientation,p.manual_orientation_rotation_cw
             FROM photos p
-            LEFT JOIN latest_analysis a ON a.photo_id=p.id
+            LEFT JOIN photo_analysis a ON a.id=__PREFERRED_ANALYSIS__
             LEFT JOIN photo_reviews decision ON decision.photo_id=p.id AND decision.analysis_id IS NULL
             LEFT JOIN photo_reviews feedback ON feedback.photo_id=p.id AND feedback.analysis_id=a.id
-        """.replace("__PREFERRED_ANALYSIS__", _preferred_analysis_sql("pa.photo_id"))
+        """.replace("__PREFERRED_ANALYSIS__", _preferred_analysis_sql("p.id"))
 
     @staticmethod
     def _row(row: Any) -> dict[str, Any]:
@@ -430,11 +425,13 @@ class ReviewRepository:
 
         return {"years": convert(years), "months": convert(months), "days": convert(days)}
 
+    def exists(self, photo_id: str) -> bool:
+        with self.database.session() as connection:
+            return connection.execute(
+                "SELECT 1 FROM photos WHERE id=? AND lifecycle_status NOT IN ('deleted','archived')", (photo_id,)
+            ).fetchone() is not None
+
     def get(self, photo_id: str) -> dict[str, Any] | None:
-        result = self.list_photos(filters={"q": photo_id}, limit=1)
-        for item in result["items"]:
-            if item["id"] == photo_id:
-                return item
         with self.database.session() as connection:
             row = connection.execute(
                 f"{self._projection()} WHERE p.id=? AND p.lifecycle_status NOT IN ('deleted','archived')",

@@ -144,7 +144,7 @@ jobs:
             --tested-ref-kind "${tested_ref_kind}")"
           jq -e . >/dev/null <<<"${provenance_json}"
           head_sha="${source_head_sha}"
-          git diff --name-only "${base_sha}...${head_sha}" -- > .ci-changed-paths.txt
+          git diff --name-only --no-renames "${base_sha}...${head_sha}" -- > .ci-changed-paths.txt
           draft_args=()
           if [ -n "${PR_DRAFT}" ]; then draft_args+=(--draft "${PR_DRAFT}"); fi
           full_suite_args=()

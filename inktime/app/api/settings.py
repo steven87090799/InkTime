@@ -447,6 +447,7 @@ def rollback_settings(snapshot_id: str):
     try:
         result = current_app.extensions["inktime_settings_mutation_service"].rollback(
             snapshot_id,
+            preview_id=str(payload.get("preview_id") or ""),
             changed_by=g.user["id"],
             source_ip=request.remote_addr or "unknown",
             reason=str(payload.get("reason") or "") or None,
@@ -454,7 +455,7 @@ def rollback_settings(snapshot_id: str):
     except KeyError:
         abort(404, description="SET-004 找不到設定 Snapshot")
     except ValueError as exc:
-        abort(400, description=f"SET-002 {exc}")
+        abort(409 if str(exc).startswith("CONFIG_CONFLICT") else 400, description=f"SET-002 {exc}")
     _apply_runtime_settings()
     return {"status": "ok"} | result
 
@@ -535,7 +536,7 @@ def _protected_import_reason(key: str) -> str | None:
     return None
 
 
-def _import_preview(document: object) -> dict[str, object]:
+def _import_preview(document: object, *, accepted_updates: dict | None = None) -> dict[str, object]:
     if not isinstance(document, dict):
         raise ValueError("匯入內容必須是 JSON 物件")
     if document.get("format") != "inktime-settings":
@@ -556,6 +557,8 @@ def _import_preview(document: object) -> dict[str, object]:
         if str(key) in SETTING_DEFINITIONS and str(key) not in blocked_keys
     }
     repository = current_app.extensions["inktime_settings_repository"]
+    if accepted_updates is not None:
+        accepted_updates.update(accepted)
     changed, _current, _merged = repository.prepare_updates(accepted, reject_control_center=True)
     return {
         "valid": True,
@@ -584,9 +587,10 @@ def import_settings():
     if payload.get("confirm") is not True:
         abort(400, description="SET-006 匯入需要明確確認")
     try:
-        preview = _import_preview(payload.get("document"))
+        accepted: dict = {}
+        preview = _import_preview(payload.get("document"), accepted_updates=accepted)
         result = current_app.extensions["inktime_settings_mutation_service"].update_many(
-            preview["changes"],
+            accepted,
             changed_by=g.user["id"],
             source_ip=request.remote_addr or "unknown",
             reason=str(payload.get("reason") or "匯入設定")[:500],

@@ -730,6 +730,7 @@ class OpenAICompatibleProvider(VisionProvider):
     @staticmethod
     def _provider_request_id(response) -> str:
         headers = getattr(response, "headers", {}) or {}
+        headers = {str(key).lower(): value for key, value in headers.items()}
         value = str(headers.get("x-request-id") or headers.get("x-openrouter-request-id") or "").strip()
         return value if SAFE_REQUEST_ID.fullmatch(value) else ""
 
@@ -1050,11 +1051,8 @@ class OpenAICompatibleProvider(VisionProvider):
             served_model: str | None = None,
         ) -> ProviderCallTrace | None:
             try:
-                headers = getattr(response, "headers", {}) or {} if response is not None else {}
-                request_id = (
-                    error.request_id
-                    if error is not None
-                    else headers.get("x-request-id") or headers.get("x-openrouter-request-id")
+                request_id = (error.request_id if error is not None else None) or (
+                    self._provider_request_id(response) if response is not None else None
                 )
                 try:
                     raw_response = getattr(response, "text", "") if response is not None else None
@@ -1065,7 +1063,7 @@ class OpenAICompatibleProvider(VisionProvider):
                     api_mode=self.api_mode,
                     http_status=(
                         error.http_status
-                        if error is not None
+                        if error is not None and error.http_status
                         else int(getattr(response, "status_code", 0) or 0)
                         if response is not None
                         else None
@@ -1195,6 +1193,8 @@ class OpenAICompatibleProvider(VisionProvider):
         except ProviderHTTPError as exc:
             exc.vision_started = True
             exc.request_started = True
+            exc.http_status = exc.http_status or int(getattr(response, "status_code", 0) or 0)
+            exc.request_id = exc.request_id or self._provider_request_id(response)
             if vision_attempt is not None:
                 vision_attempt.vision_started = True
             exc.call_trace = call_trace(

@@ -212,15 +212,16 @@ def _activity_source_order(cursor: int) -> str:
 
 
 def _timeline_rows(
-    connection, filters: ActivityFilter, after: dict[str, int]
+    connection, filters: ActivityFilter, after: dict[str, int], *, exporting: bool = False
 ) -> tuple[list[dict], str]:
     """Read every source with a bounded per-source incremental cursor."""
     source_limit = 50
+    order = (lambda _: 'ASC') if exporting else _activity_source_order
     cursor = {key: max(0, int(value)) for key, value in after.items()}
     rows: list[dict] = []
     activity_where, activity_parameters = _activity_source_filters(filters, "activity")
     for row in connection.execute(
-        f"SELECT id,source,source_id,severity,component,event,message,job_id,photo_id,device_id,stage,progress_done,progress_total,error_code,trace_id,details_json,created_at FROM activity_events WHERE id>?{activity_where} ORDER BY id {_activity_source_order(cursor['activity'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,source,source_id,severity,component,event,message,job_id,photo_id,device_id,stage,progress_done,progress_total,error_code,trace_id,details_json,created_at FROM activity_events WHERE id>?{activity_where} ORDER BY id {order(cursor['activity'])} LIMIT ?",  # noqa: S608
         (cursor["activity"], *activity_parameters, source_limit),
     ).fetchall():
         cursor["activity"] = max(cursor["activity"], int(row["id"]))
@@ -235,7 +236,7 @@ def _timeline_rows(
         rows.append(item)
     job_where, job_parameters = _activity_source_filters(filters, "job")
     for row in connection.execute(
-        f"SELECT id,job_id,event,message,details_json,created_at FROM job_events WHERE id>?{job_where} ORDER BY id {_activity_source_order(cursor['job'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,job_id,event,message,details_json,created_at FROM job_events WHERE id>?{job_where} ORDER BY id {order(cursor['job'])} LIMIT ?",  # noqa: S608
         (cursor["job"], *job_parameters, source_limit),
     ).fetchall():
         cursor["job"] = max(cursor["job"], int(row["id"]))
@@ -263,7 +264,7 @@ def _timeline_rows(
         )
     device_where, device_parameters = _activity_source_filters(filters, "device")
     for row in connection.execute(
-        f"SELECT id,device_id,level,event,error_code,message,details_json,created_at FROM device_events WHERE id>?{device_where} ORDER BY id {_activity_source_order(cursor['device'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,device_id,level,event,error_code,message,details_json,created_at FROM device_events WHERE id>?{device_where} ORDER BY id {order(cursor['device'])} LIMIT ?",  # noqa: S608
         (cursor["device"], *device_parameters, source_limit),
     ).fetchall():
         cursor["device"] = max(cursor["device"], int(row["id"]))
@@ -292,10 +293,10 @@ def _timeline_rows(
         )
     error_where, error_parameters = _activity_source_filters(filters, "error")
     for row in connection.execute(
-        f"SELECT id,job_id,photo_id,component,error_code,severity,message,occurrences,first_seen_at,last_seen_at,resolved_at,resolution_note FROM job_errors WHERE id>?{error_where} ORDER BY id {_activity_source_order(cursor['error'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,job_id,photo_id,component,error_code,severity,message,occurrences,first_seen_at,last_seen_at,resolved_at,resolution_note,activity_seq FROM job_errors WHERE activity_seq>?{error_where} ORDER BY activity_seq {order(cursor['error'])} LIMIT ?",  # noqa: S608
         (cursor["error"], *error_parameters, source_limit),
     ).fetchall():
-        cursor["error"] = max(cursor["error"], int(row["id"]))
+        cursor["error"] = max(cursor["error"], int(row["activity_seq"]))
         rows.append(
             {
                 "id": f"error:{row['id']}",
@@ -314,8 +315,8 @@ def _timeline_rows(
                 "error_code": row["error_code"],
                 "trace_id": None,
                 "details_json": {"occurrences": row["occurrences"], "first_seen_at": row["first_seen_at"], "resolved_at": row["resolved_at"], "resolution_note": row["resolution_note"]},
-                "created_at": row["last_seen_at"],
-                "occurred_at": row["last_seen_at"],
+                "created_at": row["resolved_at"] or row["last_seen_at"],
+                "occurred_at": row["resolved_at"] or row["last_seen_at"],
             }
         )
     unique = {(item["source"], item["source_id"]): item for item in rows}
@@ -379,13 +380,31 @@ def activity_feed():
 def activity_download():
     import json
 
-    with current_app.extensions["inktime_database"].session() as connection:
-        rows, _next_cursor = _timeline_rows(connection, _activity_filters(), _activity_cursor(None))
-    return current_app.response_class(
-        json.dumps(rows, ensure_ascii=False),
-        mimetype="application/json",
-        headers={"Content-Disposition": "attachment; filename=inktime-activity.json"},
-    )
+    import tempfile
+
+    filters = _activity_filters()
+    cursor = _activity_cursor(None)
+    output = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    try:
+        output.write(b"[")
+        separator = b""
+        with current_app.extensions["inktime_database"].session() as connection:
+            connection.execute("BEGIN")
+            while True:
+                rows, next_cursor = _timeline_rows(connection, filters, cursor, exporting=True)
+                if not rows:
+                    break
+                for row in rows:
+                    output.write(separator + json.dumps(row, ensure_ascii=False).encode())
+                    separator = b","
+                cursor = _activity_cursor(next_cursor)
+        output.write(b"]")
+        output.seek(0)
+        return send_file(output, mimetype="application/json", as_attachment=True,
+                         download_name="inktime-activity.json", etag=False, conditional=False)
+    except BaseException:
+        output.close()
+        raise
 
 
 @bp.get("/diagnostics")
@@ -425,11 +444,13 @@ def resolve_error(error_id: int):
     payload = _payload()
     with current_app.extensions["inktime_database"].session() as connection:
         cursor = connection.execute(
-            "UPDATE job_errors SET resolved_at=?,resolution_note=? WHERE id=?",
+            "UPDATE job_errors SET resolved_at=?,resolution_note=? WHERE id=? AND resolved_at IS NULL",
             (datetime.now(timezone.utc).isoformat(), str(payload.get("note", ""))[:1000], error_id),
         )
-    if cursor.rowcount != 1:
-        abort(404)
+        if cursor.rowcount != 1:
+            if connection.execute("SELECT 1 FROM job_errors WHERE id=?", (error_id,)).fetchone():
+                abort(409, description="錯誤已結案，請重新整理檢視備註")
+            abort(404)
     return {"status": "ok"}
 
 

@@ -350,7 +350,8 @@ class DeviceNotificationService:
         return {"claimed": len(ids), "enqueued": enqueued}
 
     def _retry_after_seconds(self, response, current: datetime) -> float | None:
-        raw = str(getattr(response, "headers", {}).get("Retry-After", "")).strip()
+        raw = str(next((value for key, value in getattr(response, "headers", {}).items()
+                        if key.casefold() == "retry-after"), "")).strip()
         if not raw:
             return None
         try:
@@ -456,6 +457,8 @@ class DeviceNotificationService:
             http.client.HTTPException,
         ) as exc:
             error = type(exc).__name__
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        current_text = current.isoformat()
         attempts = int(row["webhook_attempts"]) + 1
         if delivered:
             status = "delivered"

@@ -2841,6 +2841,20 @@ MIGRATIONS = (
         (
             "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
             "ALTER TABLE photos ADD COLUMN hold_checked_at TEXT",
+            "ALTER TABLE job_errors ADD COLUMN activity_seq INTEGER",
+            "UPDATE job_errors SET activity_seq=id",
+            "CREATE INDEX idx_error_activity_seq ON job_errors(activity_seq)",
+            "CREATE TABLE error_activity_clock(seq INTEGER NOT NULL)",
+            "INSERT INTO error_activity_clock SELECT COALESCE(MAX(id),0) FROM job_errors",
+            """CREATE TRIGGER job_error_created AFTER INSERT ON job_errors BEGIN
+                 UPDATE error_activity_clock SET seq=seq+1;
+                 UPDATE job_errors SET activity_seq=(SELECT seq FROM error_activity_clock) WHERE id=NEW.id;
+               END""",
+            """CREATE TRIGGER job_error_changed AFTER UPDATE OF occurrences,last_seen_at,resolved_at,resolution_note,
+                 severity,message ON job_errors BEGIN
+                 UPDATE error_activity_clock SET seq=seq+1;
+                 UPDATE job_errors SET activity_seq=(SELECT seq FROM error_activity_clock) WHERE id=NEW.id;
+               END""",
             """CREATE TABLE landmark_versions(content_sha256 TEXT PRIMARY KEY,
                 revision INTEGER NOT NULL, evidence_json TEXT NOT NULL, updated_at TEXT NOT NULL)""",
             """UPDATE photos SET review_taken_at=COALESCE(captured_at,created_at),
