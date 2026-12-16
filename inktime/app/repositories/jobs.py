@@ -1164,6 +1164,8 @@ class JobRepository:
                     """
                     UPDATE jobs SET status='cancelled', cancel_requested_at=?, completed_at=?
                     WHERE id=? AND status NOT IN ('completed','completed_with_errors','failed','cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM test_assignment_commits c JOIN job_items i ON i.id=c.item_id
+                                    WHERE i.job_id=jobs.id)
                     """,
                     (now, now, job_id),
                 )

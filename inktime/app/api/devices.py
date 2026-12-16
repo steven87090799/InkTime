@@ -655,6 +655,7 @@ def latest_release():
         assignment = authorization.test_assignment
         manifest["test_delivery"] = {
             "mode": assignment["delivery"],
+            "assigned_at": assignment["assigned_at"],
             "one_time": bool(assignment["one_time"]),
             "restore_formal": bool(assignment["restore_formal"]),
         }
@@ -714,6 +715,9 @@ def stock_photopainter_display(device_id: str):
     if host is None:
         abort(409, description="DEVICE-009 尚未設定 Stock Host")
     payload = _json_payload("DEVICE-009", maximum_bytes=16 * 1024)
+    expected = payload.get("config_version")
+    if type(expected) is not int or expected != int(device["config_version"]):
+        abort(409, description="DEVICE-CONFIG-CONFLICT 請重新載入並確認 Stock 目標")
     release_id = str(payload.get("release_id", "")).strip()
     file_name = str(payload.get("file_name", "")).strip()
     transport = str(payload.get("transport", "formal")).strip()
@@ -775,14 +779,13 @@ def stock_photopainter_display(device_id: str):
             error_code=exc.code,
         )
         abort(502, description=str(exc))
-    _repository().record_stock_upload_event(
-        device_id,
-        release_id=release_id,
-        file_name=file_name,
-        payload_bytes=int(result["size"]),
-        status_code=int(result["http_status"]),
-        upload_accepted=bool(result["upload_accepted"]),
-    )
+    receipt = dict(release_id=release_id, file_name=file_name, payload_bytes=int(result["size"]),
+                   status_code=int(result["http_status"]), upload_accepted=bool(result["upload_accepted"]))
+    try:
+        _repository().record_stock_upload_event(device_id, **receipt)
+    except Exception:
+        current_app.logger.exception("Stock event missing, replay event only device=%s receipt=%r", device_id, receipt)
+        result = dict(result, event_recorded=False, warning="圖片傳輸結果已知，事件未記錄。請依伺服器日誌補記，勿重傳圖片。")
     return result, 202 if result["upload_accepted"] else 502
 
 
@@ -1002,10 +1005,13 @@ def device_offline_schedule():
     next_target_day = target_day + timedelta(days=1)
     next_target_start = datetime.combine(next_target_day, time.min, tzinfo=snapshot_zone)
     next_target_start_epoch = int(next_target_start.astimezone(timezone.utc).timestamp())
-    first_next_slot = OfflineScheduleRepository._show_at(
-        next_target_day, schedule_times[0], timezone_name
-    )
-    next_first_slot_epoch = int(datetime.fromisoformat(first_next_slot).timestamp())
+    snapshot = device_projection.get("snapshot_json") or {}
+    next_first_slot_epoch = snapshot.get("next_first_slot_epoch")
+    if type(next_first_slot_epoch) is not int or next_first_slot_epoch < next_target_start_epoch:
+        # Pre-upgrade snapshots did not freeze the next day's effective clock.
+        next_times = _offline_schedules().times_for_date(next_target_day, schedule_times)
+        first_next_slot = OfflineScheduleRepository._show_at(next_target_day, next_times[0], timezone_name)
+        next_first_slot_epoch = int(datetime.fromisoformat(first_next_slot).timestamp())
     try:
         normalized_sync_strategy, normalized_sync_time = normalize_sync_strategy(
             str(sync_strategy), sync_time
@@ -1096,7 +1102,10 @@ def release_file(release_id: str, filename: str):
     _repository().record_download(device["id"], release_id, True)
     if filename.endswith(".bin") and authorization.source == "test_assignment":
         # 只前進到 payload_downloaded；不會在 HTTP 傳輸階段 consumed。
-        service.test_store.mark_downloaded(str(device["id"]), release_id)
+        service.test_store.mark_downloaded(
+            str(device["id"]), release_id,
+            assigned_at=(authorization.test_assignment or {}).get("assigned_at"), digest=entry["sha256"],
+        )
     log_event(
         LOGGER,
         logging.DEBUG,
@@ -1114,6 +1123,24 @@ def release_file(release_id: str, filename: str):
 def report_status():
     device = authenticate_device_request()
     payload = _json_payload("DEVICE-004")
+
+    if "test_display_result" in payload:
+        result = payload["test_display_result"]
+        if (not isinstance(result, dict)
+                or any(not isinstance(result.get(k), str) or len(result[k]) > limit for k, limit in
+                       (("assigned_at", 64), ("release_id", 128), ("sha256", 64), ("error_code", 64)))
+                or not result["assigned_at"] or not result["release_id"]
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", result["sha256"])
+                or type(result.get("display_updated")) is not bool
+                or bool(result["error_code"]) == result["display_updated"]):
+            abort(400, description="DEVICE-004 測試顯示結果不合法")
+        try:
+            disposition = DeviceTestReleaseStore(current_app.config["INKTIME_RELEASE_DIR"]).apply_display_result(
+                str(device["id"]), str(device["panel_profile"]), result,
+            )
+        except ValueError as exc:
+            abort(409, description=str(exc))
+        return {"status": disposition, "assigned_at": result["assigned_at"], "release_id": result["release_id"]}
 
     def optional_int(key: str, minimum: int, maximum: int) -> int | None:
         try:

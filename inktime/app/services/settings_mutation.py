@@ -108,6 +108,13 @@ class SettingsMutationService:
         actual = set(result["changed_keys"])
         effects: dict[str, int] = {}
         if actual & {"display.weekly_schedule_enabled", "display.weekday_times", "display.weekend_times"}:
+            from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+
+            for device in connection.execute(
+                "SELECT DISTINCT offline_schedule_max_slots,minimum_schedule_gap_minutes FROM devices "
+                "WHERE enabled=1 AND delivery_mode='inktime_offline_schedule'"
+            ):
+                validate_weekly_device(connection, int(device[0] or 12), int(device[1] or 30))
             # A changed daily playlist is remote configuration: old prepared
             # snapshots must not be mistaken for the new policy's ready day.
             connection.execute(

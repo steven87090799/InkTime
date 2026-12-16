@@ -85,7 +85,7 @@ class SeasonalAnalysisService:
                                         scoring_profile_id=str(self.scoring.current()["id"]))
 
     def _create(self, rows: list[dict], target: date, actor: str, *, retry_task=None,
-                confirmation=None, force=False, plan=None, saved_result_only=False) -> str:
+                confirmation=None, force=False, plan=None, saved_result_only=False, request_key=None) -> str:
         plan = plan or self._plan()
         job_id = self.jobs.create(
             name=f"{'手動重試' if retry_task else '全部重跑' if force else '歷年同期'}：{target.isoformat()}（{len(rows)} 張）",
@@ -96,7 +96,7 @@ class SeasonalAnalysisService:
                 **({"complementary_lane": "openrouter_daily"} if self.settings.get("analysis.complementary_enabled", False) else {})},
             photo_ids=[row["id"] for row in rows], created_by=actor, priority=1,
             analysis_spec=plan, analysis_fingerprint=stored_analysis_fingerprint(plan), force_recompute=force,
-            dedupe_key=f"seasonal-rerun:{confirmation[0]}" if confirmation else None,
+            dedupe_key=f"seasonal-rerun:{confirmation[0]}" if confirmation else request_key,
             commit_hook=self.repository.claim_hook(
                 rows, target, retry_task=retry_task, confirmation=confirmation, saved_result_only=saved_result_only,
             ),
@@ -104,7 +104,7 @@ class SeasonalAnalysisService:
         self.jobs.transition(job_id, {"pending"}, "running", "started")
         return job_id
 
-    def ensure(self, target: date | None = None) -> dict:
+    def ensure(self, target: date | None = None, *, request_key=None) -> dict:
         if not self.enabled():
             return {"waiting": False, "job_id": None}
         if target is None:
@@ -149,7 +149,7 @@ class SeasonalAnalysisService:
         job_id = None
         if missing:
             try:
-                job_id = self._create(missing, target, "system")
+                job_id = self._create(missing, target, "system", request_key=request_key)
             except AnalysisReservationConflict:
                 return {"waiting": True, "job_id": None}
         return {"waiting": waiting, "job_id": job_id}

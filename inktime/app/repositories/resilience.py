@@ -597,7 +597,7 @@ class ResilienceRepository:
         return self.shadow_config()
 
     def queue(self, device_id: str, *, online_due_at: str | None = None) -> dict[str, Any] | None:
-        with self.database.session() as connection:
+        with self.database.transaction(immediate=False) as connection:
             head = connection.execute(
                 "SELECT * FROM device_content_queues WHERE device_id=?", (device_id,)
             ).fetchone()
@@ -612,39 +612,58 @@ class ResilienceRepository:
                     "SELECT * FROM device_content_queue_items WHERE device_id=? AND delivery_mode='online_queue' "
                     "AND status IN ('READY','AVAILABLE','DOWNLOADED','ACKNOWLEDGED') "
                     "AND (display_after IS NULL OR julianday(display_after)<=julianday(?)) "
-                    "ORDER BY priority DESC,position,id LIMIT 256", (device_id, online_due_at),
+                    "AND (expires_at IS NULL OR julianday(expires_at)>julianday(?)) "
+                    "ORDER BY priority DESC,position,id LIMIT 256", (device_id, online_due_at, online_due_at),
                 ).fetchall()
         return {"queue": dict(head), "items": [dict(item) for item in items]}
 
-    def ensure_queue(self, device_id: str, *, depth: int = 3) -> dict[str, Any]:
-        if not 1 <= int(depth) <= 24:
+    @staticmethod
+    def _ensure_locked(connection, device_id, depth):
+        if depth is not None and not 1 <= int(depth) <= 24:
             raise ValueError("QUEUE-001 Queue 深度必須介於 1 到 24")
+        if not connection.execute("SELECT 1 FROM devices WHERE id=? AND enabled=1", (device_id,)).fetchone():
+            raise KeyError(device_id)
+        connection.execute(
+            "INSERT OR IGNORE INTO device_content_queues(device_id,depth,updated_at) VALUES (?,?,?)",
+            (device_id, depth or 3, utc_now()),
+        )
+        if depth is not None:
+            connection.execute(
+                "UPDATE device_content_queues SET depth=?,updated_at=? WHERE device_id=? AND depth<>?",
+                (depth, utc_now(), device_id, depth),
+            )
+
+    def ensure_queue(self, device_id: str, *, depth: int | None = None, request_key=None) -> dict[str, Any]:
         with self.database.transaction() as connection:
-            exists = connection.execute(
-                "SELECT 1 FROM devices WHERE id=? AND enabled=1", (device_id,)
-            ).fetchone()
-            if not exists:
-                raise KeyError(device_id)
-            connection.execute(
-                "INSERT OR IGNORE INTO device_content_queues(device_id,depth,updated_at) VALUES (?,?,?)",
-                (device_id, int(depth), utc_now()),
-            )
-            connection.execute(
-                "UPDATE device_content_queues SET depth=?,updated_at=? WHERE device_id=?",
-                (int(depth), utc_now(), device_id),
-            )
-        result = self.queue(device_id) or {}
-        if should_log_rate_limited(f"queue-ensured:{device_id}", interval_seconds=30):
-            log_event(
-                LOGGER,
-                logging.DEBUG,
-                "Device content queue ensured",
-                event="queue_ensured",
-                device_id=device_id,
-                operation="device_queue",
-                details={"depth": int(depth)},
-            )
-        return result
+            prior = None
+            if request_key:
+                prior = connection.execute(
+                    "SELECT depth FROM queue_depth_requests WHERE device_id=? AND request_key=?",
+                    (device_id, request_key),
+                ).fetchone()
+                if (prior and prior["depth"] != depth) or connection.execute(
+                    "SELECT 1 FROM device_content_queue_items WHERE device_id=? AND idempotency_key=?",
+                    (device_id, request_key),
+                ).fetchone():
+                    raise ValueError("IDEMPOTENCY_CONFLICT")
+            if not prior:
+                self._ensure_locked(connection, device_id, depth)
+                if request_key:
+                    connection.execute("INSERT INTO queue_depth_requests VALUES (?,?,?)",
+                                       (device_id, request_key, depth))
+        return self.queue(device_id) or {}
+
+    @staticmethod
+    def _queue_timestamp(value):
+        if value is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is None:
+                raise ValueError
+            return parsed.astimezone(timezone.utc).isoformat()
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("QUEUE-005 時間必須包含時區") from exc
 
     def enqueue_release(
         self,
@@ -662,7 +681,13 @@ class ResilienceRepository:
         ack_deadline: str | None = None,
         offline_schedule_id: str | None = None,
         terminal_ack_retention: str | None = None,
+        requested_depth: int | None = None,
+        ensure: bool = False,
     ) -> dict[str, Any]:
+        display_after = self._queue_timestamp(display_after)
+        expires_at = self._queue_timestamp(expires_at)
+        if display_after and expires_at and display_after >= expires_at:
+            raise ValueError("QUEUE-005 到期必須晚於開始時間")
         item_id, now = str(uuid4()), utc_now()
         idempotency_key = str(idempotency_key or "").strip() or None
         if idempotency_key and len(idempotency_key) > 256:
@@ -679,12 +704,15 @@ class ResilienceRepository:
             raise ValueError("QUEUE-005 online Queue 不得綁定 offline_schedule_id")
         with self.database.transaction() as connection:
             if idempotency_key:
+                if connection.execute("SELECT 1 FROM queue_depth_requests WHERE device_id=? AND request_key=?",
+                                      (device_id, idempotency_key)).fetchone():
+                    raise ValueError("IDEMPOTENCY_CONFLICT")
                 prior = connection.execute(
                     "SELECT * FROM device_content_queue_items WHERE device_id=? AND idempotency_key=?",
                     (device_id, idempotency_key),
                 ).fetchone()
                 if prior:
-                    expected = {"release_id": release_id, "priority": max(1, min(int(priority), 1000)),
+                    expected = {"request_depth": requested_depth, "release_id": release_id, "priority": max(1, min(int(priority), 1000)),
                                 "display_after": display_after, "expires_at": expires_at,
                                 "delivery_mode": delivery_mode, "offline_prefetch_allowed": int(offline_prefetch_allowed),
                                 "offline_slot": offline_slot, "ack_deadline": ack_deadline,
@@ -694,6 +722,8 @@ class ResilienceRepository:
                     ):
                         raise ValueError("IDEMPOTENCY_CONFLICT")
                     return dict(prior)
+            if ensure:
+                self._ensure_locked(connection, device_id, requested_depth)
             queue = connection.execute(
                 "SELECT depth FROM device_content_queues WHERE device_id=?", (device_id,)
             ).fetchone()
@@ -742,15 +772,14 @@ class ResilienceRepository:
                     (device_id,),
                 ).fetchone()[0]
             ) if delivery_mode == "online_queue" else 0
-            if active >= int(queue["depth"]):
-                connection.execute(
+            while active >= int(queue["depth"]):
+                evicted = connection.execute(
                     "UPDATE device_content_queue_items SET status='CANCELLED',updated_at=? WHERE id=(SELECT id FROM device_content_queue_items WHERE device_id=? AND delivery_mode='online_queue' AND status IN ('PENDING','READY','AVAILABLE') ORDER BY priority ASC,position DESC,id DESC LIMIT 1)",
                     (now, device_id),
                 )
-                connection.execute(
-                    "UPDATE device_content_queues SET queue_version=queue_version+1,updated_at=? WHERE device_id=?",
-                    (now, device_id),
-                )
+                if evicted.rowcount != 1:
+                    raise ValueError("QUEUE-005 已達佇列深度且沒有可淘汰項目")
+                active -= 1
             assigned_position = position or int(
                 connection.execute(
                     "SELECT COALESCE(MAX(position),0)+1 FROM device_content_queue_items WHERE device_id=?",
@@ -758,7 +787,7 @@ class ResilienceRepository:
                 ).fetchone()[0]
             )
             connection.execute(
-                "INSERT INTO device_content_queue_items(id,device_id,release_id,position,priority,display_after,expires_at,status,idempotency_key,delivery_mode,offline_prefetch_allowed,offline_slot,ack_deadline,terminal_ack_retention,offline_schedule_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO device_content_queue_items(id,device_id,release_id,position,priority,display_after,expires_at,status,idempotency_key,delivery_mode,offline_prefetch_allowed,offline_slot,ack_deadline,terminal_ack_retention,offline_schedule_id,created_at,updated_at,request_depth) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     item_id,
                     device_id,
@@ -777,6 +806,7 @@ class ResilienceRepository:
                     offline_schedule_id,
                     now,
                     now,
+                    requested_depth,
                 ),
             )
             connection.execute(
@@ -1406,12 +1436,12 @@ class ResilienceRepository:
                 SET status='EXPIRED',updated_at=?
                 WHERE status NOT IN ('DISPLAYED','EXPIRED','CANCELLED')
                   AND expires_at IS NOT NULL
-                  AND expires_at<=?
+                  AND julianday(expires_at)<=julianday(?)
                   AND NOT (
                       status='ACKNOWLEDGED'
                       AND delivery_mode='offline_schedule'
                       AND terminal_ack_retention IS NOT NULL
-                      AND terminal_ack_retention>?
+                      AND julianday(terminal_ack_retention)>julianday(?)
                   )
                 """,
                 (now, now, now),
@@ -1480,14 +1510,25 @@ class ResilienceRepository:
     def _rollout_delivery_locked(connection, device_id: str, release_id: str, now: str, priority: int, deadline: str) -> str:
         connection.execute("INSERT OR IGNORE INTO device_content_queues(device_id,updated_at) VALUES (?,?)", (device_id, now))
         existing = connection.execute(
-            "SELECT id FROM device_content_queue_items WHERE device_id=? AND release_id=? "
+            "SELECT id,delivery_mode,status,(expires_at IS NOT NULL AND "
+            "COALESCE(julianday(expires_at)<=julianday(?),1)) AS expired,"
+            "(display_after IS NULL OR julianday(display_after)<=julianday(?)) AS due "
+            "FROM device_content_queue_items WHERE device_id=? AND release_id=? "
             "AND status IN ('PENDING','READY','AVAILABLE','DOWNLOADED','ACKNOWLEDGED')",
-            (device_id, release_id),
+            (now, now, device_id, release_id),
         ).fetchone()
         if existing:
-            connection.execute("UPDATE device_content_queue_items SET priority=MAX(priority,?),ack_deadline=COALESCE(ack_deadline,?),updated_at=? WHERE id=?",
-                               (priority, deadline, now, existing[0]))
-            return str(existing[0])
+            if existing["delivery_mode"] != "online_queue":
+                raise ValueError("QUEUE-005 發布不能沿用離線時段")
+            if existing["expired"] or not existing["due"] or existing["status"] == "PENDING":
+                connection.execute("UPDATE device_content_queue_items SET status=?,updated_at=? WHERE id=?",
+                                   ("EXPIRED" if existing["expired"] else "CANCELLED", now, existing["id"]))
+            else:
+                connection.execute("UPDATE device_content_queue_items SET priority=MAX(priority,?),ack_deadline=?,updated_at=? WHERE id=?",
+                                   (priority, deadline, now, existing["id"]))
+                connection.execute("UPDATE device_content_queues SET queue_version=queue_version+1,updated_at=? WHERE device_id=?",
+                                   (now, device_id))
+                return str(existing["id"])
         identifier = str(uuid4())
         position = connection.execute("SELECT COALESCE(MAX(position),0)+1 FROM device_content_queue_items WHERE device_id=?",
                                       (device_id,)).fetchone()[0]
@@ -1534,7 +1575,7 @@ class ResilienceRepository:
                                (item_id, now, target["id"]))
         pending = connection.execute("SELECT 1 FROM rollout_targets WHERE rollout_id=? AND status='rollback_pending' LIMIT 1", (rollout_id,)).fetchone()
         no_compatible_targets = pending is None
-        status = "FAILED" if missing or no_compatible_targets else "ROLLING_BACK"
+        status = "FAILED" if no_compatible_targets else "ROLLING_BACK"
         detail = ("ROLLBACK-002 沒有可回復的線上裝置或可驗證身分" if missing or no_compatible_targets else reason)
         connection.execute("UPDATE rollout_campaigns SET status=?,rollback_reason=?,updated_at=? WHERE id=?",
                            (status, detail[:500], now, rollout_id))
@@ -1612,14 +1653,14 @@ class ResilienceRepository:
                 connection.execute("UPDATE rollout_campaigns SET status=?,rollback_reason=?,updated_at=? WHERE id=?", (status, reason, now, rollout_id))
                 return True
             expired = connection.execute(
-                "SELECT 1 FROM rollout_targets t JOIN device_content_queue_items q ON q.id=t.queue_item_id "
-                "WHERE t.rollout_id=? AND t.status IN ('rollback_pending','in_progress') AND q.ack_deadline<=? LIMIT 1",
-                (rollout_id, now),
-            ).fetchone()
+                "UPDATE rollout_targets SET status='rollback_failed',last_error_code='ROLLBACK-004',updated_at=? "
+                "WHERE rollout_id=? AND status IN ('rollback_pending','in_progress') AND queue_item_id IN "
+                "(SELECT id FROM device_content_queue_items WHERE julianday(ack_deadline)<=julianday(?))",
+                (now, rollout_id, now),
+            ).rowcount
             if expired:
-                connection.execute("UPDATE rollout_campaigns SET status='FAILED',rollback_reason='ROLLBACK-004 回復 ACK 逾時',updated_at=? WHERE id=?",
-                                   (now, rollout_id))
                 self._action(connection, rollout_id, None, "rollback_timeout", None)
+                return self._evaluate_rollout_locked(connection, rollout_id, now)
             return False
         stage = connection.execute("SELECT * FROM rollout_stages WHERE rollout_id=? AND status='active' ORDER BY stage_number LIMIT 1", (rollout_id,)).fetchone()
         if not stage:
@@ -1685,14 +1726,7 @@ class ResilienceRepository:
                                (status, str(payload.get("error_code") or "")[:64] or None, now, rollout_id, device_id))
             connection.execute("INSERT INTO rollout_health_events(rollout_id,device_id,event_type,severity,error_code,details_json,created_at) VALUES (?,?,?,?,?,?,?)",
                                (rollout_id, device_id, event, "error" if status == "failed" else "info", str(payload.get("error_code") or "")[:64] or None, _json({"queue_item_id": item_id}), now))
-            if target["status"] == "ROLLING_BACK":
-                if status == "failed":
-                    connection.execute("UPDATE rollout_campaigns SET status='FAILED',rollback_reason='ROLLBACK-003 回復顯示失敗',updated_at=? WHERE id=?", (now, rollout_id))
-                elif status == "succeeded" and not connection.execute("SELECT 1 FROM rollout_targets WHERE rollout_id=? AND status NOT IN ('succeeded','rollback_skipped_incompatible_offline') LIMIT 1", (rollout_id,)).fetchone():
-                    connection.execute("UPDATE rollout_campaigns SET status='ROLLED_BACK',updated_at=? WHERE id=?", (now, rollout_id))
-                    self._action(connection, rollout_id, None, "rollback_completed", None)
-            else:
-                self._evaluate_rollout_locked(connection, rollout_id, now)
+            self._evaluate_rollout_locked(connection, rollout_id, now)
 
     def create_rollout(
         self, *, release_id: str, name: str, user_id: str, stages: list[dict[str, Any]] | None = None

@@ -996,6 +996,51 @@ class RenderWorkloadService:
         )
         return result
 
+    def _commit_test_assignment(self, context, device_id, release_id, **options):
+        from inktime.app.domain.rendering.release import release_metadata_guard
+
+        operation = context["idempotency_key"]
+        identity = (context["item_id"], device_id, release_id, operation)
+        with release_metadata_guard(self.release_dir):
+            # The durable reservation and cancel use the same SQLite writer.
+            # File publication follows under the metadata lock, outside the writer.
+            with self.jobs.database.transaction() as connection:
+                live = connection.execute(
+                    """SELECT i.id FROM job_items i JOIN jobs j ON j.id=i.job_id
+                       JOIN devices d ON d.id=? AND d.enabled=1 AND d.delivery_mode='legacy_online'
+                       AND d.panel_profile=? WHERE i.id=? AND i.job_id=? AND i.worker_id=?
+                       AND i.idempotency_key=? AND i.status='running' AND j.status IN ('running','retrying','pausing')
+                       AND julianday(i.lease_until)>julianday('now')""",
+                    (device_id, options["profile_key"], context["item_id"], context["job_id"],
+                     context["worker_id"], operation),
+                ).fetchone()
+                if not live:
+                    raise ProcessCallError("test release commit lease is no longer valid")
+                connection.execute(
+                    "INSERT OR IGNORE INTO test_assignment_commits(item_id,device_id,release_id,operation_id) VALUES (?,?,?,?)",
+                    identity,
+                )
+                row = connection.execute(
+                    "SELECT sequence,result_json FROM test_assignment_commits WHERE item_id=? AND device_id=? "
+                    "AND release_id=? AND operation_id=?", identity,
+                ).fetchone()
+                if not row:
+                    raise ValueError("IDEMPOTENCY_CONFLICT")
+                if row["result_json"]:
+                    return json.loads(row["result_json"])
+                if connection.execute(
+                    "SELECT 1 FROM test_assignment_commits WHERE device_id=? AND sequence>?",
+                    (device_id, row["sequence"]),
+                ).fetchone():
+                    raise ValueError("DEVICE-006 已由較新的測試指派取代")
+            assignment = DeviceTestReleaseStore(self.release_dir).assign(
+                device_id, release_id, operation_id=operation, **options
+            )
+            with self.jobs.database.transaction() as connection:
+                connection.execute("UPDATE test_assignment_commits SET result_json=? WHERE sequence=?",
+                                   (json.dumps(assignment), row["sequence"]))
+            return assignment
+
     def test_release(self, settings: dict, commit_context: dict[str, str]) -> dict:
         token = self._validate_token(str(settings["input_token"]))
         suffix = str(settings["input_suffix"])
@@ -1020,6 +1065,8 @@ class RenderWorkloadService:
                 raise ValueError("DEVICE-006 找不到可用測試裝置")
             if profile_key != str(current["panel_profile"]):
                 raise ValueError("DEVICE-006 測試色盤與裝置面板 Profile 不相容")
+            if not stock_direct and current["delivery_mode"] == "stock_compat":
+                raise ValueError("DEVICE-008 Stock 裝置請選擇官方韌體")
             if not stock_direct and str(current["delivery_mode"] or "") == "inktime_offline_schedule":
                 raise ValueError("DEVICE-008 離線排程裝置尚不支援一次性 Custom 測試")
             if stock_direct and str(current["delivery_mode"] or "") != "stock_compat":
@@ -1164,9 +1211,8 @@ class RenderWorkloadService:
             preset, preset_payload, preset_saved, preset_error = prepare_preset()
             if preset_payload is not None:
                 try:
-                    self.settings.update(
-                        "render.custom_photo_presets",
-                        preset_payload,
+                    preset = self.settings.merge_render_preset(
+                        preset, only_new=True,
                         changed_by=str(settings.get("created_by", "system")),
                         source_ip="background-job",
                     )
@@ -1176,8 +1222,8 @@ class RenderWorkloadService:
                     record_preset_warning(preset_error, type(exc).__name__)
             elif preset_error is not None:
                 record_preset_warning(preset_error, "PresetValidation")
-            self.delete_input(token, suffix=suffix)
             if stock_direct:
+                self.delete_input(token, suffix=suffix)
                 payload_entry = payload_entry_from_manifest(manifest)
                 return {
                     "release_id": manifest["release_id"],
@@ -1192,14 +1238,14 @@ class RenderWorkloadService:
                     "server_rendered": True,
                     "stage": "stock_test_release_completed",
                 }
-            assignment = DeviceTestReleaseStore(self.release_dir).assign(
-                device_id,
-                manifest["release_id"],
+            assignment = self._commit_test_assignment(
+                context, device_id, manifest["release_id"],
                 profile_key=profile_key,
                 delivery=str(settings["delivery"]),
                 one_time=bool(settings["one_time"]),
                 restore_formal=bool(settings["restore_formal"]),
             )
+            self.delete_input(token, suffix=suffix)
             return {
                 "release_id": manifest["release_id"],
                 "release_kind": "device_test",
@@ -1280,20 +1326,33 @@ class RenderWorkloadService:
         cutoff = datetime.now(timezone.utc) - self.retention
         removed = 0
         input_files = [path for path in self.input_root.iterdir() if path.is_file()]
-        prepared_files = list(self.prepared_root.glob("*/*"))
-        for path in input_files + list(self.result_root.glob("*/*")) + prepared_files:
+        import logging
+        import re
+
+        for path in input_files + list(self.result_root.glob("*/*")) + list(self.prepared_root.iterdir()):
             if path.parent == self.input_root and self._input_file_token(path) in protected:
                 continue
-            try:
-                modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-            except OSError:
+            if path.parent.parent == self.result_root and path.parent.name in protected:
                 continue
-            if modified_at < cutoff:
-                path.unlink(missing_ok=True)
+            try:
+                if path.is_symlink() or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) >= cutoff:
+                    continue
+                if path.parent == self.prepared_root:
+                    if not path.is_dir() or not re.fullmatch("[0-9a-f]{32}", path.name):
+                        continue
+                    # A live render may still hold the private snapshot.
+                    with self.jobs.database.session() as connection:
+                        if connection.execute("SELECT 1 FROM job_items WHERE status='running' "
+                                              "AND julianday(lease_until)>julianday('now') LIMIT 1").fetchone():
+                            continue
+                    shutil.rmtree(path)
+                elif path.is_file():
+                    path.unlink(missing_ok=True)
+                else:
+                    continue
                 removed += 1
-        for directory in self.prepared_root.iterdir():
-            if directory.is_dir() and not any(directory.iterdir()):
-                directory.rmdir()
+            except OSError:
+                logging.getLogger(__name__).warning("Unable to remove stale render staging", exc_info=True)
         inputs: list[tuple[Path, float, int]] = []
         for path in self.input_root.iterdir():
             if not path.is_file():

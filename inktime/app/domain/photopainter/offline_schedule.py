@@ -238,28 +238,21 @@ def offline_prepare_plan(
         if local_now >= min(technical_deadline(tomorrow), handoff):
             due.append(tomorrow)
 
-    next_deadline: datetime | None = None
+    candidates = []
     for offset in range(3):
         target = today + timedelta(days=offset)
         if target.isoformat() in skipped:
             continue
-        technical = technical_deadline(target)
-        if offset == 0:
-            if local_now < technical:
-                next_deadline = technical
-                break
-            if any(slot_at(target, slot) > local_now for slot in slots_for(target)):
-                next_deadline = local_now
-                break
+        candidate = technical_deadline(target)
+        if offset:
+            handoff = local_slot_datetime(
+                target - timedelta(days=1), f"{future_prepare_hour_local:02d}:00", zone
+            ).astimezone(timezone.utc)
+            candidate = min(candidate, handoff)
+        elif not any(slot_at(target, slot) > local_now for slot in slots_for(target)):
             continue
-        handoff = local_slot_datetime(
-            target - timedelta(days=1), f"{future_prepare_hour_local:02d}:00", zone
-        ).astimezone(timezone.utc)
-        candidate = min(technical, handoff)
-        next_deadline = local_now if local_now >= candidate else candidate
-        break
-    if next_deadline is None:
-        next_deadline = local_now + timedelta(minutes=15)
+        candidates.append(max(local_now, candidate))
+    next_deadline = min(candidates, default=local_now + timedelta(minutes=15))
     return OfflinePreparePlan(
         due_target_dates=tuple(due),
         next_deadline=next_deadline.astimezone(timezone.utc),
@@ -357,6 +350,7 @@ def slot_deadlines(
     timezone_name: str,
     *,
     grace_minutes: int = 15,
+    next_schedule_times: list[str] | None = None,
     minimum_gap_minutes: int = MINIMUM_SCHEDULE_GAP_MINUTES,
     maximum_slots: int = MAX_OFFLINE_SLOTS,
 ) -> list[str]:
@@ -377,7 +371,7 @@ def slot_deadlines(
     )
     starts = resolved_slot_datetimes(target_date, schedule, timezone_name,
                                     minimum_gap_minutes=minimum_gap_minutes, maximum_slots=maximum_slots)
-    first_next_day = resolved_slot_datetimes(target_date + timedelta(days=1), schedule, timezone_name,
+    first_next_day = resolved_slot_datetimes(target_date + timedelta(days=1), next_schedule_times or schedule, timezone_name,
                                              minimum_gap_minutes=minimum_gap_minutes, maximum_slots=maximum_slots)[0]
     following = starts[1:] + [first_next_day]
     return [

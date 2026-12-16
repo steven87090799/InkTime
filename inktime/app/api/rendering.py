@@ -589,9 +589,8 @@ def _persist_custom_preset(payload: dict) -> dict:
     encoded = json.dumps(existing, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) > 50_000:
         raise ValueError("RENDER-007 自訂 Preset 總資料量超過 50000 字元")
-    current_app.extensions["inktime_settings_mutation_service"].update(
-        "render.custom_photo_presets",
-        encoded,
+    current_app.extensions["inktime_settings_repository"].merge_render_preset(
+        existing[preset_id],
         changed_by=str(g.user["id"]),
         source_ip=request.remote_addr or "unknown",
     )
@@ -629,6 +628,8 @@ def publish_test_release():
     transport = str(request.form.get("transport", "custom")).strip()
     if transport not in {"custom", "stock_direct"}:
         abort(400, description="DEVICE-006 測試傳送邊界不合法")
+    if transport == "custom" and device.get("delivery_mode") == "stock_compat":
+        abort(409, description="DEVICE-008 Stock 裝置請選擇官方韌體")
     if transport != "stock_direct" and str(device.get("delivery_mode") or "") == "inktime_offline_schedule":
         abort(409, description="DEVICE-008 離線排程裝置尚不支援此一次性 Custom 測試，請使用正式離線準備")
     if transport == "stock_direct" and str(device.get("delivery_mode") or "") != "stock_compat":

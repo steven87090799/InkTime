@@ -265,6 +265,9 @@ class DevicePairingService:
         if type(rotation) is not int or rotation not in {0, 180}:
             raise DevicePairingError("rotation 只支援 0 或 180", error_code="PAIR-004")
         panel_profile = cls._validate_text(source.get("panel_profile", "safe_4c"), "panel_profile", 128, required=True)
+        from inktime.app.domain.rendering import DISPLAY_PROFILES
+        if panel_profile not in DISPLAY_PROFILES:
+            raise DevicePairingError("未知的面板 Profile", error_code="PAIR-004")
         delivery_mode = cls._validate_text(source.get("delivery_mode", "legacy_online"), "delivery_mode", 64)
         if delivery_mode not in {"legacy_online", "inktime_offline_schedule"}:
             raise DevicePairingError("automatic pairing 不支援 Stock delivery mode", status_code=409, error_code="PAIR-003")
@@ -412,7 +415,8 @@ class DevicePairingService:
             )
             connection.execute(
                 """
-                UPDATE devices SET pairing_state=CASE WHEN auth_revoked_at IS NULL THEN 'pairing_expired' ELSE pairing_state END,
+                UPDATE devices SET pairing_state=CASE WHEN auth_revoked_at IS NULL THEN 'pairing_expired' ELSE 'revoked' END,
+                    repair_allowed_until=NULL,
                     pairing_code_hash=NULL,pairing_expires_at=NULL,updated_at=?
                 WHERE id=? AND pairing_state='pairing_pending'
                 """,
@@ -929,6 +933,9 @@ class DevicePairingService:
             offline_schedule_max_slots=maximum_slots,
         )
         delivery_mode = str(config["delivery_mode"])
+        if delivery_mode == "inktime_offline_schedule":
+            from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+            validate_weekly_device(connection, maximum_slots, int(config.get("minimum_schedule_gap_minutes") or 60))
         schedule_json = json.dumps(config["schedule_times"], ensure_ascii=False, separators=(",", ":"))
         placeholder = hash_device_token("auto-placeholder-" + secrets.token_urlsafe(32), self.pepper)
         connection.execute(
@@ -996,7 +1003,7 @@ class DevicePairingService:
         )
 
     def _update_confirmed_device(self, connection, *, device_id: str, envelope: dict[str, Any], now: datetime) -> None:
-        device = connection.execute("SELECT auth_mode,delivery_mode FROM devices WHERE id=?", (device_id,)).fetchone()
+        device = connection.execute("SELECT * FROM devices WHERE id=?", (device_id,)).fetchone()
         if device is None:
             self._insert_confirmed_device(connection, device_id=device_id, envelope=envelope, now=now)
             return
@@ -1005,6 +1012,16 @@ class DevicePairingService:
         # The administrator's current configuration and enabled state are
         # authoritative. Refresh only credentials and observed capabilities.
         maximum_slots = self._envelope_max_slots(envelope)
+        try:
+            values = json.loads(device["schedule_times_json"] or "[]")
+            if not isinstance(values, list) or len(values) > maximum_slots:
+                raise ValueError
+            if device["delivery_mode"] == "inktime_offline_schedule":
+                from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+                validate_weekly_device(connection, maximum_slots, int(device["minimum_schedule_gap_minutes"] or 60))
+        except (ValueError, TypeError) as exc:
+            raise DevicePairingError("請先調整排程以符合新裝置容量", status_code=409,
+                                     error_code="PAIR-CAPABILITY-CONFLICT") from exc
         connection.execute(
             """UPDATE devices SET auth_mode='automatic',pairing_state='paired',credential_version=?,
                 device_secret_hash=?,paired_at=?,last_auth_at=NULL,auth_revoked_at=NULL,repair_allowed_until=NULL,

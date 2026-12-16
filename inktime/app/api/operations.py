@@ -575,12 +575,17 @@ def run_schedule_now(key: str):
         ZoneInfo(str(current_app.extensions["inktime_settings_repository"].get("general.timezone")))
     )
     try:
-        SchedulerRunner(current_app)._enqueue_task(
-            task, now, force=True, trigger_source="manual"
+        request_key = scoped_idempotency_key(
+            f"manual-{key}", str(g.user["id"]), request.headers.get("Idempotency-Key")
+        )
+        result = SchedulerRunner(current_app)._enqueue_task(
+            task, now, force=True, trigger_source="manual", request_key=request_key
         )
     except Exception as exc:
         abort(409, description=f"SCHEDULE-003 {exc}")
-    return {"status": "enqueued"}, 202
+    if result and result.get("job_id"):
+        return dict(result, detail_url=f"/jobs/{result['job_id']}"), 202
+    return result or {"status": "no_work"}, 200
 
 
 def _active_thumbnail_hashes() -> set[str]:

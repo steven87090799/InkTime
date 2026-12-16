@@ -104,6 +104,9 @@ class ReleaseCoordinator:
             committed = False
             try:
                 with self.database.transaction(operation="release_rollback") as connection:
+                    from inktime.app.services.device_releases import DeviceReleaseService
+                    if not DeviceReleaseService(self.database, self.publisher.root)._formal_content_is_current(manifest):
+                        raise ValueError("RENDER-012 相片資格、版本或方向已變更，無法回復")
                     connection.execute(
                         "UPDATE releases SET status='superseded' WHERE render_profile=? "
                         "AND status='published' AND id<>?", (profile, release_id),
@@ -380,9 +383,12 @@ class ReleaseCoordinator:
         for pointer_name in sorted(expected_pointers):
             pointer = self.publisher.root / pointer_name
             try:
-                release_id = pointer.read_text(encoding="utf-8").strip()
-            except OSError:
+                release_id = self.publisher.read_pointer(pointer_name) or ""
+            except ValueError:
                 release_id = ""
+            except OSError:
+                diagnostics["pointer_unreadable"] = diagnostics.get("pointer_unreadable", 0) + 1
+                continue
             profile = pointer_name.removeprefix("latest.") if pointer_name != "latest" else ""
             compatible = (
                 valid.get(profile, []) if profile else [item for values in valid.values() for item in values]
@@ -392,12 +398,8 @@ class ReleaseCoordinator:
                 diagnostics["pointer_missing"] += 1
                 if compatible:
                     fallback = max(compatible)[1]
-                    temporary = self.publisher.root / f".{pointer_name}.reconcile.tmp"
-                    temporary.write_text(fallback, encoding="utf-8")
-                    with temporary.open("rb") as stream:
-                        os.fsync(stream.fileno())
-                    temporary.replace(pointer)
-                    fsync_directory(self.publisher.root)
+                    self.publisher.validate(fallback)
+                    self.publisher._write_pointer(pointer_name, fallback)
                     diagnostics["pointer_recovered"] += 1
 
     def gc_unreferenced_releases(self, *, retention_days: int = 90, max_items: int = 20) -> dict[str, int]:
@@ -408,7 +410,10 @@ class ReleaseCoordinator:
         # This snapshot is only a cheap candidate prefilter.  The publisher
         # rechecks authoritative pointers while holding the metadata lock
         # immediately before rename and purge.
-        pointer_ids = self.publisher.authoritative_pointer_ids()
+        try:
+            pointer_ids = self.publisher.authoritative_pointer_ids()
+        except (ValueError, OSError):
+            return {"deleted": 0, "skipped": 1, "pointer_unreadable": 1}
         deleted = 0
         skipped = 0
         test_assignments = DeviceTestReleaseStore(self.publisher.root)

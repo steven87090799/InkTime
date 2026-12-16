@@ -1748,6 +1748,22 @@ class SettingsRepository:
             ).fetchall()
         return [dict(row) | {"changed_keys_count": len(json.loads(row["changed_keys_json"]))} for row in rows]
 
+    def merge_render_preset(self, preset, *, changed_by, source_ip, only_new=False):
+        key = "render.custom_photo_presets"
+        with self.database.transaction() as connection:
+            values = json.loads(self._values_from_connection(connection)[key])
+            if not isinstance(values, dict):
+                raise ValueError("RENDER-007 自訂 Preset 格式不合法")
+            if only_new and preset["id"] in values:
+                return values[preset["id"]]
+            values[preset["id"]] = preset
+            encoded = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) > 50_000:
+                raise ValueError("RENDER-007 自訂 Preset 總資料量超過 50000 字元")
+            self.update_many_in_transaction(connection, {key: encoded}, changed_by=changed_by, source_ip=source_ip)
+        self.invalidate_runtime_cache()
+        return preset
+
     def _snapshot_record(self, snapshot_id: str, *, connection=None) -> dict[str, Any]:
         context = nullcontext(connection) if connection is not None else self.database.session()
         with context as active_connection:

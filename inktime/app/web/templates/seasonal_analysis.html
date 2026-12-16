@@ -37,7 +37,7 @@
 const seasonalMessage=document.getElementById('seasonal-message'),rerunDialog=document.getElementById('seasonal-rerun-dialog'),rerunError=document.getElementById('rerun-error');
 let rerunPreview=null;
 async function seasonalPost(path,body={}){const response=await window.inktimeFetch('/api/v1/analysis/seasonal/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await window.inktimeDecodeJson(response);if(!response.ok)throw new Error(data.message||'操作失敗');return data;}
-document.getElementById('seasonal-run').onclick=async function(){await window.inktimeRunAction(this,async()=>{try{const result=await seasonalPost('run');seasonalMessage.textContent=result.waiting?'當期分析已排入工作，完成後即可依資料排名。':'當期照片已核對，沒有需要自動補齊的項目。';location.reload();}catch(error){seasonalMessage.textContent=error.message;}});};
+document.getElementById('seasonal-run').onclick=async function(){await window.inktimeRunAction(this,async()=>{try{const result=await seasonalPost('run');seasonalMessage.textContent=result.reason==='waiting_for_morning_delivery_ack'?'尚未到準備時間或仍待早晨顯示確認。':result.job_id?'當期分析已排入工作。':result.waiting?'等待既有分析完成。':'當期照片已核對，沒有需要自動補齊的項目。';if(result.job_id){const link=document.createElement('a');link.href='/jobs/'+encodeURIComponent(result.job_id);link.textContent='查看工作';seasonalMessage.append(link);}}catch(error){seasonalMessage.textContent=error.message;}});};
 document.querySelectorAll('[data-seasonal-retry]').forEach(button => {
   button.onclick = async () => {
     const saved = button.dataset.savedEvidence === 'true';

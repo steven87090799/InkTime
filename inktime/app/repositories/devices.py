@@ -143,7 +143,10 @@ class DeviceRepository:
         if button_wake_action not in {"check_new", "local_next"}:
             raise ValueError("DEVICE-008 button_wake_action 不合法")
         sync_strategy, sync_time = normalize_sync_strategy(sync_strategy, sync_time)
-        with self.database.session() as connection:
+        with self.database.transaction() as connection:
+            if delivery_mode == "inktime_offline_schedule":
+                from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+                validate_weekly_device(connection, maximum_slots, minimum_schedule_gap_minutes)
             connection.execute(
                 """
                 INSERT INTO devices(
@@ -480,6 +483,9 @@ class DeviceRepository:
                 maximum_slots = resolve_offline_schedule_max_slots(
                     {"offline_schedule_max_slots": current["offline_schedule_max_slots"]}
                 )
+                if enabled and delivery_mode == "inktime_offline_schedule":
+                    from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+                    validate_weekly_device(connection, maximum_slots, minimum_schedule_gap_minutes)
                 schedule_was_modified = bool(
                     explicit_schedule_changed
                     or str(current["schedule"]) != schedule

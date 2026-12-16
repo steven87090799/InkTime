@@ -188,8 +188,10 @@ class OfflineScheduleRepository:
         lead = int(prefetch_lead_minutes)
         margin = int(server_margin_minutes)
 
-        def slot_at(target: date, slot: str) -> datetime:
-            return local_slot_datetime(target, slot, zone)
+        def day_epochs(target: date, values: list[str]) -> list[int]:
+            return [epoch(value) for value in resolved_slot_datetimes(
+                target, values, zone, minimum_gap_minutes=minimum_gap_minutes, maximum_slots=maximum_slots
+            )]
 
         def epoch(value: datetime) -> int:
             return int(value.astimezone(timezone.utc).timestamp())
@@ -211,7 +213,7 @@ class OfflineScheduleRepository:
             return None
 
         def retry_for_day(target: date, *, allow_prepare_point: bool) -> RetryAfterDetails | None:
-            slot_epochs = [epoch(slot_at(target, slot)) for slot in slots]
+            slot_epochs = day_epochs(target, slots)
             if allow_prepare_point:
                 if strategy == "fixed_daily":
                     assert normalized_sync_time is not None
@@ -241,7 +243,7 @@ class OfflineScheduleRepository:
             maximum=resolve_offline_schedule_max_slots({"offline_schedule_max_slots": maximum_slots}),
             minimum_gap_minutes=minimum_gap_minutes,
         )
-        tomorrow_slots = [epoch(slot_at(tomorrow, slot)) for slot in tomorrow_times]
+        tomorrow_slots = day_epochs(tomorrow, tomorrow_times)
         if strategy == "fixed_daily":
             assert normalized_sync_time is not None
             tomorrow_prepare = epoch(local_slot_datetime(tomorrow, normalized_sync_time, zone))
@@ -298,10 +300,9 @@ class OfflineScheduleRepository:
         margin = int(server_margin_minutes)
         now_epoch = int(local_now.astimezone(timezone.utc).timestamp())
 
-        def slot_epoch(day: date, slot: str) -> int:
-            return int(local_slot_datetime(day, slot, zone).astimezone(timezone.utc).timestamp())
-
-        epochs = [slot_epoch(target, slot) for slot in slots]
+        epochs = [int(value.timestamp()) for value in resolved_slot_datetimes(
+            target, slots, zone, minimum_gap_minutes=minimum_gap_minutes, maximum_slots=maximum_slots
+        )]
         if strategy == "fixed_daily":
             assert normalized_sync_time is not None
             prepare_epoch = int(
@@ -395,16 +396,19 @@ class OfflineScheduleRepository:
             snapshot_json = json.loads(str(schedule["snapshot_json"] or "{}"))
         except (TypeError, ValueError, json.JSONDecodeError):
             snapshot_json = {}
-        playlist_version = str(
-            snapshot_json.get("playlist_version") if isinstance(snapshot_json, dict) else ""
-        )
-        if not playlist_version:
+        playlist_version = snapshot_json.get("playlist_version") if isinstance(snapshot_json, dict) else None
+        if not isinstance(playlist_version, str) or not re.fullmatch(r"[0-9a-f]{64}", playlist_version):
+            playlist_version = ""
             try:
                 schedule_times = json.loads(str(schedule["schedule_times_json"] or "[]"))
             except (TypeError, ValueError, json.JSONDecodeError):
                 schedule_times = []
             release_ids = [str(slot["release_id"]) for slot in normalized_slots]
-            if isinstance(schedule_times, list) and len(schedule_times) == len(release_ids) and release_ids:
+            if (isinstance(schedule_times, list) and len(schedule_times) == len(release_ids)
+                    and release_ids and all(slot["release_id"] and slot["slot_index"] == index
+                                            for index, slot in enumerate(normalized_slots))
+                    and all(isinstance(clock, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", clock)
+                            for clock in schedule_times)):
                 playlist_version = self.playlist_version(
                     device_id=str(schedule["device_id"]),
                     target_date=str(schedule["target_date"]),
@@ -412,6 +416,8 @@ class OfflineScheduleRepository:
                     schedule_times=schedule_times,
                     release_ids=release_ids,
                 )
+            elif schedule["status"] == "ready":
+                raise ValueError("QUEUE-005 無法重建離線清單版本，快照或時段不完整")
         device_snapshot = {
             "id": str(schedule["device_id"]),
             "panel_profile": str(schedule["panel_profile"]),
@@ -729,8 +735,9 @@ class OfflineScheduleRepository:
                 if cursor.rowcount != 1:
                     raise RuntimeError("OFFLINE-002 離線排程狀態已變更，拒絕覆寫 transient recovery")
             active_connection.execute(
-                "UPDATE devices SET next_offline_prepare_at=? WHERE id=? AND config_version=?",
-                (next_retry_at.isoformat(), device_id, int(config_version)),
+                "UPDATE devices SET next_offline_prepare_at=? WHERE id=? AND config_version=? "
+                "AND (next_offline_prepare_at IS NULL OR next_offline_prepare_at>?)",
+                (next_retry_at.isoformat(), device_id, int(config_version), next_retry_at.isoformat()),
             )
         return state
 
@@ -818,8 +825,9 @@ class OfflineScheduleRepository:
             if cursor.rowcount:
                 next_deadline = (current.astimezone(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
                 active_connection.execute(
-                    "UPDATE devices SET next_offline_prepare_at=? WHERE id=? AND config_version=?",
-                    (next_deadline, device_id, int(config_version)),
+                    "UPDATE devices SET next_offline_prepare_at=? WHERE id=? AND config_version=? "
+                    "AND (next_offline_prepare_at IS NULL OR next_offline_prepare_at>?)",
+                    (next_deadline, device_id, int(config_version), next_deadline),
                 )
         return bool(cursor.rowcount)
 
@@ -907,8 +915,9 @@ class OfflineScheduleRepository:
                 datetime.fromisoformat(now) + timedelta(seconds=SHORTAGE_RETRY_COOLDOWN_SECONDS)
             ).isoformat()
             connection.execute(
-                "UPDATE devices SET next_offline_prepare_at=? WHERE id=? AND config_version=?",
-                (next_deadline, device_id, int(config_version)),
+                "UPDATE devices SET next_offline_prepare_at=? WHERE id=? AND config_version=? "
+                "AND (next_offline_prepare_at IS NULL OR next_offline_prepare_at>?)",
+                (next_deadline, device_id, int(config_version), next_deadline),
             )
         return {
             "status": "completed",
@@ -1075,6 +1084,11 @@ class OfflineScheduleRepository:
                 sync_strategy, sync_time = normalize_sync_strategy(
                     str(device["sync_strategy"] or "first_display_lead"), device["sync_time"]
                 )
+                next_times = self.times_for_date(day + timedelta(days=1), configured_times)
+                next_first = resolved_slot_datetimes(
+                    day + timedelta(days=1), next_times, str(device["timezone"]),
+                    minimum_gap_minutes=minimum_gap_minutes, maximum_slots=maximum_slots,
+                )[0]
                 configured_times = self.times_for_date(day, configured_times)
                 configured_times = validate_offline_schedule(
                     configured_times,
@@ -1112,6 +1126,7 @@ class OfflineScheduleRepository:
                     "rotation": int(device["rotation"]),
                     "timezone": str(device["timezone"]),
                     "schedule_times": list(configured_times),
+                    "next_first_slot_epoch": int(next_first.timestamp()),
                     "prefetch_lead_minutes": int(device["prefetch_lead_minutes"]),
                     "button_wake_action": str(device["button_wake_action"]),
                     "offline_schedule_version": int(device["offline_schedule_version"]),
@@ -1204,6 +1219,7 @@ class OfflineScheduleRepository:
                     configured_times,
                     str(device["timezone"]),
                     grace_minutes=15,
+                    next_schedule_times=next_times,
                     minimum_gap_minutes=minimum_gap_minutes,
                     maximum_slots=maximum_slots,
                 )

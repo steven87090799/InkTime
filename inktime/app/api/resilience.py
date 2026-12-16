@@ -286,7 +286,8 @@ def generate_queue(device_id: str):
             default=delivery_mode == "offline_schedule",
             error_prefix="QUEUE-005",
         )
-        _repo().ensure_queue(device_id, depth=depth)
+        key = scoped_idempotency_key("queue-generate", str(g.user["id"]), raw_key)
+        requested_depth = depth if "depth" in payload else None
         release_id = str(payload.get("release_id", "")).strip()
         item = (
             _repo().enqueue_release(
@@ -295,7 +296,9 @@ def generate_queue(device_id: str):
                 priority=priority,
                 display_after=payload.get("display_after"),
                 expires_at=payload.get("expires_at"),
-                idempotency_key=scoped_idempotency_key("queue-generate", str(g.user["id"]), raw_key),
+                idempotency_key=key,
+                requested_depth=requested_depth,
+                ensure=True,
                 delivery_mode=delivery_mode,
                 offline_prefetch_allowed=offline_prefetch_allowed,
                 offline_slot=str(payload.get("offline_slot", "")).strip() or None,
@@ -306,6 +309,8 @@ def generate_queue(device_id: str):
             if release_id
             else None
         )
+        if not release_id:
+            _repo().ensure_queue(device_id, depth=requested_depth, request_key=key)
     except KeyError:
         abort(404, description="QUEUE-001 找不到或停用的裝置")
     except ValueError as exc:

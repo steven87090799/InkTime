@@ -345,7 +345,7 @@ class DeviceReleaseService:
                 SELECT 1 FROM device_content_queue_items
                 WHERE device_id=? AND release_id=?
                   AND status IN (?,?,?,?)
-                  AND (expires_at IS NULL OR expires_at>?)
+                  AND (expires_at IS NULL OR julianday(expires_at)>julianday(?))
                 """,
                 (
                     device_id,
@@ -427,6 +427,7 @@ class DeviceReleaseService:
         device_id: str,
         profile_key: str,
         release_id: str,
+        for_cleanup: bool = False,
     ) -> DeviceReleaseAuthorization:
         """Authorize only an ephemeral Stock test release for one device.
 
@@ -474,6 +475,13 @@ class DeviceReleaseService:
             or str(options.get("stock_direct_device_id")) != device_id
         ):
             return DeviceReleaseAuthorization(False, None, "not_stock_test_release", release_id)
+        if not for_cleanup:
+            try:
+                expires = datetime.fromisoformat(options["stock_direct_expires_at"])
+                if expires.tzinfo is None or expires <= datetime.now(timezone.utc):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                return DeviceReleaseAuthorization(False, None, "stock_test_expired", release_id)
         authorization = DeviceReleaseAuthorization(
             allowed=True,
             source="stock_direct_test",
@@ -650,7 +658,7 @@ class DeviceReleaseService:
         try:
             with release_metadata_guard(self.release_root):
                 authorization = self.authorize_stock_test_release_for_device(
-                    device_id=device_id,
+                    for_cleanup=True, device_id=device_id,
                     profile_key=profile_key,
                     release_id=release_id,
                 )

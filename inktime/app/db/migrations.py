@@ -2840,6 +2840,14 @@ MIGRATIONS = (
         "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
         (
             "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
+            "ALTER TABLE device_content_queue_items ADD COLUMN request_depth INTEGER",
+            """CREATE TABLE test_assignment_commits(
+               sequence INTEGER PRIMARY KEY, item_id TEXT UNIQUE NOT NULL REFERENCES job_items(id) ON DELETE CASCADE,
+               device_id TEXT NOT NULL, release_id TEXT NOT NULL, operation_id TEXT NOT NULL, result_json TEXT)""",
+            "CREATE INDEX idx_test_assignment_device ON test_assignment_commits(device_id,sequence)",
+            """CREATE TABLE queue_depth_requests(
+               device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+               request_key TEXT NOT NULL, depth INTEGER, PRIMARY KEY(device_id,request_key))""",
             "CREATE INDEX idx_api_usage_started_julian ON api_usage(julianday(started_at))",
             """UPDATE api_usage AS u SET provider_id=r.provider_id
                FROM billable_operations o JOIN budget_reservations r ON r.id='vision:'||o.id

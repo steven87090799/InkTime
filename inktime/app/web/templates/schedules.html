@@ -60,7 +60,24 @@ document.querySelectorAll('.schedule-task').forEach(panel=>{
   const form=panel.querySelector('.schedule-form'),status=panel.querySelector('.test-status'),key=panel.dataset.key;
   const body=()=>{const payload=window.inktimeFormJson(form,{timeout_seconds:'integer',retry_count:'integer',retry_interval_seconds:'integer',config:'json'});payload.enabled=payload.enabled==='true';payload.weekdays=parseWeekdays(payload.weekdays);return payload;};
   form.onsubmit=async event=>{event.preventDefault();try{const r=await window.inktimeFetch(`/api/v1/schedules/${key}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body())}),d=await window.inktimeDecodeJson(r);if(!r.ok)throw Error(d.message||'儲存失敗');location.reload();}catch(error){window.inktimeSetStatus(status,error.message,'error');}};
-  panel.querySelector('.run-now').onclick=async()=>{const r=await window.inktimeFetch(`/api/v1/schedules/${key}/run`,{method:'POST'}),d=await window.inktimeDecodeJson(r);window.inktimeSetStatus(status,r.ok?'已建立背景工作。':(d.message||'建立失敗'),r.ok?'success':'error');};
+  panel.querySelector('.run-now').onclick=async function(){
+    if(this.disabled)return;
+    this.disabled=true;
+    this.dataset.operation ||= Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    try{
+      const response=await window.inktimeFetch('/api/v1/schedules/'+encodeURIComponent(key)+'/run',
+        {method:'POST',headers:{'Idempotency-Key':this.dataset.operation}});
+      const data=await window.inktimeDecodeJson(response);
+      if(response.status<500)delete this.dataset.operation;
+      if(!response.ok)throw new Error(data.message||'建立失敗');
+      const message=data.job_id?'已排入背景工作。':data.reason==='waiting_for_morning_delivery_ack'?
+        '尚未到準備時間或仍待早晨顯示確認。':data.status==='waiting'?'等待既有分析完成。':'本次沒有需要建立的工作。';
+      window.inktimeSetStatus(status,message,data.job_id?'success':'info');
+      if(data.job_id){const link=document.createElement('a');link.href='/jobs/'+encodeURIComponent(data.job_id);
+        link.textContent='查看工作';status.append(link);}
+    }catch(error){window.inktimeSetStatus(status,error.message||'連線中斷，請重試。','error');}
+    finally{this.disabled=false;}
+  };
   const preview=panel.querySelector('.preview-playlist');
   if(!preview)return;
   let revision=0;
