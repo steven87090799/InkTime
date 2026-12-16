@@ -1585,9 +1585,12 @@ bool PhotoPainterSupport::clearStagedNextSchedule() {
     cacheStatus_ = CacheStatus::Error;
     return false;
   }
-  FFat.remove(finalPath);
-  FFat.remove(temporaryPath);
-  FFat.remove(backupPath);
+  for (const char* path : {backupPath, temporaryPath, finalPath}) {
+    if (FFat.exists(path) && (!FFat.remove(path) || FFat.exists(path))) {
+      cacheStatus_ = CacheStatus::Error;
+      return false;
+    }
+  }
   cacheStatus_ = CacheStatus::Written;
   return true;
 }

@@ -597,31 +597,49 @@ class OfflineScheduleRepository:
         state = self._snapshot_dict(row["snapshot_json"]).get("transient_recovery")
         return dict(state) if isinstance(state, dict) else None
 
-    def transient_recovery_blocks_retry(
-        self,
-        *,
-        device_id: str,
-        target_date: str,
-        config_version: int,
-        now: datetime,
-    ) -> bool:
-        """Return whether the durable cross-Job transient cooldown is active."""
-
+    def transient_retry_deadline(self, *, device_id: str, target_date: str, config_version: int,
+                                 now: datetime) -> datetime | None:
+        identity = (device_id, self._date(target_date).isoformat(), int(config_version))
         state = self.transient_recovery_for_device(
-            device_id=device_id,
-            target_date=target_date,
-            config_version=config_version,
+            device_id=device_id, target_date=target_date, config_version=config_version
         )
         if state is None:
-            return False
-        try:
-            retry_at = datetime.fromisoformat(str(state["next_retry_at"]))
-        except (KeyError, TypeError, ValueError):
-            return False
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        current = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
-        return current.astimezone(timezone.utc) < retry_at.astimezone(timezone.utc)
+            return None
+
+        def parse_retry(values):
+            try:
+                value = datetime.fromisoformat(str(values["next_retry_at"]))
+                return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+
+        deadline = parse_retry(state)
+        if deadline is not None:
+            return deadline
+        with self.database.transaction(operation="repair_retry_deadline") as connection:
+            row = connection.execute(
+                "SELECT id,snapshot_json FROM device_offline_schedules WHERE device_id=? AND target_date=? "
+                "AND config_version=? AND status<>'ready'", identity
+            ).fetchone()
+            if row is None:
+                return None
+            snapshot = self._snapshot_dict(row["snapshot_json"])
+            current = snapshot.get("transient_recovery")
+            if not isinstance(current, dict):
+                return None
+            deadline = parse_retry(current)
+            if deadline is None:
+                deadline = (now if now.tzinfo else now.replace(tzinfo=timezone.utc)) + timedelta(minutes=10)
+                current.update(next_retry_at=deadline.isoformat(), retry_repair="invalid_retry_timestamp")
+                connection.execute("UPDATE device_offline_schedules SET snapshot_json=? WHERE id=?",
+                                   (json.dumps(snapshot, ensure_ascii=False), row["id"]))
+            return deadline
+
+    def transient_recovery_blocks_retry(self, *, device_id: str, target_date: str, config_version: int,
+                                        now: datetime) -> bool:
+        deadline = self.transient_retry_deadline(device_id=device_id, target_date=target_date,
+                                                 config_version=config_version, now=now)
+        return deadline is not None and (now if now.tzinfo else now.replace(tzinfo=timezone.utc)) < deadline
 
     def record_transient_exhausted(
         self,

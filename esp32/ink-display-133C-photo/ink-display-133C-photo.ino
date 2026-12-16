@@ -123,13 +123,18 @@ static void releaseAllGpioHoldsAtBoot() {
   }
 }
 
-static void clearConfigNVS() {
+RTC_DATA_ATTR static bool resetPending = false;
+static bool clearConfigNVS() {
 #if DEBUG_LOG
   DBG_PRINTLN("[NVS] clearConfigNVS()");
 #endif
-  prefs.begin("dashcfg", false);
-  prefs.clear();
+  if (!prefs.begin("dashcfg", false)) return false;
+  bool ok = prefs.clear();
+  for (const char *key : {"active", "configA", "configB", "ssid", "pass", "hostport", "tz", "hour", "rot180", "last_epoch"}) {
+    if (prefs.isKey(key)) ok = false;
+  }
   prefs.end();
+  return ok;
 }
 
 static bool isFactoryResetRequestedAtBoot() {
@@ -163,11 +168,11 @@ static bool loadLastTimeEpoch(time_t &epochOut) {
 }
 
 static uint32_t minutesToNextRefreshFromLastEpoch(const Config &cfg) {
-  time_t lastEpoch;
-  if (!loadLastTimeEpoch(lastEpoch)) return 1440;
-
+  const time_t current = time(nullptr);
+  if (current < 1700000000 || !cfg.valid) return 15;
+  const time_t local = current + cfg.tz_offset_hours * 3600;
   struct tm t;
-  localtime_r(&lastEpoch, &t);
+  if (!gmtime_r(&local, &t)) return 15;
 
   int curMinOfDay = t.tm_hour * 60 + t.tm_min;
   int targetMin   = (int)cfg.refresh_hour * 60;
@@ -184,17 +189,65 @@ static uint32_t minutesToNextRefreshFromLastEpoch(const Config &cfg) {
 // =======================
 //  配置读写
 // =======================
-void loadConfig(Config &cfg) {
-  prefs.begin("dashcfg", true);
-  cfg.wifi_ssid        = prefs.getString("ssid", "");
-  cfg.wifi_pass        = prefs.getString("pass", "");
-  cfg.backend_hostport = prefs.getString("hostport", DEFAULT_HOSTPORT);
-  cfg.tz_offset_hours  = prefs.getInt("tz", DEFAULT_TZ);
-  cfg.refresh_hour     = (uint8_t)prefs.getUChar("hour", DEFAULT_HOUR);
-  cfg.rotate180        = prefs.getBool("rot180", false);
-  prefs.end();
+struct StoredConfig {
+  uint32_t version;
+  char ssid[33], pass[65], host[256];
+  int32_t tz;
+  uint8_t hour, rotated;
+};
 
-  cfg.valid = (cfg.wifi_ssid.length() > 0);
+static bool validEndpoint(String host) {
+  if (host.startsWith("https://")) host.remove(0, 8);
+  else if (host.startsWith("http://")) host.remove(0, 7);
+  int colon = host.lastIndexOf(':');
+  if (host.startsWith("[")) {
+    const int close = host.indexOf(']');
+    if (close < 3 || (close + 1 < host.length() && colon != close + 1)) return false;
+    if (colon < close) colon = -1;
+    for (int j = 1; j < close; ++j)
+      if (!isxdigit(host[j]) && host[j] != ':' && host[j] != '.') return false;
+  } else {
+    const int end = colon < 0 ? host.length() : colon;
+    if (!end || !isalnum(host[0]) || !isalnum(host[end - 1]) || host.indexOf("..") >= 0) return false;
+    for (int j = 0; j < end; ++j)
+      if (!isalnum(host[j]) && host[j] != '-' && host[j] != '.') return false;
+  }
+  if (colon < 0) return true;
+  const String port = host.substring(colon + 1);
+  for (size_t j = 0; j < port.length(); ++j) if (!isdigit(port[j])) return false;
+  return port.length() <= 5 && port.toInt() > 0 && port.toInt() <= 65535;
+}
+
+void loadConfig(Config &cfg) {
+  cfg.valid = false;
+  cfg.tz_offset_hours = DEFAULT_TZ;
+  cfg.refresh_hour = DEFAULT_HOUR;
+  if (!prefs.begin("dashcfg", true)) return;
+  if (prefs.isKey("active")) {
+    uint8_t active = prefs.getUChar("active", 0);
+    StoredConfig saved = {};
+    if ((active == 1 || active == 2)
+        && prefs.getBytes(active == 1 ? "configA" : "configB", &saved, sizeof(saved)) == sizeof(saved)
+        && saved.version == 1 && !saved.ssid[32] && !saved.pass[64] && !saved.host[255]) {
+      cfg.wifi_ssid = saved.ssid;
+      cfg.wifi_pass = saved.pass;
+      cfg.backend_hostport = saved.host;
+      cfg.tz_offset_hours = saved.tz;
+      cfg.refresh_hour = saved.hour;
+      cfg.rotate180 = saved.rotated != 0;
+    }
+  } else {
+    cfg.wifi_ssid = prefs.getString("ssid", "");
+    cfg.wifi_pass = prefs.getString("pass", "");
+    cfg.backend_hostport = prefs.getString("hostport", DEFAULT_HOSTPORT);
+    cfg.tz_offset_hours = prefs.getInt("tz", DEFAULT_TZ);
+    cfg.refresh_hour = prefs.getUChar("hour", DEFAULT_HOUR);
+    cfg.rotate180 = prefs.getBool("rot180", false);
+  }
+  prefs.end();
+  cfg.backend_hostport.trim();
+  cfg.valid = !cfg.wifi_ssid.isEmpty() && validEndpoint(cfg.backend_hostport)
+      && cfg.tz_offset_hours >= -12 && cfg.tz_offset_hours <= 14 && cfg.refresh_hour <= 23;
 
 #if DEBUG_LOG
   DBG_PRINTLN("---- loadConfig ----");
@@ -207,18 +260,34 @@ void loadConfig(Config &cfg) {
 #endif
 }
 
-void saveConfig(const Config &cfg) {
-  prefs.begin("dashcfg", false);
-  prefs.putString("ssid", cfg.wifi_ssid);
-  prefs.putString("pass", cfg.wifi_pass);
-  prefs.putString("hostport", cfg.backend_hostport);
-  prefs.putInt("tz", cfg.tz_offset_hours);
-  prefs.putUChar("hour", cfg.refresh_hour);
-  prefs.putBool("rot180", cfg.rotate180);
+bool saveConfig(const Config &cfg) {
+  StoredConfig saved = {}, readBack = {};
+  if (!cfg.valid || cfg.wifi_ssid.length() >= sizeof(saved.ssid)
+      || cfg.wifi_pass.length() >= sizeof(saved.pass)
+      || cfg.backend_hostport.length() >= sizeof(saved.host)
+      || !prefs.begin("dashcfg", false)) return false;
+  saved.version = 1;
+  cfg.wifi_ssid.toCharArray(saved.ssid, sizeof(saved.ssid));
+  cfg.wifi_pass.toCharArray(saved.pass, sizeof(saved.pass));
+  cfg.backend_hostport.toCharArray(saved.host, sizeof(saved.host));
+  saved.tz = cfg.tz_offset_hours;
+  saved.hour = cfg.refresh_hour;
+  saved.rotated = cfg.rotate180;
+  const uint8_t active = prefs.getUChar("active", 0);
+  const uint8_t next = active == 1 ? 2 : 1;
+  const char *key = next == 1 ? "configA" : "configB";
+  bool ok = prefs.putBytes(key, &saved, sizeof(saved)) == sizeof(saved)
+      && prefs.getBytes(key, &readBack, sizeof(readBack)) == sizeof(readBack)
+      && memcmp(&saved, &readBack, sizeof(saved)) == 0;
+  if (ok) {
+    ok = prefs.putUChar("active", next) == 1 && prefs.getUChar("active", 0) == next;
+    if (!ok) {
+      if (active) prefs.putUChar("active", active);
+      else prefs.remove("active");
+    }
+  }
   prefs.end();
-#if DEBUG_LOG
-  DBG_PRINTLN("[CFG] saved");
-#endif
+  return ok;
 }
 
 // =======================
@@ -305,6 +374,8 @@ String buildConfigPage() {
   html += htmlEscape(curSsid);
   html += F("'><br><br>");
 
+  if (resetPending) html += F("<p>設定清除未確認，請重試重設或重新填寫。</p>");
+  html += F("<label><input name='open_wifi' type='checkbox' value='1'>開放網路，清除密碼</label><br>同一網路留空保留密碼<br>");
   html += F("密码:<br><input name='pass' type='password' style='width: 280px;'><br><br>");
 
   html += F("服务器 (host:port):<br><input name='hostport' size='40' value='");
@@ -376,8 +447,15 @@ void handleSave() {
 
   Config newCfg = g_cfg;
 
-  if (ssid.length() > 0) newCfg.wifi_ssid = ssid;
-  if (pass.length() > 0) newCfg.wifi_pass = pass;
+  const bool openWifi = server.arg("open_wifi") == "1";
+  if (ssid.isEmpty() || !validEndpoint(host) || (openWifi && !pass.isEmpty())
+      || (!openWifi && pass.isEmpty() && ssid != g_cfg.wifi_ssid)) {
+    server.send(400, "text/plain; charset=utf-8", "請確認伺服器和網路，換網路時請填密碼或勾選開放網路。");
+    return;
+  }
+  newCfg.wifi_ssid = ssid;
+  if (openWifi) newCfg.wifi_pass = "";
+  else if (!pass.isEmpty()) newCfg.wifi_pass = pass;
 
   newCfg.backend_hostport = host;
 
@@ -394,7 +472,11 @@ void handleSave() {
   newCfg.rotate180 = rot180Req;
   newCfg.valid     = (newCfg.wifi_ssid.length() > 0);
 
-  saveConfig(newCfg);
+  if (!saveConfig(newCfg)) {
+    server.send(500, "text/plain; charset=utf-8", "無法確認設定已保存，請重試。");
+    return;
+  }
+  resetPending = false;
 
   server.send(200, "text/html; charset=utf-8",
               F("<html><body><h3>保存成功，设备即将重启...</h3></body></html>"));
@@ -659,7 +741,9 @@ static bool epdInitOnce() {
   DBG_PRINTLN("[EPD] EPD_dispInit() ...");
 #endif
 
+  epdBusyTimeout = false;
   EPD_dispInit();
+  if (epdBusyTimeout) return false;
 
   if (EPD_dispLoad == NULL) {
 #if DEBUG_LOG
@@ -671,7 +755,7 @@ static bool epdInitOnce() {
   return true;
 }
 
-static void initEpd13in3e() {
+static bool initEpd13in3e() {
   const int kRetries = 3;
   for (int i = 0; i < kRetries; ++i) {
 #if DEBUG_LOG
@@ -683,7 +767,7 @@ static void initEpd13in3e() {
     digitalWrite(PIN_EPD_PWR_ON, LOW);
     delay(200);
 
-    if (epdInitOnce()) return;
+    if (epdInitOnce()) return true;
 
     delay(200);
   }
@@ -691,7 +775,7 @@ static void initEpd13in3e() {
 #if DEBUG_LOG
   DBG_PRINTLN("[EPD] FATAL: init failed after retries");
 #endif
-  while (1) delay(1000);
+  return false;
 }
 
 // =======================
@@ -725,7 +809,7 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
 #endif
 
   const int expected = (int)HALF_BYTES; // 480000
-  if (len > 0 && len != expected) {
+  if (len != expected) {
     INK_LOG_ERROR("payload_validation_failed", "Payload length did not match display contract");
 #if DEBUG_LOG
     DBG_PRINT("[HTTP] length mismatch expect=");
@@ -840,7 +924,7 @@ static bool downloadAndShowDaily(const Config &cfg) {
   DBG_PRINT("[HTTP] idx="); DBG_PRINTLN(idx);
 #endif
 
-  initEpd13in3e();
+  if (!initEpd13in3e()) return false;
   INK_LOG_INFO("payload_download_started", "Bounded display payload download started");
 
 #if DEBUG_LOG
@@ -882,6 +966,7 @@ static bool downloadAndShowDaily(const Config &cfg) {
   delay(200);
 
   EPD_dispMass[EPD_dispIndex].show();
+  if (epdBusyTimeout) return false;
   INK_LOG_INFO("display_refresh_completed", "Electronic paper refresh completed");
 
 #if DEBUG_LOG
@@ -939,11 +1024,11 @@ void setup() {
   DBG_PRINTLN("===== ESP32 InkTime Daily Photo boot (13.3E6 via epd.h) =====");
 #endif
 
-  if (isFactoryResetRequestedAtBoot()) {
+  if (resetPending || isFactoryResetRequestedAtBoot()) {
 #if DEBUG_LOG
     DBG_PRINTLN("[BOOT] factory reset requested at boot -> clear NVS + reset WiFi driver");
 #endif
-    clearConfigNVS();
+    resetPending = !clearConfigNVS();
 
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
@@ -952,7 +1037,8 @@ void setup() {
   }
 
   randomSeed(esp_random());
-  loadConfig(g_cfg);
+  if (!resetPending) loadConfig(g_cfg);
+  else INK_LOG_ERROR("reset_failed", "Settings clear not confirmed");
 
   if (!g_cfg.valid) {
 #if DEBUG_LOG
@@ -981,6 +1067,8 @@ void setup() {
 #if DEBUG_LOG
     DBG_PRINTLN("[BOOT] downloadAndShowDaily FAILED");
 #endif
+    goDeepSleepMinutes(15);
+    return;
   }
 
   if (!hasTime) {

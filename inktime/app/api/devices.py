@@ -814,11 +814,11 @@ def prepare_offline_schedule(device_id: str):
 def replace_offline_schedule_slot(device_id: str, schedule_id: str, slot_index: int):
     payload = _json_payload("DEVICE-008", maximum_bytes=32 * 1024)
     release_id = str(payload.get("release_id", "")).strip()
-    expected = payload.get("expected_config_version")
     try:
-        expected_version = None if expected is None else int(expected)
-    except (TypeError, ValueError):
-        abort(400, description="DEVICE-008 expected_config_version 必須是整數")
+        expected_version = optional_json_int(payload, "expected_config_version", minimum=0,
+                                             maximum=2_147_483_647, error_prefix="DEVICE-008")
+    except ValueError as exc:
+        abort(400, description=str(exc))
     try:
         return _offline_schedules().replace_slot(
             device_id=device_id,

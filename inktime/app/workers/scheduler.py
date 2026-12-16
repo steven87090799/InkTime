@@ -525,26 +525,14 @@ class SchedulerRunner:
                                 else finalizer_retry_deadline
                             )
                             continue
-                    transient_state = offline_schedules.transient_recovery_for_device(
-                        device_id=str(device["id"]),
-                        target_date=target_iso,
-                        config_version=int(device["config_version"]),
+                    transient_deadline = offline_schedules.transient_retry_deadline(
+                        device_id=str(device["id"]), target_date=target_iso,
+                        config_version=int(device["config_version"]), now=authoritative_now,
                     )
-                    if transient_state is not None:
-                        try:
-                            transient_deadline = datetime.fromisoformat(
-                                str(transient_state["next_retry_at"])
-                            )
-                            if transient_deadline.tzinfo is None:
-                                transient_deadline = transient_deadline.replace(tzinfo=timezone.utc)
-                        except (KeyError, TypeError, ValueError):
-                            transient_deadline = authoritative_now + timedelta(
-                                seconds=OFFLINE_PREPARE_RETRY_INTERVAL_SECONDS
-                            )
-                        if authoritative_now < transient_deadline.astimezone(timezone.utc):
-                            skip_target_dates.add(target_iso)
-                            retry_deadline = min(retry_deadline, transient_deadline) if retry_deadline else transient_deadline
-                            continue
+                    if transient_deadline is not None and authoritative_now < transient_deadline:
+                        skip_target_dates.add(target_iso)
+                        retry_deadline = min(retry_deadline, transient_deadline) if retry_deadline else transient_deadline
+                        continue
                     terminal_outcome = offline_schedules.terminal_outcome_for_device(
                         device_id=str(device["id"]),
                         target_date=target_iso,
