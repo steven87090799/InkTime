@@ -170,6 +170,8 @@ class ScheduledTaskRepository:
         start_time = self._clock(str(payload.get("start_time", current["start_time"])))
         window_start = self._optional_clock(payload.get("window_start", current["window_start"]))
         window_end = self._optional_clock(payload.get("window_end", current["window_end"]))
+        if (window_start is None) != (window_end is None):
+            raise ValueError("時間窗起點與終點必須成對填寫或一起留空")
         enabled = json_bool(payload, "enabled", default=bool(current["enabled"]))
         config = self._config(current["kind"], current["config"], payload.get("config", {}))
         if current["kind"] == "render":
@@ -380,7 +382,7 @@ class ScheduledTaskRepository:
             or not 0 <= int(minute) <= 59
         ):
             raise ValueError("時間必須是 HH:MM")
-        return value
+        return f"{int(hour):02d}:{int(minute):02d}"
 
     def _optional_clock(self, value: Any) -> str | None:
         if value is None:

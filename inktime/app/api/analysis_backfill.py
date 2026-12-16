@@ -21,8 +21,9 @@ def _state():
     if category not in STATUSES or page is None or not 1 <= page <= 100000:
         abort(400, description="篩選或分頁不合法")
     service = _service()
-    coverage = service.repository.status(category=category, offset=(page - 1) * 50)
     dual = current_app.extensions["inktime_complementary_analysis_service"].state()
+    coverage = service.repository.status(category=category, offset=(page - 1) * 50,
+                                         openai_lane=bool(dual["settings"]["analysis.complementary_enabled"]))
     status_text = dual["control"]["pause_reason"]
     if not status_text:
         if not (dual["settings"]["analysis.complementary_enabled"] and dual["settings"]["analysis.openai_backfill_enabled"]):

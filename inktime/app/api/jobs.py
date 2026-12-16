@@ -41,7 +41,10 @@ def _seasonal_status():
     service = _seasonal()
     target = service.today() + timedelta(days=int(service.settings.get("analysis.prepare_ahead_days", 1)))
     state = service.repository.status(target, service.window(), offset=(page - 1) * 100)
-    state["waiting_for_display_ack"] = service.preparation_target(datetime.now(timezone.utc)) is None
+    now = datetime.now(timezone.utc)
+    state["require_ack"] = service.settings.get("analysis.require_delivery_ack", True)
+    state["waiting_reason"] = service.waiting_reason(now) if service.preparation_target(now) is None else None
+    state["waiting_for_display_ack"] = state["waiting_reason"] == "waiting_for_morning_delivery_ack"
     return state
 
 
@@ -118,7 +121,7 @@ JOB_STATUS_LABELS = {
 }
 
 
-def _job_item_view(item) -> dict:
+def _job_item_view(item, kind="analysis") -> dict:
     status = str(item["status"])
     stage = str(item["stage"])
     attempts = int(item["attempts"] or 0)
@@ -175,14 +178,14 @@ def _job_item_view(item) -> dict:
             "explanation_detail": (
                 f"過程中曾重試 {attempts - 1} 次；最後一次已成功，舊錯誤不影響結果。"
                 if attempts > 1
-                else "模型結果已成功儲存。"
+                else "模型結果已成功儲存。" if kind == "analysis" and stage == "single" else "工作項目已成功完成。"
             ),
             "explanation_tone": "success",
         }
     if status == "running":
         return {
             "explanation_title": "正在處理",
-            "explanation_detail": "Worker 已領取此照片，正在執行目前階段。",
+            "explanation_detail": "Worker 已領取此項目，正在執行目前階段。",
             "explanation_tone": "active",
         }
     if status == "pending" and code in {"VLM-001", "VLM-002", "VLM-005", "AI-PROVIDER-TIMEOUT", "AI-PROVIDER-UNAVAILABLE"}:
@@ -257,6 +260,7 @@ def _job_performance_view(job) -> dict:
         average_seconds * 100_000 / effective_concurrency / 86_400 if average_seconds > 0 else None
     )
     return {
+        "measured_at": datetime.now(timezone.utc).isoformat(),
         "configured_concurrency": configured_concurrency,
         "worker_cap": worker_cap,
         "effective_concurrency": effective_concurrency,
@@ -486,7 +490,10 @@ def _available_job_actions(job) -> list[str]:
     if status in {"running", "retrying"}:
         actions.append("pause")
     if status in {"paused", "budget_exceeded"}:
-        actions.append("resume")
+        if json.loads(job["settings_json"] or "{}").get("complementary_lane") == "openai_backfill":
+            actions.append("recheck-openai")
+        else:
+            actions.append("resume")
     if status not in {"completed", "completed_with_errors", "failed", "cancelled"}:
         actions.append("cancel")
     if job["kind"] != "analysis_batch" and status in {"failed", "completed_with_errors"} and int(job["failed_items"] or 0) > 0 and not json.loads(job["settings_json"]).get("seasonal_analysis"):
@@ -562,7 +569,7 @@ def job_detail(job_id: str):
     total_pages = max(1, math.ceil(int(job["total_items"] or 0) / JOB_ITEM_PAGE_SIZE))
     page = min(max(1, request.args.get("page", 1, type=int)), total_pages)
     items = [
-        {**dict(item), **_job_item_view(item)}
+        {**dict(item), **_job_item_view(item, job["kind"])}
         for item in _repository().list_items(
             job_id,
             limit=JOB_ITEM_PAGE_SIZE,
@@ -577,7 +584,7 @@ def job_detail(job_id: str):
         job_view=_job_status_view(job),
         job_status_labels=JOB_STATUS_LABELS,
         available_actions=_available_job_actions(job),
-        performance=_job_performance_view(job),
+        performance=_job_performance_view(job) if job["kind"] == "analysis" else None,
         page=page,
         total_pages=total_pages,
         range_start=(page - 1) * JOB_ITEM_PAGE_SIZE + 1 if items else 0,
@@ -836,7 +843,7 @@ def job_status(job_id: str):
                 "attempts": int(item["attempts"]),
                 "error_code": str(item["error_code"]) if item["error_code"] is not None else None,
                 "error_message": str(item["error_message"]) if item["error_message"] is not None else None,
-                **_job_item_view(item),
+                **_job_item_view(item, job["kind"]),
             }
             for item in items
         ],

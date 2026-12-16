@@ -1222,6 +1222,9 @@ class ResilienceRepository:
             "queue_event": ("device_content_queue_events", "created_at", "id"),
             "device_event": ("device_events", "created_at", "id"),
             "job_log": ("job_events", "created_at", "id"),
+            "maintenance_job": ("jobs", "completed_at", "id"),
+            "scan_history": ("scan_runs", "completed_at", "id"),
+            "idempotency_snapshot": ("idempotency_requests", "updated_at", "scope_key"),
             "api_usage": ("api_usage", "started_at", "id"),
             "ai_trace": ("ai_trace_runs", "created_at", "trace_id"),
         }
@@ -1269,7 +1272,56 @@ class ResilienceRepository:
                     cutoff = (
                         datetime.now(timezone.utc) - timedelta(days=int(policy["retention_days"]))
                     ).isoformat()
-                    if table == "selection_decision_candidates":
+                    if table == "jobs":
+                        # Only small successful maintenance jobs. A linked receipt, item
+                        # error, retry, queue identity or outstanding log pins the job.
+                        ids = connection.execute("""
+                            SELECT j.id FROM jobs j WHERE j.status='completed' AND j.completed_at<?
+                              AND j.kind IN ('backup','cleanup','scan') AND j.dedupe_key IS NULL
+                              AND j.total_items<=1 AND j.failed_items=0 AND j.spent=0
+                              AND NOT EXISTS (SELECT 1 FROM job_items i WHERE i.job_id=j.id AND
+                                  (i.status<>'completed' OR i.photo_id IS NOT NULL OR EXISTS
+                                   (SELECT 1 FROM test_assignment_commits c WHERE c.item_id=i.id)))
+                              AND NOT EXISTS (SELECT 1 FROM job_errors WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM job_events WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM activity_events WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM api_usage WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM usage_cost_archive WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM budget_reservations WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM photo_analysis WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM analysis_request_outcomes WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM ai_trace_runs WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM analysis_batches WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM render_input_leases WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM analysis_batch_retry_authorizations WHERE retry_job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM seasonal_analysis_tasks WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM seasonal_rerun_confirmations WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM analysis_backfill_tasks WHERE job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM openai_backfill_control WHERE resume_job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM selection_decision_traces WHERE render_job_id=j.id)
+                              AND NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE instr(response_json,j.id)>0)
+                            ORDER BY j.completed_at,j.id LIMIT ?
+                        """, (cutoff, int(policy["cleanup_batch_size"]))).fetchall()
+                    elif table == "scan_runs":
+                        ids = connection.execute("""
+                            SELECT s.id FROM scan_runs s WHERE s.status='completed' AND s.completed_at<?
+                              AND s.reconciliation_status<>'confirmation_required'
+                              AND NOT EXISTS (SELECT 1 FROM photos WHERE last_seen_scan_id=s.id)
+                              AND NOT EXISTS (SELECT 1 FROM scan_errors WHERE scan_id=s.id)
+                              AND NOT EXISTS (SELECT 1 FROM scan_missing_candidates WHERE scan_id=s.id)
+                              AND NOT EXISTS (SELECT 1 FROM job_items WHERE instr(result_json,s.id)>0)
+                            ORDER BY s.completed_at,s.id LIMIT ?
+                        """, (cutoff, int(policy["cleanup_batch_size"]))).fetchall()
+                    elif table == "idempotency_requests":
+                        # Preserve scope, fingerprint and completed response indefinitely.
+                        # A replay reads only the response. Never trim a frozen pending plan.
+                        ids = connection.execute("""
+                            SELECT scope_key FROM idempotency_requests WHERE status='completed' AND updated_at<?
+                              AND request_snapshot_json<>'{}' AND json_valid(response_json)
+                              AND (reservation_expires_at IS NULL OR reservation_expires_at<?)
+                            ORDER BY updated_at,scope_key LIMIT ?
+                        """, (cutoff, cutoff, int(policy["cleanup_batch_size"]))).fetchall()
+                    elif table == "selection_decision_candidates":
                         # 候選明細僅在其 Trace 已過保留期後才刪除。
                         ids = connection.execute(
                             "SELECT c.id FROM selection_decision_candidates c JOIN selection_decision_traces t ON t.trace_id=c.trace_id WHERE t.created_at<? ORDER BY t.created_at,c.id LIMIT ?",
@@ -1350,12 +1402,18 @@ class ResilienceRepository:
                                 run_id,
                                 policy["data_type"],
                                 identifier,
-                                "delete",
-                                "planned" if dry_run else "deleted",
+                                "compact" if table == "idempotency_requests" else "delete",
+                                "planned" if dry_run else "compacted" if table == "idempotency_requests" else "deleted",
                                 now,
                             ),
                         )
                         if not dry_run:
+                            if table == "idempotency_requests":
+                                connection.execute(
+                                    "UPDATE idempotency_requests SET request_snapshot_json='{}',reservation_token=NULL "
+                                    "WHERE scope_key=? AND status='completed'", (identifier,)
+                                )
+                                continue
                             if table == "api_usage":
                                 connection.execute(
                                     "INSERT INTO usage_cost_archive(job_id,photo_id,cost) "
@@ -1371,7 +1429,7 @@ class ResilienceRepository:
                     next_summary = {**summary, policy["data_type"]: len(ids)}
                     next_outcomes = {
                         **outcomes,
-                        policy["data_type"]: "planned" if dry_run else "deleted",
+                        policy["data_type"]: "planned" if dry_run else "compacted" if table == "idempotency_requests" else "deleted",
                     }
                     connection.execute(
                         "UPDATE data_retention_policies SET last_run_at=? WHERE data_type=? AND enabled=1",

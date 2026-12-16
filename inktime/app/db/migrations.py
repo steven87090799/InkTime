@@ -2841,6 +2841,13 @@ MIGRATIONS = (
         (
             "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
             "ALTER TABLE photos ADD COLUMN hold_checked_at TEXT",
+            """INSERT INTO data_retention_policies(data_type,enabled,retention_days,minimum_items_to_keep,
+                      cleanup_batch_size,dry_run,updated_at) VALUES
+                 ('maintenance_job',0,365,100,50,1,datetime('now')),
+                 ('scan_history',0,365,30,50,1,datetime('now')),
+                 ('idempotency_snapshot',0,365,100,50,1,datetime('now'))""",
+            "CREATE INDEX idx_jobs_retention ON jobs(status,completed_at,id)",
+            "CREATE INDEX idx_scans_retention ON scan_runs(status,completed_at,id)",
             "ALTER TABLE job_errors ADD COLUMN activity_seq INTEGER",
             "UPDATE job_errors SET activity_seq=id",
             "CREATE INDEX idx_error_activity_seq ON job_errors(activity_seq)",

@@ -436,4 +436,8 @@ if ! compose up -d --no-build --pull never --remove-orphans --wait --wait-timeou
 fi
 
 compose ps
+if [ "$recovery_point" != none ]; then
+  # Only a healthy, completed update may ever enter the optional retention plan.
+  mkdir -- "$recovery_point/.update-completed" || echo "Recovery point remains pinned" >&2
+fi
 echo "NAS-UPDATE-OK tag=${release_tag} contract=${deployment_contract} recovery=${recovery_point}"

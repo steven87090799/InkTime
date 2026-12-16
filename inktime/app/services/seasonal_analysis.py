@@ -37,6 +37,10 @@ class SeasonalAnalysisService:
                 and self.settings.get("analysis.openai_backfill_policy", "oldest") != "oldest"
                 and not self.settings.get("analysis.daily_openrouter_provider_id", ""))
 
+    def waiting_reason(self, now: datetime) -> str:
+        zone = ZoneInfo(str(self.settings.get("general.timezone", "Asia/Taipei")))
+        return "before_preparation_time" if now.astimezone(zone).hour < 8 else "waiting_for_morning_delivery_ack"
+
     def preparation_target(self, now: datetime, *, device_id: str | None = None) -> date | None:
         """Start tomorrow after verified morning delivery or confirmed display."""
         zone = ZoneInfo(str(self.settings.get("general.timezone", "Asia/Taipei")))
@@ -108,9 +112,10 @@ class SeasonalAnalysisService:
         if not self.enabled():
             return {"waiting": False, "job_id": None}
         if target is None:
-            target = self.preparation_target(datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            target = self.preparation_target(now)
             if target is None:
-                return {"waiting": False, "job_id": None, "reason": "waiting_for_morning_delivery_ack"}
+                return {"waiting": False, "job_id": None, "reason": self.waiting_reason(now)}
         self.photos.reconcile_model_content_holds()
         if self.settings.get("analysis.complementary_enabled", False):
             self.repository.retire_old_daily_queue(target)

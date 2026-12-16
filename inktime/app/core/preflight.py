@@ -59,12 +59,19 @@ def _trusted_lan_hostname(hostname: str, *, allow_test_host: bool = False) -> bo
 
 
 def validate_public_url(config, *, mode: str | None = None, allow_test_host: bool = False):
-    parsed = urlparse(config.public_url)
+    try:
+        parsed = urlparse(config.public_url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        _fail("PREFLIGHT-URL-001", "INKTIME_PUBLIC_URL 主機或連接埠無效", "請輸入有效的 Origin")
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
-        or parsed.username
-        or parsed.password
+        or not host or any(c.isspace() or ord(c) < 32 or c == "\\" for c in config.public_url)
+        or parsed.netloc.endswith(":") or port == 0 or parsed.params
+        or parsed.username is not None
+        or parsed.password is not None
         or parsed.query
         or parsed.fragment
         or parsed.path not in {"", "/"}

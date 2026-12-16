@@ -60,7 +60,7 @@ class AnalysisBackfillRepository:
             WHERE p.lifecycle_status='active' AND l.enabled=1 {cursor} {scope})
         """  # noqa: S608 -- fixed repository-owned SQL fragments.
 
-    def status(self, *, category: str = "", offset: int = 0) -> dict:
+    def status(self, *, category: str = "", offset: int = 0, openai_lane: bool = False) -> dict:
         query = self._population_sql(materialized=True)
         with self.database.session() as connection:
             # One evaluation of coverage, shared by counts and the bounded page.
@@ -81,9 +81,11 @@ class AnalysisBackfillRepository:
                     for row in result if row["id"] is not None]
             timing = connection.execute(
                 "SELECT COUNT(*) n,MIN(i.started_at) first_at,MAX(i.completed_at) last_at "
-                "FROM analysis_backfill_tasks t JOIN job_items i ON i.job_id=t.job_id AND i.photo_id=t.photo_id "
-                "WHERE i.status='completed' AND i.stage='single' AND i.completed_at>=?",
-                (datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00"),),
+                "FROM jobs j JOIN job_items i ON i.job_id=j.id "
+                "WHERE i.status='completed' AND i.stage='single' AND i.started_at>=? "
+                "AND CASE WHEN ? THEN json_extract(j.settings_json,'$.complementary_lane')='openai_backfill' "
+                "ELSE json_extract(j.settings_json,'$.missing_analysis_backfill')=1 END",
+                (datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00"), openai_lane),
             ).fetchone()
             active_jobs = [dict(row) for row in connection.execute(
                 "SELECT id,status,total_items,completed_items,failed_items FROM jobs "
@@ -109,7 +111,8 @@ class AnalysisBackfillRepository:
         return {**values, "total": total, "unprocessed": total - values["completed"] - values["excluded"],
                 "percent": round(100 * values["completed"] / total, 1) if total else 100.0,
                 "local_caption_only": int(result[0]["local_caption_only"]),
-                "photos_per_minute": rate,
+                "speed_source": "OpenAI 補齊" if openai_lane else "免費補齊",
+                "speed_samples": timing["n"], "photos_per_minute": rate,
                 "eta_minutes": round(values["missing"] / rate, 1) if rate else None,
                 "items": [dict(row) for row in rows], "active_jobs": active_jobs, "failed_jobs": failed_jobs,
                 "last_scan_at": scan[0] if scan else None, "control": self.control()}

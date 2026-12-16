@@ -39,7 +39,8 @@
     </tbody>
   </table></div>
 </section>
-<section class="notice">還原必須先停止 Web、Worker、Scheduler，再執行 <code>scripts/restore_backup.py --yes</code>。工具會先建立目前資料庫安全副本，驗證格式、Schema、雜湊與重要資料表；失敗時自動回復。</section>
+<section class="notice">離線還原前先確認來源備份和目標資料庫的完整路徑，兩者都必須存在。請用實際路徑替換範例，停止 Web、Worker、Scheduler 後，在相同安裝環境的專案根目錄執行 <code>python3 scripts/restore_backup.py /data/backups/inktime-backup-範例.zip --database /data/inktime.db --yes</code>。來源也可用升級前的 .sqlite3 快照。若要保留舊版結構，另加 <code>--exact-snapshot</code> 並配合相容版本。工具會先建立目前資料庫安全副本，驗證格式、Schema、雜湊與重要資料表；失敗時自動回復。</section>
+<section class="notice">升級復原點與遷移快照另行管理。離線使用 <code>python3 scripts/recovery_retention.py --database /data/inktime.db --backup-dir /data/backups</code> 查看容量及保留計畫。可分別指定 <code>--update-days</code> 和 <code>--migration-days</code>，以 <code>--keep 檔名</code> 保留特定項目。預設只列出計畫，確認後加 <code>--apply</code> 才移除符合條件的舊副本。</section>
 {% endblock %}
 {% block scripts %}
 {% if g.user.role=='administrator' %}

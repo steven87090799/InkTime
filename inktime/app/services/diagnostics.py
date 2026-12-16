@@ -53,6 +53,7 @@ class DiagnosticsService:
         self._database_integrity_at = 0.0
         self._backup_inventory_value: str | None = None
         self._backup_inventory_at = 0.0
+        self._backup_checked_at = None
         self._font_inventory_value = 0
         self._font_inventory_at = 0.0
         self._resolved_git_revision: str | None = None
@@ -126,10 +127,10 @@ class DiagnosticsService:
             self._database_integrity_at = now
         return self._database_integrity_value
 
-    def _cached_backup_inventory(self) -> str | None:
+    def _cached_backup_inventory(self, *, force: bool = False) -> str | None:
         now = time.monotonic()
         if (
-            self._backup_inventory_at == 0
+            force or self._backup_inventory_at == 0
             or now - self._backup_inventory_at >= self._BACKUP_INVENTORY_TTL_SECONDS
         ):
             backup_dir = self.backup_dir
@@ -143,6 +144,7 @@ class DiagnosticsService:
                 candidates = []
             self._backup_inventory_value = candidates[0].name if candidates else None
             self._backup_inventory_at = now
+            self._backup_checked_at = datetime.now(timezone.utc).isoformat()
         return self._backup_inventory_value
 
     def _cached_font_inventory(self) -> int:
@@ -157,7 +159,7 @@ class DiagnosticsService:
             self._font_inventory_at = now
         return self._font_inventory_value
 
-    def snapshot(self, *, force_integrity: bool = False) -> dict:
+    def snapshot(self, *, force_integrity: bool = False, force_backups: bool = False) -> dict:
         runtime_settings = (
             self.settings_repository.get_many(
                 [
@@ -252,7 +254,8 @@ class DiagnosticsService:
             "providers_enabled": int(providers),
             "fonts": self._cached_font_inventory(),
             "release_latest": (self.release_dir / "latest").exists(),
-            "last_backup": self._cached_backup_inventory(),
+            "last_backup": self._cached_backup_inventory(force=force_integrity or force_backups),
+            "backup_checked_at": self._backup_checked_at,
             "docker": Path("/.dockerenv").exists(),
             "worker_count": workers,
             "queue_length": queue,

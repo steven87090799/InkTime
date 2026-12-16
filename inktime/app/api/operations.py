@@ -18,7 +18,7 @@ from inktime.app.core.security import redact
 from inktime.app.domain.analysis.plan import canonical_json, fingerprint
 from inktime.app.repositories.photo_analysis_retention import PhotoAnalysisRetentionConflictError
 
-from inktime.app.core.paths import safe_join
+from inktime.app.core.paths import UnsafePathError, safe_join
 from inktime.app.web.access import administrator_required, login_required
 from inktime.app.workers.scanner import SCAN_MODES
 from inktime.app.services.photo_scan_overview import photo_scan_overview
@@ -411,7 +411,7 @@ def activity_download():
 @login_required
 def diagnostics_page():
     return render_template(
-        "diagnostics.html", diagnostics=current_app.extensions["inktime_diagnostics_service"].snapshot()
+        "diagnostics.html", diagnostics=current_app.extensions["inktime_diagnostics_service"].snapshot(force_backups=request.args.get("refresh") == "backups")
     )
 
 
@@ -494,7 +494,10 @@ def create_backup():
 @administrator_required
 def download_backup(name: str):
     root = current_app.extensions["inktime_backup_service"].backup_dir
-    path = safe_join(root, name)
+    try:
+        path = safe_join(root, name)
+    except UnsafePathError:
+        abort(404)
     if not path.is_file() or not path.name.startswith("inktime-backup-") or path.suffix != ".zip":
         abort(404)
     return send_file(path, mimetype="application/zip", as_attachment=True, download_name=path.name)

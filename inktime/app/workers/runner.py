@@ -413,7 +413,22 @@ class WorkerRunner:
                 except ValueError as exc:
                     provider_error = ProviderUnavailableError(str(exc))
             analysis = self.app.extensions["inktime_analysis_service"]
-            runtime_settings = self.app.extensions["inktime_settings_repository"]
+            runtime_defaults = {
+                "worker.progress_items": 50, "worker.progress_seconds": 300, "worker.queue_multiplier": 1,
+                "analysis.concurrency": 1, "analysis.max_retries": 3, "general.timezone": "Asia/Taipei",
+                "scanner.disk_batch_size": 1000, "scanner.write_batch_size": 200,
+                "scanner.missing_threshold_percent": 10, "scanner.max_file_bytes": MAX_FILE_BYTES,
+                "scanner.max_pixels": MAX_SOURCE_PIXELS, "scanner.max_edge_px": MAX_SOURCE_EDGE,
+                "scanner.thumbnail_capacity_check_interval": 5000, "thumbnail_cache.max_bytes": 5 * 1024**3,
+                "thumbnail_cache.retention_days": 30, "analysis.prefilter_enabled": True,
+                "analysis.prefilter_screenshots": True, "analysis.prefilter_low_quality": True,
+                "analysis.prefilter_sensitivity": "conservative", "analysis.e6_prefilter_enabled": True,
+                "analysis.e6_min_score": 25, "render.content_mode": "photo_caption",
+                "render.layout": "auto_photo", "render.local_candidate_limit": 200,
+            }
+            runtime_settings = self.app.extensions["inktime_settings_repository"].get_many(
+                runtime_defaults, defaults=runtime_defaults
+            )
             progress_items = int(runtime_settings.get("worker.progress_items", 50))
             progress_seconds = int(runtime_settings.get("worker.progress_seconds", 300))
             scanner_disk_batch_size = int(runtime_settings.get("scanner.disk_batch_size", 1000))
@@ -665,7 +680,7 @@ class WorkerRunner:
                     int(
                         settings.get(
                             "concurrency",
-                            self.app.extensions["inktime_settings_repository"].get("analysis.concurrency"),
+                            runtime_settings["analysis.concurrency"],
                         )
                     ),
                     self.app.extensions["inktime_runtime_config"].worker_concurrency,
@@ -676,7 +691,7 @@ class WorkerRunner:
                         "max_attempts",
                         settings.get(
                             "max_retries",
-                            self.app.extensions["inktime_settings_repository"].get("analysis.max_retries"),
+                            runtime_settings["analysis.max_retries"],
                         ),
                     )
                 ),
