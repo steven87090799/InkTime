@@ -79,6 +79,7 @@ class FontOption:
     missing_characters: tuple[str, ...] = ()
     error: str = ""
     digest: str = ""
+    embedded_version: str = ""
 
     @property
     def compatible(self) -> bool:
@@ -173,7 +174,19 @@ class FontManager:
                     pass
             except TTLibError as exc:
                 raise ValueError("字型檔案無法解析") from exc
-            os.replace(temporary_path, destination)
+            # Never overwrite a referenced file. Link only complete bytes and
+            # deduplicate identical concurrent uploads by their content.
+            digest = self.digest(temporary_path)
+            try:
+                os.link(temporary_path, destination)
+            except FileExistsError:
+                if destination.is_symlink() or self.digest(destination) != digest:
+                    destination = self.root / f"{digest}{destination.suffix.lower()}"
+                    try:
+                        os.link(temporary_path, destination)
+                    except FileExistsError:
+                        if destination.is_symlink() or self.digest(destination) != digest:
+                            raise ValueError("版本化字型路徑衝突") from None
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
@@ -226,6 +239,7 @@ class FontManager:
             error = ""
             missing: tuple[str, ...] = ()
             try:
+                embedded = self.family_and_version(path)[1]
                 missing = tuple(self.missing_characters(path, FONT_COMPATIBILITY_TEXT))
             except (OSError, KeyError, ValueError, TTLibError) as exc:
                 error = f"內建字型無法讀取：{exc}"
@@ -236,6 +250,7 @@ class FontManager:
                     style=builtin.style,
                     description=builtin.description,
                     version=builtin.version,
+                    embedded_version=embedded if not error else "",
                     filename=builtin.filename,
                     source_url=builtin.source_url,
                     license_url=builtin.license_url,

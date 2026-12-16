@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inktime.app.domain.rendering.palette import quantization_parameters
+
 from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -65,7 +67,7 @@ def _open_saved_upload(path_value: str, suffix: str, *, apply_exif: bool = True)
     return image, source_size
 
 
-def _photo_renderer_fit(image: Image.Image, fit: str) -> tuple[Image.Image, str]:
+def _photo_renderer_fit(image: Image.Image, fit: str, high_quality: bool = True) -> tuple[Image.Image, str]:
     """Adapt the shared fit contract to the legacy A/B renderer boundary.
 
     ``photo_renderer.prepare_photo_canvas`` intentionally accepts only its
@@ -74,7 +76,7 @@ def _photo_renderer_fit(image: Image.Image, fit: str) -> tuple[Image.Image, str]
     existing cover operation cannot crop or letterbox any pixels.
     """
     if fit == "stretch_fill":
-        return image.resize((480, 800), Image.Resampling.LANCZOS), "cover"
+        return image.resize((480, 800), Image.Resampling.LANCZOS if high_quality else Image.Resampling.BICUBIC), "cover"
     return image, fit
 
 
@@ -163,7 +165,7 @@ def _prepare_compare_child(
     image, source_size = _open_saved_upload(
         input_path, str(settings["input_suffix"]), apply_exif=bool(options.get("exif_orientation", True))
     )
-    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]))
+    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]), bool(options["high_quality_resize"]))
     result = render_photo(
         renderer_image,
         profile_key=str(settings["profile"]),
@@ -218,7 +220,8 @@ def _prepare_compare_child(
         "dither": result.options["dither"],
         "color_distance": result.options["color_distance"],
         "linear_light": bool(result.options.get("linear_light")),
-        "palette_version": profile.palette_version,
+        **quantization_parameters(profile, result.options["dither"], result.options["color_distance"],
+                                  float(result.options.get("error_strength", 1.0))),
         "palette": RenderWorkloadService._palette_statistics(
             captioned_encoded.preview, captioned_encoded.palette
         ),
@@ -226,6 +229,10 @@ def _prepare_compare_child(
         "model": "disabled",
         "cache_hit": False,
         "stage": "preview_completed",
+        "layout": layout_key,
+        "orientation": orientation_key,
+        "geometry": plan.get("geometry"),
+        "auto_pair_spacing": plan.get("auto_pair_spacing"),
     }
 
 
@@ -287,7 +294,7 @@ def _prepare_test_release_child(
     image, source_size = _open_saved_upload(
         input_path, str(settings["input_suffix"]), apply_exif=bool(options.get("exif_orientation", True))
     )
-    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]))
+    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]), bool(options["high_quality_resize"]))
     result = render_photo(
         renderer_image,
         profile_key=str(settings["profile"]),
@@ -323,7 +330,8 @@ def _prepare_test_release_child(
         "color_distance": str(result.options["color_distance"]),
         "dither_strength": float(result.options["error_strength"]),
         "linear_light": bool(result.options.get("linear_light")),
-        "palette_version": profile.palette_version,
+        **quantization_parameters(profile, result.options["dither"], result.options["color_distance"],
+                                  float(result.options.get("error_strength", 1.0))),
         "palette": [
             {"code": color.code, "name": color.name, "rgb": list(color.rgb)}
             for color in encoded.palette
@@ -391,7 +399,10 @@ def _prepare_library_preview_child(
     orientation_key = str(
         arguments.get("orientation") or settings_repository.get("render.frame_orientation", "landscape")
     )
-    if ("portrait" if layout_key in PORTRAIT_ONLY_LAYOUTS else orientation_key) == "landscape":
+    plan = arguments.get("render_plan") or {}
+    layout_key = plan.get("layout") or layout_key
+    orientation_key = plan.get("orientation") or ("portrait" if layout_key in PORTRAIT_ONLY_LAYOUTS else orientation_key)
+    if orientation_key == "landscape":
         image = image.transpose(Image.Transpose.ROTATE_90)
     _atomic_png_file(prepared / "preview.png", image)
     return {
@@ -637,7 +648,7 @@ class RenderWorkloadService:
 
     def result_path(self, token: str, name: str) -> Path:
         self._validate_token(token)
-        if name not in {"original", "legacy", "new", "preview"}:
+        if name not in {"original", "legacy", "new", "preview", "pair0", "pair1", "pair2", "pair3"}:
             raise ValueError("invalid render result name")
         return self.result_root / token / f"{name}.png"
 
@@ -777,7 +788,6 @@ class RenderWorkloadService:
             }
 
         prepared = self.prepared_root / uuid4().hex
-        cache_path: Path | None = None
         result_path: Path | None = None
         try:
             prepared.mkdir(mode=0o700, parents=True)
@@ -812,16 +822,14 @@ class RenderWorkloadService:
                 raise ProcessCallError("library preview lease lost")
             with self.jobs.database.session() as connection:
                 check_snapshot(connection)
-            cache_key = render_cache.put(fingerprint, image)
-            cache_path = render_cache.root / f"{cache_key}.png"
+            # Shared content-addressed entries outlive individual job leases.
+            render_cache.put(fingerprint, image)
             if cancelled():
-                cache_path.unlink(missing_ok=True)
                 raise ProcessCallError("library preview lease lost")
             preview_url = self.save_background_preview(image)
             result_token = preview_url.split("/")[-2]
             result_path = self.result_root / result_token
             if cancelled():
-                cache_path.unlink(missing_ok=True)
                 shutil.rmtree(result_path, ignore_errors=True)
                 raise ProcessCallError("library preview lease lost")
             return {
@@ -831,8 +839,6 @@ class RenderWorkloadService:
             }
         except Exception:
             if cancelled():
-                if cache_path is not None:
-                    cache_path.unlink(missing_ok=True)
                 if result_path is not None:
                     shutil.rmtree(result_path, ignore_errors=True)
             raise
@@ -844,9 +850,12 @@ class RenderWorkloadService:
     ) -> dict[str, Any]:
         """One frozen background job produces all four formal renderer previews."""
         context = dict(commit_context)
-        if not self.jobs.can_commit_item(
-            context["job_id"], context["item_id"], context["worker_id"], context["idempotency_key"]
-        ):
+        def cancelled() -> bool:
+            return not self.jobs.can_commit_item(
+                context["job_id"], context["item_id"], context["worker_id"], context["idempotency_key"]
+            )
+
+        if cancelled():
             raise ProcessCallError("dual preview lease lost")
         prepared = self.prepared_root / uuid4().hex
         try:
@@ -868,13 +877,33 @@ class RenderWorkloadService:
                     "font_builtin_root": str(render_service.fonts.builtin_root),
                     "location_csv": str(render_service.locations.csv_path),
                 },
+                cancel_requested=cancelled,
                 process_name="inktime-dual-pair-preview-child",
             )
+            if cancelled() or len(result["previews"]) != 4:
+                raise ProcessCallError("dual preview cancelled or incomplete")
             previews = []
-            for item in result["previews"]:
+            token = uuid4().hex
+            group = prepared / "group"
+            group.mkdir(mode=0o700)
+            for index, item in enumerate(result["previews"]):
+                if cancelled():
+                    raise ProcessCallError("dual preview lease lost")
+                name = f"pair{index}"
                 with Image.open(prepared / item["name"]) as opened:
-                    preview_url = self.save_background_preview(opened.convert("RGB"))
-                previews.append({**item, "preview_url": preview_url})
+                    self._atomic_png(group / f"{name}.png", opened.convert("RGB"))
+                previews.append({**item, "preview_url": self._result_url(token, name)})
+            with self._files.exclusive(self._files_lock):
+                if cancelled():
+                    raise ProcessCallError("dual preview lease lost")
+                os.rename(group, self.result_root / token)
+                try:
+                    if cancelled():
+                        raise ProcessCallError("dual preview lease lost")
+                except Exception:
+                    shutil.rmtree(self.result_root / token, ignore_errors=True)
+                    raise
+            self.cleanup()
             return {"stage": result["stage"], "previews": previews}
         finally:
             shutil.rmtree(prepared, ignore_errors=True)
@@ -937,12 +966,12 @@ class RenderWorkloadService:
         total = image.width * image.height
         return [
             {
-                "name": color.name,
+                "name": " / ".join(c.name for c in colors if c.rgb == color.rgb),
                 "rgb": list(color.rgb),
                 "pixels": counts[color.rgb],
                 "ratio": round(counts[color.rgb] / total, 6),
             }
-            for color in colors
+            for color in {c.rgb: c for c in colors}.values()
         ]
 
     @staticmethod

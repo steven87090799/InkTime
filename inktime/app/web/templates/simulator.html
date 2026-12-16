@@ -38,7 +38,7 @@
           <option value="nearest">Nearest Color</option>
           <option value="bayer_ordered">Bayer Ordered</option>
           <option value="atkinson">Atkinson</option>
-          <option value="gooddisplay">舊微雪算法</option>
+          <option value="gooddisplay">舊微雪算法（六色採固定色盤）</option>
         </select></label>
         <label class="range-field"><span>Error strength <output id="error-output">0.85</output></span><input id="error-strength" type="range" min="0" max="2" step="0.05" value="0.85"></label>
         <label><span>色彩距離</span><select id="color-distance"><option value="oklab">OKLab／感知色差</option><option value="rgb">RGB（相容）</option></select></label>
@@ -202,6 +202,9 @@
       document.getElementById(`${key}-strength`).value = values[optionKey] ?? 0;
       setRangeOutput(key);
     }
+    if (selected?.profile && profileMap[selected.profile]) profile.value=selected.profile;
+    document.getElementById('palette-version').value=selected?.palette?.palette_version||'custom-1';
+    paletteMode.value='default';paletteValues.value='{}';
     if (selected?.palette) { paletteMode.value = selected.palette.mode || 'default'; paletteValues.value = JSON.stringify(selected.palette[paletteMode.value === 'custom_lab' ? 'lab' : 'rgb'] || {}, null, 2); }
   }
   function options() { return {
@@ -222,6 +225,7 @@
     color_distance: document.getElementById('color-distance').value
   }; }
   function palette() {
+    if (profile.value==='gdep073e01_6c' && ['gooddisplay','warm_vivid_c','natural_d','photo_smooth'].includes(dither.value) && paletteMode.value!=='default') throw new Error('此六色算法使用固定配方，請選預設色盤或更換算法。');
     if (paletteMode.value === 'default') return {mode:'default'};
     let values; try { values = JSON.parse(paletteValues.value || '{}'); } catch { throw new Error('Palette JSON 格式不合法'); }
     return {mode:paletteMode.value, palette_version:document.getElementById('palette-version').value, [paletteMode.value === 'custom_lab' ? 'lab' : 'rgb']:values};
@@ -259,6 +263,7 @@
     const item = profileMap[profile.value];
     const useLab = paletteMode.value === 'custom_lab';
     const values = Object.fromEntries(item.colors.map(color => [color.name, useLab ? item[`${color.name}_lab`] : color.rgb]));
+    if(Object.values(values).some(v=>!Array.isArray(v)||v.length!==3)){setStatus('內建色盤資料不完整，未複製。','error');return;}
     paletteMode.value = useLab ? 'custom_lab' : 'custom_rgb'; paletteValues.value = JSON.stringify(values, null, 2);
     refreshPreviewFromControls();
   }
@@ -343,7 +348,7 @@
     const label=await window.inktimeConfirm('請輸入自訂 Preset 名稱。',{title:'儲存自訂 Preset',input:true,inputLabel:'Preset 名稱',defaultValue:'六色照片自訂'}); if(!label?.trim()) return;
     const source=customPresets[preset.value]?.source_preset || preset.value;
     try {
-      const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,source_preset:source,options:options(),palette:palette()})});
+      const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,profile:profile.value,source_preset:source,options:options(),palette:palette()})});
       const body=await window.inktimeDecodeJson(response);
       if(!response.ok) throw Error(body.message||'儲存失敗');
       customPresets[body.id]=body;

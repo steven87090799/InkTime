@@ -154,8 +154,7 @@ def profile_summaries() -> list[dict]:
             ],
             **{
                 f"{name}_lab": list(_color_lab(profile, name))
-                for name in ("black", "white", "red", "yellow", "blue", "green")
-                if any(color.name == name for color in profile.colors)
+                for name in (color.name for color in profile.colors)
             },
             "gooddisplay_colors": [
                 {"code": color.code, "name": color.name, "rgb": list(color.rgb)}
@@ -234,6 +233,24 @@ def _lab_to_rgb(lab: tuple[float, float, float]) -> tuple[int, int, int]:
 def _color_lab(profile: DisplayProfile, name: str) -> tuple[float, float, float]:
     color = next(color for color in profile.colors if color.name == name)
     return color.lab or _lab(color.rgb)
+
+
+def quantization_parameters(profile: DisplayProfile, dither: str, distance: str, strength: float) -> dict:
+    fixed = dither in {"gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"}
+    version = profile.palette_version
+    if dither == "natural_d":
+        from .natural_d import VERSION
+        version = VERSION
+    elif fixed and profile.key == "gdep073e01_6c":
+        version = "waveshare-six-fixed-1"
+    return {
+        "requested_palette_version": profile.palette_version,
+        "requested_color_distance": distance,
+        "requested_dither_strength": strength,
+        "palette_version": version,
+        "color_distance": "rgb" if fixed else distance,
+        "dither_strength": 1.0 if fixed else float(strength),
+    }
 
 
 def palette_for_profile(

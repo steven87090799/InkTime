@@ -1,6 +1,8 @@
 # ruff: noqa: S608  # SQL fragments below are built only from server-controlled predicates.
 from __future__ import annotations
 
+from inktime.app.domain.rendering.palette import quantization_parameters
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -154,14 +156,14 @@ def draw_caption_footer(
         return None
     maximum = min(2, int(maximum_lines))
     minimum = int(minimum_font_size)
+    fallback = None
     for size in range(24, minimum - 1, -1):
         font = ImageFont.truetype(str(font_path), size)
         line_height = draw.textbbox((0, 0), "國", font=font)[3] + 2
-        if line_height * maximum > bottom - top:
-            continue
+        capacity = min(maximum, (bottom - top) // line_height)
         lines: list[str] = []
         remaining = text.strip()
-        while remaining and len(lines) < maximum:
+        while remaining and len(lines) < capacity:
             line = ""
             for char in remaining:
                 if draw.textlength(line + char, font=font) > width:
@@ -173,9 +175,16 @@ def draw_caption_footer(
             remaining = remaining[len(line) :]
         if remaining and lines:
             lines[-1] = _fit_caption_line(draw, lines[-1] + remaining, font, width)
+            if fallback is None or len("".join(lines)) > len("".join(fallback[0])):
+                fallback = (lines, size, font)
+            continue
         if lines:
             draw.multiline_text((x, top), "\n".join(lines), font=font, fill=fill, spacing=2)
             return len(lines), size
+    if fallback:
+        lines, size, font = fallback
+        draw.multiline_text((x, top), "\n".join(lines), font=font, fill=fill, spacing=2)
+        return len(lines), size
     draw.text((x, top), _fit_caption_line(draw, text, body, width), font=body, fill=fill)
     return None
 
@@ -632,7 +641,7 @@ class RenderService:
                 **plan,
                 "profile": profile_key,
                 "panel_profile": profile.panel_profile,
-                "palette_version": profile.palette_version,
+                **quantization_parameters(profile, dither_plan["effective_dither"], color_distance, dither_strength),
                 "requested_dither": dither_plan["requested_dither"],
                 "effective_dither": dither_plan["effective_dither"],
                 "override_source": dither_plan["override_source"],
@@ -640,8 +649,6 @@ class RenderService:
                 "epaper_contrast_risk_rule_version": dither_plan["epaper_contrast_risk_rule_version"],
                 "photo_risks": list(dither_plan["photo_risks"]),
                 "epaper_contrast_risk": dither_plan["epaper_contrast_risk"],
-                "color_distance": color_distance,
-                "dither_strength": dither_strength,
             }
             for plan in composition_plans
         ]
@@ -654,15 +661,13 @@ class RenderService:
         return {
             "profile_key": profile_key,
             "panel_profile": profile.panel_profile,
-            "palette_version": profile.palette_version,
+            **quantization_parameters(profile, dither_plan["effective_dither"], color_distance, dither_strength),
             "requested_dither": dither_plan["requested_dither"],
             "effective_dither": dither_plan["effective_dither"],
             "override_source": dither_plan["override_source"],
             "aggregation_scope": "release",
             "epaper_contrast_risk_rule_version": dither_plan["epaper_contrast_risk_rule_version"],
             "photo_risks": list(dither_plan["photo_risks"]),
-            "color_distance": color_distance,
-            "dither_strength": dither_strength,
         }
 
     @staticmethod
@@ -2503,7 +2508,13 @@ class RenderService:
             ).fetchone()
         if skipped:
             raise ValueError("RENDER-001 發布照片包含目標裝置暫時略過的照片，請重新選圖")
-        eligibility_sources = {str(row["id"]): str(row["eligibility_source"]) for row in required}
+        def final_sources(compositions):
+            rows = self.candidates.require_for_execution_mode(
+                self._render_plan_photo_ids(compositions), execution_mode(self.settings),
+                content_mode=content_mode(self.settings),
+            )
+            return {str(row["id"]): str(row["eligibility_source"]) for row in rows}
+
         if not selection_run_ids and _virtual_preview is None:
             selection_run_ids = [DisplayHistoryRepository(self.database).record_selection(
                 target=selection_target, candidates=required, selected=required, method="manual",
@@ -2542,6 +2553,7 @@ class RenderService:
                                                  profile=profile_key, selection_target_date=selection_target, display_date=display_date)
                         for photo_id in selected[:quantity]
                     ]
+                eligibility_sources = final_sources(composition_plans)
                 for plan in composition_plans:
                     plan["primary_eligibility_source"] = eligibility_sources.get(
                         str(plan["primary_photo_id"])
@@ -2642,6 +2654,7 @@ class RenderService:
                 )
         else:
             plans = [self.resolve_render_plan(photo_id, selection_target_date=selection_target, display_date=display_date) for photo_id in selected]
+        eligibility_sources = final_sources(plans)
         for plan in plans:
             plan["primary_eligibility_source"] = eligibility_sources.get(str(plan["primary_photo_id"]))
             plan["secondary_eligibility_source"] = (
@@ -3198,7 +3211,7 @@ class RenderService:
         result = []
         recent_cutoff = datetime.now(timezone.utc) - timedelta(days=14)
         for row in rows:
-            photo = {**dict(self.photos.get_with_path(str(row["id"])) or {}), **row}
+            photo = dict(row)
             photo["ever_displayed"] = bool(exposure_count(photo))
             try:
                 displayed = datetime.fromisoformat(last_exposure_at(photo))

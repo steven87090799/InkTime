@@ -71,7 +71,8 @@ def build_local_caption(
         text, source, ai = f"{captured.year}年{captured.month}月{captured.day}日", "local_capture_date", False
     else:
         text, ai = "那年今日", False
-    text = _shorten(text, maximum_characters)
+    if source != "manual_caption":
+        text = _shorten(text, maximum_characters)
     return {
         "text": text or "那年今日",
         "source": source,

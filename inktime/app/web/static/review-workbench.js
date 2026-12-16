@@ -84,7 +84,7 @@
           <div class="review-actions" role="group" aria-label="人工方向校正">${rotationButtons}</div>
           <a href="/photos/${encodeURIComponent(p.id)}">查看照片詳細資料</a>
           ${conflict(draft, p) ? `<div role="alert">草稿來自不同版本。原文：${escapeHtml(draft.original || draft.source)}。目前：${escapeHtml(p.caption_override || p.side_caption || '空白')}。請選擇後再儲存。<button type="button" data-action="use_latest">使用目前版本</button><button type="button" data-action="use_draft">保留我的草稿</button></div>` : ''}
-          <label>人工短文案<textarea data-caption maxlength="1000">${escapeHtml(draft?.text ?? (p.caption_override || ''))}</textarea></label>
+          <label>人工短文案（保留全文，版面不足時會省略）<textarea data-caption maxlength="1000">${escapeHtml(draft?.text ?? (p.caption_override || ''))}</textarea></label>
           <div class="review-actions">
             <button type="button" data-action="keep" data-requires-orientation="${orientationNeedsConfirmation ? '1' : '0'}">確認可顯示</button>
             <button type="button" data-action="exclude">排除且不顯示</button>

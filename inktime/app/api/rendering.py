@@ -161,6 +161,12 @@ def _renderer_request() -> dict:
     palette = _json_form("palette", stored_palette)
     if not isinstance(palette, dict):
         abort(400, description="RENDER-006 palette 必須是 JSON 物件")
+    from inktime.app.domain.rendering.photo_renderer import validate_preset
+
+    try:
+        validate_preset(str(request.form.get("profile", "gdep073e01_6c")), preset, overrides, palette)
+    except ValueError as exc:
+        abort(400, description=str(exc))
     mode = str(palette.get("mode", "default"))
     if mode not in {"default", "custom_rgb", "custom_lab"}:
         abort(400, description="RENDER-006 自訂色盤模式不合法")
@@ -571,9 +577,10 @@ def _persist_custom_preset(payload: dict) -> dict:
     if not isinstance(options, dict) or not isinstance(palette, dict):
         raise ValueError("RENDER-007 Preset options 與 palette 必須是物件")
     # Resolve once to validate all supported fields without changing the built-in preset.
-    from inktime.app.domain.rendering.photo_renderer import resolve_photo_options
+    from inktime.app.domain.rendering.photo_renderer import validate_preset
 
-    resolve_photo_options(source_preset, options)
+    profile = str(payload.get("profile", "gdep073e01_6c"))
+    validate_preset(profile, source_preset, options, palette)
     label = str(payload.get("label", "自訂照片 Preset")).strip()[:80]
     if not label:
         raise ValueError("RENDER-007 自訂 Preset 名稱不可空白")
@@ -584,6 +591,7 @@ def _persist_custom_preset(payload: dict) -> dict:
     existing[preset_id] = {
         "id": preset_id,
         "label": label,
+        "profile": profile,
         "source_preset": source_preset,
         "options": options,
         "palette": palette,
@@ -825,8 +833,13 @@ def preview(photo_id: str):
     effective_orientation = "portrait" if layout_key in PORTRAIT_ONLY_LAYOUTS else orientation_key
     response = send_file(cached, mimetype="image/png", max_age=0)
     response.headers["Cache-Control"] = "no-store"
-    response.headers["X-InkTime-Layout"] = layout or str(settings.get("render.layout", "auto_photo"))
-    response.headers["X-InkTime-Orientation"] = effective_orientation
+    plan = fingerprint["render_plan"]
+    response.headers["X-InkTime-Requested-Layout"] = layout_key
+    response.headers["X-InkTime-Requested-Orientation"] = orientation_key
+    response.headers["X-InkTime-Layout"] = plan["layout"]
+    response.headers["X-InkTime-Orientation"] = plan.get("orientation", effective_orientation)
+    response.headers["X-InkTime-Pair-Spacing"] = plan.get("auto_pair_spacing") or "none"
+    response.headers["X-InkTime-Geometry"] = json.dumps(plan.get("geometry", {}), separators=(",", ":"))
     response.headers["X-InkTime-Renderer-Cache"] = "hit"
     if quantized:
         response.headers["X-InkTime-Requested-Dither"] = str(
@@ -1168,4 +1181,4 @@ def upload_font():
             temporary_path.unlink(missing_ok=True)
     reference = manager.reference_for_upload(destination)
     _set_current_font(reference)
-    return {"name": destination.name, "reference": reference, "status": "active"}, 201
+    return {"name": destination.name, "reference": reference, "sha256": manager.digest(destination), "status": "active"}, 201

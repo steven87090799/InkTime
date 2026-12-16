@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - production containers are Linux/POSIX.
 
 from PIL import Image
 
-from .palette import DisplayProfile, encode_image, get_display_profile
+from .palette import DisplayProfile, encode_image, get_display_profile, quantization_parameters
 from .text_mask import render_plan_text_mask
 
 
@@ -197,8 +197,9 @@ class AtomicReleasePublisher:
         temporary = self.root / f".{release_id}.tmp"
         final = self.root / release_id
         temporary.mkdir(mode=0o750)
-        effective_strength = 1.0 if dither in {"gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"} else float(dither_strength)
-        effective_color_distance = "rgb" if dither in {"gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"} else color_distance
+        effective = quantization_parameters(profile, dither, color_distance, dither_strength)
+        effective_strength = effective["dither_strength"]
+        effective_color_distance = effective["color_distance"]
         files = []
         output_palette = profile.colors
         render_plans = (metadata or {}).get("render_plans") or []
@@ -250,7 +251,7 @@ class AtomicReleasePublisher:
                 "display_type": profile.display_type,
                 "render_profile": profile.key,
                 "panel_profile": profile.panel_profile,
-                "palette_version": profile.palette_version,
+                **effective,
                 "release_kind": release_kind,
                 "width": width,
                 "height": height,
@@ -263,8 +264,6 @@ class AtomicReleasePublisher:
                     "minimum_refresh_interval_seconds": profile.minimum_refresh_interval_seconds,
                 },
                 "dither": dither,
-                "dither_strength": effective_strength,
-                "color_distance": effective_color_distance,
                 "palette": [
                     {"code": color.code, "name": color.name, "rgb": list(color.rgb)}
                     for color in output_palette
