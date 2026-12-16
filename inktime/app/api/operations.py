@@ -347,9 +347,14 @@ def activity_feed():
         summary = connection.execute(
             "SELECT COUNT(*) running_jobs FROM jobs WHERE status IN ('running','retrying','pausing')"
         ).fetchone()
-        queue = connection.execute(
-            "SELECT COUNT(*) FROM job_items WHERE status IN ('pending','running')"
-        ).fetchone()[0]
+        queue = {r[0]: int(r[1]) for r in connection.execute(
+            """SELECT CASE WHEN j.status NOT IN ('running','retrying') THEN 'blocked'
+                           WHEN i.status='running' THEN 'running'
+                           WHEN julianday(i.available_at)>julianday('now') THEN 'deferred'
+                           ELSE 'waiting' END bucket,COUNT(*)
+               FROM job_items i JOIN jobs j ON j.id=i.job_id
+               WHERE i.status IN ('pending','retrying','running') GROUP BY bucket"""
+        )}
         issues = connection.execute(
             "SELECT upper(severity) severity,COUNT(*) count FROM job_errors WHERE resolved_at IS NULL GROUP BY upper(severity)"
         ).fetchall()
@@ -369,7 +374,8 @@ def activity_feed():
         "summary": {
             "status": status,
             "running_jobs": int(summary["running_jobs"]),
-            "queue": int(queue),
+            "queue": queue.get("waiting", 0),
+            "queue_breakdown": queue,
             "issues": levels,
         },
     }
@@ -429,11 +435,16 @@ def diagnostic_bundle():
 @bp.get("/errors")
 @login_required
 def errors_page():
+    page = request.args.get("page", 1, type=int)
+    if page is None or page < 1 or page > 10_000_000:
+        abort(400, description="頁碼不合法")
     with current_app.extensions["inktime_database"].session() as connection:
+        total = connection.execute("SELECT COUNT(*) FROM job_errors").fetchone()[0]
         errors = connection.execute(
-            "SELECT * FROM job_errors ORDER BY resolved_at IS NULL DESC,last_seen_at DESC LIMIT 500"
+            "SELECT * FROM job_errors ORDER BY resolved_at IS NULL DESC,last_seen_at DESC,id DESC LIMIT 100 OFFSET ?",
+            ((page - 1) * 100,),
         ).fetchall()
-    return render_template("errors.html", errors=errors)
+    return render_template("errors.html", errors=errors, page=page, total=total)
 
 
 @bp.post("/api/v1/errors/<int:error_id>/resolve")

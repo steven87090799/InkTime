@@ -2839,6 +2839,10 @@ MIGRATIONS = (
         84,
         "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
         (
+            "ALTER TABLE device_notifications ADD COLUMN sending_owner TEXT",
+            "ALTER TABLE device_notifications ADD COLUMN sending_until TEXT",
+            "ALTER TABLE job_errors ADD COLUMN monitor_subject TEXT",
+            "CREATE TABLE provider_quota_routes(provider_id TEXT PRIMARY KEY,scope TEXT NOT NULL)",
             "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
             "ALTER TABLE photos ADD COLUMN hold_checked_at TEXT",
             """INSERT INTO data_retention_policies(data_type,enabled,retention_days,minimum_items_to_keep,

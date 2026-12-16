@@ -342,7 +342,7 @@ class DevicePairingService:
             ) VALUES ('device_pairing',?,?,'device_pairing',?,?,?,?, '{}',?)
             """,
             (
-                source_id[:128],
+                hashlib.sha256(source_id.encode("utf-8")).hexdigest() if len(source_id) > 128 else source_id,
                 normalized_level,
                 event[:128],
                 message[:500],

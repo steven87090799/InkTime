@@ -331,9 +331,9 @@
   const esc = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[char]));
   const valueText = value => esc(typeof value === 'object' ? JSON.stringify(value) : value);
   const scopeText = scope => ({dynamic:'立即生效',next_job:'下次工作生效',next_render:'下次渲染生效',future_device_only:'只影響之後新增的裝置',restart:'需重新啟動',not_wired:'尚未支援'}[scope] || '未知生效範圍');
-  const validation = message => {
+  const validation = (message,tone="error") => {
     const box = document.getElementById('settings-validation-summary');
-    window.inktimeSetStatus(box, message, 'error'); box.hidden = !message;
+    box.classList.toggle('error',tone==='error');box.classList.toggle('success',tone==='success');box.setAttribute('role',tone==='error'?'alert':'status');window.inktimeSetStatus(box, message, tone); box.hidden = !message;
     if (message) box.focus();
   };
   const impactHtml = data => `
@@ -477,7 +477,7 @@
   if (secretForm) {
     secretForm.addEventListener('submit',async event=>{event.preventDefault();try{const token=new FormData(event.target).get('token');await request('/api/v1/notifications/webhook-secret',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});location.reload();}catch(error){validation(error.message);}});
     document.getElementById('clear-webhook-token').addEventListener('click',async()=>{if(!await window.inktimeConfirm('確定清除 Webhook Token？',{title:'確認清除 Webhook Token'}))return;try{await request('/api/v1/notifications/webhook-secret',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"clear":true}'});location.reload();}catch(error){validation(error.message);}});
-    document.getElementById('test-webhook').addEventListener('click',async()=>{try{const data=await request('/api/v1/notifications/test',{method:'POST'});validation(`測試通知狀態：${data.webhook_status}`);}catch(error){validation(error.message);}});
+    document.getElementById('test-webhook').addEventListener('click',async()=>{try{const data=await request('/api/v1/notifications/test',{method:'POST'});const [message,tone]=({delivered:['測試通知已送達','success'],retrying:['傳送未完成，將自動重試','warning'],deferred:['通知已排程或傳送中','warning'],disabled:['Webhook 尚未啟用','warning']})[data.webhook_status]||['傳送失敗，請查看通知紀錄','error'];validation(message,tone);}catch(error){validation(error.message);}});
   }
   refresh();
 })();

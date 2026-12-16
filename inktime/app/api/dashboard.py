@@ -45,16 +45,19 @@ def _setup_overview(connection) -> dict:
     readiness = ai_readiness_snapshot(settings, providers, provider_service)
     routes = provider_service.usable_route_snapshot()
 
-    library_count = int(
-        connection.execute("SELECT COUNT(*) FROM libraries WHERE enabled=1").fetchone()[0]
-    )
-    photo_count = int(
-        connection.execute("SELECT COUNT(*) FROM photos WHERE lifecycle_status='active'").fetchone()[0]
-    )
-    last_scan = connection.execute(
-        "SELECT status,completed_at,failed_count FROM scan_runs ORDER BY started_at DESC,id DESC LIMIT 1"
-    ).fetchone()
-    scan_ready = bool(last_scan and str(last_scan["status"]) in {"completed", "completed_with_warnings"})
+    libraries = connection.execute(
+        """SELECT l.name,s.status,s.failed_count,
+                  (SELECT COUNT(*) FROM photos p WHERE p.library_id=l.id AND p.lifecycle_status='active') AS photos
+           FROM libraries l LEFT JOIN scan_runs s ON s.id=(
+               SELECT recent.id FROM scan_runs recent WHERE recent.library_id=l.id
+               ORDER BY recent.started_at DESC,recent.id DESC LIMIT 1
+           ) WHERE l.enabled=1 ORDER BY l.name,l.id"""
+    ).fetchall()
+    library_count = len(libraries)
+    photo_count = sum(r["photos"] for r in libraries)
+    outstanding = [f"{r['name']}（{r['status'] or '待掃描'}，失敗 {r['failed_count'] or 0}，有效 {r['photos']}）"
+                   for r in libraries if r["status"] != "completed" or r["failed_count"] or not r["photos"]]
+    scan_ready = bool(libraries) and not outstanding
 
     mode = str(readiness["execution_mode"])
     uses_ai = mode in {"automatic_ai", "local_with_manual_ai", "seasonal_ai"}
@@ -105,15 +108,11 @@ def _setup_overview(connection) -> dict:
         _configured_step(
             1,
             "照片來源與掃描",
-            complete=library_count > 0 and photo_count > 0 and scan_ready
-            and int(last_scan["failed_count"] or 0) == 0,
-            attention=bool(last_scan and int(last_scan["failed_count"] or 0) > 0),
+            complete=scan_ready,
+            attention=bool(outstanding),
             current=f"{library_count} 個照片庫、{photo_count} 張有效照片",
-            detail=(
-                f"最近掃描：{str(last_scan['status'])} · {str(last_scan['completed_at'] or '尚未完成')}"
-                if last_scan
-                else "尚未執行照片掃描。"
-            ) + " 掃描 /photos 根目錄會遞迴納入年月子目錄；先核對失敗與排除清單，再開始全庫分析。",
+            detail=("待檢查 " + "、".join(outstanding) if outstanding else
+                    "各啟用庫最近掃描均已完成" if libraries else "尚未啟用照片庫"),
             action_label="前往照片庫",
             action_url="/photos",
         ),
@@ -255,7 +254,8 @@ def _setup_overview(connection) -> dict:
         "environment": str(runtime.environment),
         "photo_dir": str(runtime.photo_dir),
         "data_dir": str(runtime.data_dir),
-        "timezone": str(runtime.timezone),
+        "timezone": str(settings.get("general.timezone", "Asia/Taipei")),
+        "runtime_timezone": str(runtime.timezone),
     }
 
 

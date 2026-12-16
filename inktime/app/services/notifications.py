@@ -327,7 +327,7 @@ class DeviceNotificationService:
                     (claim_until, *ids),
                 )
         enqueued = 0
-        for notification_id in ids:
+        for position, notification_id in enumerate(ids):
             try:
                 job_id = repository.create_maintenance(
                     kind="webhook",
@@ -342,9 +342,10 @@ class DeviceNotificationService:
                 enqueued += 1
             except Exception:
                 with self.database.transaction(operation="webhook_claim_release") as connection:
-                    connection.execute(
-                        "UPDATE device_notifications SET webhook_claimed_until=NULL WHERE id=?",
-                        (notification_id,),
+                    connection.executemany(
+                        "UPDATE device_notifications SET webhook_claimed_until=NULL "
+                        "WHERE id=? AND webhook_claimed_until=? AND sending_owner IS NULL",
+                        [(pending, claim_until) for pending in ids[position:]],
                     )
                 raise
         return {"claimed": len(ids), "enqueued": enqueued}
@@ -398,11 +399,24 @@ class DeviceNotificationService:
             }
         enabled = bool(self.settings.get("notification.webhook_enabled", False))
         url = str(self.settings.get("notification.webhook_url", "")).strip()
+        owner = uuid4().hex
+        with self.database.transaction(operation="webhook_send_lease") as connection:
+            claimed = connection.execute(
+                """UPDATE device_notifications SET sending_owner=?,sending_until=?
+                   WHERE id=? AND webhook_status IN ('pending','retrying') AND webhook_attempts=?
+                   AND (sending_until IS NULL OR sending_until<=?)
+                   AND COALESCE(webhook_next_attempt_at,created_at)<=?""",
+                (owner, (current + timedelta(minutes=5)).isoformat(), notification_id,
+                 row["webhook_attempts"], current_text, current_text),
+            ).rowcount
+            if not claimed:
+                return {"notification_id": notification_id, "status": "deferred", "delivered": False}
         if not enabled or not url:
             with self.database.transaction(operation="webhook_disable") as connection:
                 connection.execute(
-                    "UPDATE device_notifications SET webhook_status='disabled',webhook_claimed_until=NULL WHERE id=?",
-                    (notification_id,),
+                    "UPDATE device_notifications SET webhook_status='disabled',webhook_claimed_until=NULL,"
+                    "sending_owner=NULL,sending_until=NULL WHERE id=? AND sending_owner=?",
+                    (notification_id, owner),
                 )
             return {"notification_id": notification_id, "status": "disabled", "delivered": False}
         read_timeout = float(self.settings.get("notification.webhook_timeout_seconds", 10))
@@ -479,12 +493,12 @@ class DeviceNotificationService:
             next_attempt = (current + timedelta(seconds=delay)).isoformat()
             self._metrics["retry"] += 1
         with self.database.transaction(operation="webhook_result") as connection:
-            connection.execute(
+            changed = connection.execute(
                 """
-                UPDATE device_notifications SET webhook_status=?,webhook_attempts=?,
+                UPDATE device_notifications SET sending_owner=NULL,sending_until=NULL,webhook_status=?,webhook_attempts=?,
                     webhook_next_attempt_at=?,webhook_delivered_at=?,webhook_last_error=?,
                     webhook_claimed_until=NULL
-                WHERE id=? AND webhook_status IN ('pending','retrying')
+                WHERE id=? AND sending_owner=? AND sending_until>? AND webhook_status IN ('pending','retrying')
                 """,
                 (
                     status,
@@ -492,9 +506,11 @@ class DeviceNotificationService:
                     next_attempt,
                     current_text if delivered else None,
                     error or None,
-                    notification_id,
+                    notification_id, owner, current_text if now is not None else datetime.now(timezone.utc).isoformat(),
                 ),
-            )
+            ).rowcount
+            if not changed:
+                return {"notification_id": notification_id, "status": "deferred", "delivered": False}
         log_event(
             LOGGER,
             logging.INFO if delivered else logging.WARNING,
