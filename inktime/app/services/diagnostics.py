@@ -35,10 +35,12 @@ class DiagnosticsService:
         data_dir: Path,
         thumbnail_dir: Path,
         *,
-        settings_repository=None,
+        settings_repository=None, backup_dir=None, release_dir=None,
     ) -> None:
         self.database = database
         self.data_dir = data_dir.resolve()
+        self.backup_dir = backup_dir or self.data_dir / "backups"
+        self.release_dir = release_dir or self.data_dir / "releases"
         self.thumbnail_dir = thumbnail_dir.resolve()
         self.settings_repository = settings_repository
         self.started_at = time.time()
@@ -130,7 +132,7 @@ class DiagnosticsService:
             self._backup_inventory_at == 0
             or now - self._backup_inventory_at >= self._BACKUP_INVENTORY_TTL_SECONDS
         ):
-            backup_dir = self.data_dir / "backups"
+            backup_dir = self.backup_dir
             try:
                 candidates = sorted(
                     backup_dir.glob("inktime-backup-*.zip"),
@@ -249,7 +251,7 @@ class DiagnosticsService:
             },
             "providers_enabled": int(providers),
             "fonts": self._cached_font_inventory(),
-            "release_latest": (self.data_dir / "releases" / "latest").exists(),
+            "release_latest": (self.release_dir / "latest").exists(),
             "last_backup": self._cached_backup_inventory(),
             "docker": Path("/.dockerenv").exists(),
             "worker_count": workers,

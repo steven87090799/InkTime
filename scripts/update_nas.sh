@@ -180,6 +180,11 @@ case "$mode" in
     ;;
 esac
 
+if [ "$mode" != initialize ] && { [ ! -f "${data_path}/inktime.db" ] || [ ! -s "${data_path}/inktime.db" ] || [ -L "${data_path}/inktime.db" ]; }; then
+  echo "NAS-UPDATE-RECOVERY-DB-001 已部署站點缺少可驗證的主庫，請先核對掛載並還原備份" >&2
+  exit 2
+fi
+
 repository=$(env_value INKTIME_IMAGE_REPOSITORY ghcr.io/steven87090799/inktime)
 case "$repository" in
   ''|*[!A-Za-z0-9._:/-]*) echo "NAS-UPDATE-ENV-002 invalid image repository" >&2; exit 2 ;;
@@ -263,7 +268,7 @@ if [ -n "$web_container" ]; then
 fi
 
 recovery_point=none
-if [ -f "${data_path}/inktime.db" ]; then
+if [ "$mode" != initialize ] || [ -f "${data_path}/inktime.db" ]; then
   backups_path="${data_path}/backups"
   [ -d "$backups_path" ] && [ ! -L "$backups_path" ] || {
     echo "NAS-UPDATE-RECOVERY-003 ${backups_path} must be an existing non-symlink directory" >&2
@@ -353,6 +358,8 @@ try:
     if query_only is None or int(query_only[0]) != 1:
         raise RuntimeError("NAS-UPDATE-RECOVERY-DB-001 SQLite query_only verification failed")
     source_connection.backup(target_connection)
+    if target_connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise RuntimeError("NAS-UPDATE-RECOVERY-DB-001 SQLite foreign key check failed")
     integrity = target_connection.execute("PRAGMA integrity_check").fetchone()
     if integrity is None or str(integrity[0]) != "ok":
         raise RuntimeError("NAS-UPDATE-RECOVERY-DB-001 staged snapshot integrity check failed")

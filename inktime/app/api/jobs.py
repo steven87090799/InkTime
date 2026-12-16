@@ -368,18 +368,7 @@ def _job_status_view(job) -> dict:
                 else None
             ),
         )
-        if int(snapshot.get("photo_unknown_count", 0)) or int(snapshot.get("job_unknown_count", 0)):
-            blocker_code = "HISTORICAL-UNKNOWN"
-            unknown_label = (
-                f"{budget_unknown['provider']} / {budget_unknown['model']}"
-                if budget_unknown
-                else "先前模型請求"
-            )
-            summary = (
-                f"這個工作曾被舊版規則暫停：{unknown_label} 留下 unknown 成本。"
-                "unknown 現在只保留追蹤，不再阻斷照片；按「繼續處理」即可恢復。"
-            )
-        elif snapshot.get("job_limit") is not None and float(
+        if snapshot.get("job_limit") is not None and float(
             snapshot.get("job_effective", 0)
         ) >= float(snapshot["job_limit"]):
             blocker_code = "BUDGET-001"
@@ -389,6 +378,9 @@ def _job_status_view(job) -> dict:
             summary = "每日、每月或單張照片的成本安全上限已觸發，工作已暫停。"
             action_url = "/settings?search=budget"
             action_label = "查看預算設定"
+        if snapshot.get("photo_unknown_count") or snapshot.get("job_unknown_count"):
+            provider_label = str(budget_unknown["provider"]) if budget_unknown else "先前請求"
+            summary += f" 另有 {provider_label} 歷史費用尚待核對，請先查閱付費操作。"
     tone = (
         "success"
         if status == "completed"
@@ -497,7 +489,7 @@ def _available_job_actions(job) -> list[str]:
         actions.append("resume")
     if status not in {"completed", "completed_with_errors", "failed", "cancelled"}:
         actions.append("cancel")
-    if status in {"failed", "completed_with_errors"} and int(job["failed_items"] or 0) > 0 and not json.loads(job["settings_json"]).get("seasonal_analysis"):
+    if job["kind"] != "analysis_batch" and status in {"failed", "completed_with_errors"} and int(job["failed_items"] or 0) > 0 and not json.loads(job["settings_json"]).get("seasonal_analysis"):
         actions.append("retry-failed")
         if str(job["kind"]) == "analysis" and normalize_analysis_strategy(job["strategy"]) != "local":
             actions.append("retry-failed-current")
@@ -597,6 +589,8 @@ def job_detail(job_id: str):
 @administrator_required
 def create_job():
     payload = _payload()
+    if payload.get("photo_ids") is not None and payload.get("limit") is not None:
+        return {"message": "指定照片清單與張數上限請擇一使用"}, 400
     try:
         settings = validate_worker_settings(payload.get("settings", {}))
     except ValueError as exc:
@@ -700,6 +694,8 @@ def create_job():
 @administrator_required
 def selection_preview():
     payload = _payload()
+    if payload.get("photo_ids") is not None and payload.get("limit") is not None:
+        return {"message": "指定照片清單與張數上限請擇一使用"}, 400
     mode = str(payload.get("selection_mode", "pending"))
     if mode not in {"pending", "stale_only", "force_all"}:
         return {"message": "不支援的選片模式"}, 400
@@ -747,6 +743,8 @@ def selection_preview():
 @administrator_required
 def control_job(job_id: str, action: str):
     job = _job_or_404(job_id)
+    if action in {"retry-failed", "retry-failed-current"} and job["kind"] == "analysis_batch":
+        return {"message": "請至 Batch 頁核對原分片與費用後再決定是否重送", "detail_url": "/analysis/batches"}, 409
     if action == "retry-failed" and json.loads(job["settings_json"]).get("seasonal_analysis"):
         return {"message": "同期分析失敗項目請至同期分析頁面逐張確認重試", "detail_url": "/analysis/seasonal"}, 409
     if action == "retry-failed-current":

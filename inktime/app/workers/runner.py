@@ -116,6 +116,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
             build_thumbnails=bool(settings.get("build_thumbnails", True)),
             disk_batch_size=int(settings.get("disk_batch_size", scanner_disk_batch_size)),
             write_batch_size=scanner_write_batch_size,
+            check_missing=bool(settings.get("check_missing", True)),
             missing_threshold_ratio=float(
                 settings.get("missing_threshold_percent", scanner_missing_threshold_ratio * 100)
             )
@@ -339,13 +340,15 @@ class WorkerRunner:
                 deadline=time.monotonic() + BoundedJobWorker.SHUTDOWN_DRAIN_SECONDS
             )
 
-    def run_once(self) -> int:
+    def run_once(self, *, only_job_id: str | None = None) -> int:
         repository = self.app.extensions["inktime_job_repository"]
         # Stale lease recovery has one owner: SchedulerRunner.  A Worker only
         # claims work that Scheduler has made runnable, avoiding two processes
         # racing to requeue the same expired item.
         processed_jobs = 0
         for job in repository.iter_runnable():
+            if only_job_id is not None and job["id"] != only_job_id:
+                continue
             if self.stop.is_set() or job["status"] not in {"running", "retrying"}:
                 continue
             # An analysis_batch Job is only a durable parent/progress record;
@@ -379,9 +382,18 @@ class WorkerRunner:
                     # while the operator repairs Provider/configuration state.
                     log_event(LOGGER, logging.WARNING, str(exc), event="seasonal_render_waiting", job_id=job["id"])
                     continue
-            analysis_plan = (
-                json.loads(str(job["analysis_spec_json"] or "{}")) if str(job["kind"]) == "analysis" else {}
-            )
+            try:
+                analysis_plan = json.loads(job["analysis_spec_json"] or "{}") if job["kind"] == "analysis" else {}
+                if not isinstance(analysis_plan, dict):
+                    raise ValueError("無效的分析計畫")
+                policy = analysis_plan.get("ai_execution_policy", {})
+                route = analysis_plan.get("provider_route", [])
+                if (not isinstance(policy, dict) or not isinstance(policy.get("execution_mode", ""), str)
+                        or not isinstance(route, list) or any(not isinstance(row, dict) for row in route)):
+                    raise ValueError("分析計畫的執行政策或通道無效")
+            except (TypeError, ValueError):
+                repository.fail_invalid_settings(str(job["id"]))
+                continue
             provider = None
             provider_error: ProviderUnavailableError | None = None
             execution = str(
@@ -689,7 +701,8 @@ class WorkerRunner:
                 job_id=job["id"],
             )
             try:
-                self.current.max_items_per_run = max(16, self.current.concurrency * 2)
+                if only_job_id is None:
+                    self.current.max_items_per_run = max(16, self.current.concurrency * 2)
                 self.current.run_job(job["id"])
             finally:
                 close_provider = getattr(provider, "close", None)

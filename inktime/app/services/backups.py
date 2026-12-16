@@ -99,6 +99,12 @@ def _stream_sha256(stream: IO[bytes]) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
+def _check_foreign_keys(connection: sqlite3.Connection) -> None:
+    violation = connection.execute("PRAGMA foreign_key_check").fetchone()
+    if violation is not None:
+        raise ValueError(f"RESTORE-002 資料庫外鍵不一致，資料表 {violation[0]}")
+
+
 def _database_counts(connection: sqlite3.Connection) -> dict[str, int]:
     existing = {
         str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -167,6 +173,7 @@ class BackupService:
                     target.close()
                     target = sqlite3.connect(compacted)
                     snapshot = compacted
+                _check_foreign_keys(target)
                 integrity = target.execute("PRAGMA integrity_check").fetchone()
                 if integrity is None or str(integrity[0]) != "ok":
                     raise RuntimeError("BACKUP-001 備份資料庫完整性檢查失敗")
@@ -359,12 +366,20 @@ class BackupService:
         return manifest
 
     def _extract_database(self, archive: Path, destination: Path) -> dict:
-        manifest = self.validate(archive)
-        with zipfile.ZipFile(archive) as bundle, bundle.open("inktime.sqlite3") as source:
-            with destination.open("wb") as target:
-                shutil.copyfileobj(source, target, length=1024 * 1024)
+        with archive.open("rb") as handle:
+            manifest = self.validate(handle)
+            digest, size = sha256(), 0
+            with zipfile.ZipFile(handle) as bundle, bundle.open("inktime.sqlite3") as source, destination.open("wb") as target:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    target.write(chunk)
                 target.flush()
                 os.fsync(target.fileno())
+            if int(manifest.get("backup_format_version", manifest.get("schema_version", 0))) == BACKUP_FORMAT_VERSION:
+                expected = manifest["files"]["inktime.sqlite3"]
+                if expected["sha256"] != digest.hexdigest() or int(expected["size"]) != size:
+                    raise ValueError("BACKUP-003 還原串流與備份摘要不符")
         return manifest
 
     @staticmethod
@@ -373,6 +388,7 @@ class BackupService:
     ) -> dict[str, int]:
         connection = sqlite3.connect(path)
         try:
+            _check_foreign_keys(connection)
             integrity = connection.execute("PRAGMA integrity_check").fetchone()
             if integrity is None or str(integrity[0]) != "ok":
                 raise ValueError("RESTORE-002 還原資料庫 integrity_check 失敗")
@@ -408,6 +424,7 @@ class BackupService:
         target = sqlite3.connect(destination)
         try:
             source.backup(target)
+            _check_foreign_keys(target)
             if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise RuntimeError("RESTORE-005 目前資料庫安全副本失敗")
         finally:
@@ -438,6 +455,37 @@ class BackupService:
                 retained_bytes += stat.st_size
                 retained_count += 1
 
+    @staticmethod
+    def _check_schema(database: Database, version: int) -> None:
+        from inktime.app.db.migrations import _draft_natural_d_migration, _draft_seasonal_migration
+
+        expected = {m.version: m.name for m in MIGRATIONS if m.version <= version}
+        if _draft_natural_d_migration(database):
+            expected[71] = next(m.name for m in MIGRATIONS if m.version == 75)
+        if _draft_seasonal_migration(database):
+            expected[72] = next(m.name for m in MIGRATIONS if m.version == 74)
+        with database.session() as connection:
+            stored = dict(connection.execute("SELECT version,name FROM schema_migrations"))
+            if not stored or stored != expected:
+                raise ValueError("RESTORE-006 遷移歷史缺漏或名稱不符")
+            for minimum, table, column in (
+                (81, "job_items", "analysis_content_sha256"),
+                (81, "batch_result_files", "line_count"),
+                (82, "openai_backfill_control", "monthly_cursor"),
+                (84, "scheduled_tasks", "retry_occurrence_at"),
+            ):
+                if minimum <= version and not connection.execute(
+                    "SELECT 1 FROM pragma_table_info(?) WHERE name=?", (table, column),
+                ).fetchone():
+                    raise ValueError(f"RESTORE-006 缺少 {table}.{column}")
+            if version >= 84 and not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_api_usage_started_julian'"
+            ).fetchone():
+                raise ValueError("RESTORE-006 缺少用量時間索引")
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_history'").fetchone():
+                if connection.execute("SELECT 1 FROM migration_history WHERE migration_status='running' LIMIT 1").fetchone():
+                    raise ValueError("RESTORE-006 備份仍有未完成的遷移，請先核對")
+
     def _replace_offline(
         self, staged: Path, *, manifest: dict | None, exact_snapshot: bool = False
     ) -> tuple[Path, dict[str, int]]:
@@ -456,10 +504,12 @@ class BackupService:
                 raise ValueError(
                     f"RESTORE-006 備份 Schema Version {staged_version} 高於目前支援版本 {latest_version}"
                 )
+            self._check_schema(staged_database, staged_version)
             migrated = False
             if staged_version < latest_version and not exact_snapshot:
                 migrate(staged_database)
                 self._validate_restore_database(staged)
+                self._check_schema(staged_database, latest_version)
                 migrated = True
             with staged_database.session() as connection:
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -525,10 +575,12 @@ class BackupService:
             recovery_handle.close()
             try:
                 shutil.copy2(safety_copy, recovery)
+                self._validate_restore_database(recovery)
                 os.replace(recovery, self.database.path)
                 _fsync_directory(self.database.path.parent)
             finally:
                 recovery.unlink(missing_ok=True)
+            self._validate_restore_database(self.database.path)
             return Database(self.database.path).integrity_check(full=True) == "ok"
         return False
 

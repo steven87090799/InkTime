@@ -21,7 +21,7 @@ from typing import Any
 from PIL import Image, ImageDraw
 from inktime.app.domain.photos.formats import load_rgb
 
-from inktime.app.domain.analysis import REPAIR_TOKEN_CAP
+from inktime.app.domain.analysis.plan import repair_output_token_cap
 from inktime.app.domain.analysis.json_repair import (
     assert_semantic_repair_integrity,
     repair_source_object,
@@ -739,8 +739,8 @@ class ModelBenchmarkService:
             raise BenchmarkError("live benchmark 必須明確提供 API Key")
         if max_requests < 1 or max_requests > MAX_REQUESTS:
             raise BenchmarkError(f"max-requests 必須介於 1 到 {MAX_REQUESTS}")
-        if max_cost <= 0:
-            raise BenchmarkError("max-cost 必須是正數")
+        if not math.isfinite(max_cost) or max_cost <= 0:
+            raise BenchmarkError("max-cost 必須是有限正數")
         if sample_count < 1 or sample_count > MAX_SAMPLE_COUNT:
             raise BenchmarkError(f"sample-count 必須介於 1 到 {MAX_SAMPLE_COUNT}")
         report: dict[str, Any] = {
@@ -860,8 +860,8 @@ class ModelBenchmarkService:
                                 if requests_used >= max_requests or spent >= max_cost or report["stopped_by_budget"]:
                                     report["stopped_by_budget"] = True
                                 else:
-                                    repair_source = repair_source_object(response.content)
                                     try:
+                                        repair_source = repair_source_object(response.content)
                                         semantic_snapshot = semantic_repair_snapshot(repair_source)
                                     except AnalysisValidationError:
                                         continue
@@ -872,7 +872,7 @@ class ModelBenchmarkService:
                                         validation_error="benchmark schema validation",
                                         immutable_semantic_values=semantic_snapshot,
                                         model=axis.model,
-                                        max_tokens=REPAIR_TOKEN_CAP,
+                                        max_tokens=repair_output_token_cap(getattr(self.budgets, "settings", None)),
                                         stage="single",
                                         caption_controls=(
                                             _caption_controls(axis.variants_enabled)
@@ -895,12 +895,13 @@ class ModelBenchmarkService:
                                         report["stopped_by_budget"] = True
                                     try:
                                         assert_complete_response(repair_response)
-                                        validated_result = validate_model_response(
+                                        candidate = validate_model_response(
                                             repair_response.content, caption_controls=getattr(provider, "caption_controls", None)
                                         )
                                         assert_semantic_repair_integrity(
-                                            semantic_snapshot, validated_result
+                                            semantic_snapshot, candidate
                                         )
+                                        validated_result = candidate
                                         metrics["success_count"] += 1
                                     except AnalysisValidationError:
                                         pass

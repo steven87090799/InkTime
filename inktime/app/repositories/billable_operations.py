@@ -71,6 +71,45 @@ class BillableOperationRepository:
         LEFT JOIN budget_reservations reservation ON reservation.id='vision:'||o.id
     """
 
+    def pending_page(self, *, page=1, size=100, state=None):
+        if state not in {None, "started", "response"} or page < 1 or not 1 <= size <= 100:
+            raise ValueError("無效的對帳篩選條件")
+        with self.database.session() as connection:
+            total = connection.execute(
+                "SELECT COUNT(*) FROM billable_operations WHERE state IN ('started','response') "
+                "AND (? IS NULL OR state=?)", (state, state),
+            ).fetchone()[0]
+            rows = connection.execute(
+                self._PHOTO_RECEIPT_SELECT + """
+                WHERE o.state IN ('started','response') AND (? IS NULL OR o.state=?)
+                ORDER BY (COALESCE(o.response_json,e.response_json) IS NOT NULL) DESC,
+                         o.created_at DESC,o.id DESC LIMIT ? OFFSET ?""",
+                (state, state, size, (page-1)*size),
+            )
+            items = []
+            for row in rows:
+                saved = dict(row)
+                item = {key: saved[key] for key in ("id", "content_sha256", "request_fingerprint",
+                                                    "state", "created_at", "resolution_note")}
+                item["recoverable"] = has_valid_saved_photo_response(saved)
+                item["has_transport"] = bool(saved["transport_response"] or saved["response_json"])
+                usage = connection.execute(
+                    "SELECT provider,model,request_id,COALESCE(actual_cost,estimated_cost) cost "
+                    "FROM api_usage WHERE operation_id=?", (item["id"],),
+                ).fetchone()
+                item.update(dict(usage) if usage else dict(provider=None, model=None, request_id=None, cost=None))
+                try:
+                    response = json.loads(saved["response_json"] or "{}")
+                    if isinstance(response, dict):
+                        item["request_id"] = item["request_id"] or response.get("request_id")
+                        if item["cost"] is None and isinstance(response.get("usage"), dict):
+                            item["cost"] = response["usage"].get("provider_reported_cost")
+                except (TypeError, ValueError):
+                    pass
+                items.append(item)
+        items.sort(key=lambda item: not item["recoverable"])
+        return items, total
+
     def _approved_photo_response(self, connection, content_sha256: str) -> dict | None:
         # Old builds could approve a resend despite an already valid answer.
         for row in connection.execute(
@@ -227,14 +266,14 @@ class BillableOperationRepository:
             )
 
     def finish_rejected(self, operation_id: str, error: Exception | None = None) -> None:
-        """Close a definite OpenAI 4xx rejection, retaining sent-request evidence.
+        """Close a definite provider rejection, retaining sent-request evidence.
 
         The legacy not_sent state also releases a call the provider explicitly
         refused to execute. It must never be used for a timeout or generic 5xx.
         """
         status = (getattr(error, "http_status", None)
                   or getattr(getattr(error, "call_trace", None), "http_status", None))
-        note = "OpenAI definitive HTTP rejection; model execution was not accepted"
+        note = "Provider definitive HTTP rejection; model execution was not accepted"
         if error is not None:
             note += f"; HTTP {status}; code={str(getattr(error, 'code', type(error).__name__))[:80]}"
         with self.database.transaction() as connection:
@@ -243,6 +282,11 @@ class BillableOperationRepository:
                 "WHERE id=? AND state='started'",
                 (note,
                  datetime.now(timezone.utc).isoformat(), operation_id),
+            )
+            connection.execute(
+                "UPDATE budget_reservations SET state='released' WHERE id IN (?,?) "
+                "AND EXISTS(SELECT 1 FROM billable_operations WHERE id=? AND state='not_sent')",
+                (operation_id, "vision:" + operation_id, operation_id),
             )
 
     def approve_resend(self, operation_id: str, *, reason: str) -> None:

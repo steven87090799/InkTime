@@ -2,6 +2,7 @@
 {% from "components/error_notice.html" import error_notice with context %}
 {% block title %}{{ job.name }}｜InkTime{% endblock %}
 {% block content %}
+{% if job.kind == "analysis_batch" %}<p><a href="/analysis/batches">前往 Batch 核對分片、結果與重送費用</a></p>{% endif %}
 {% set is_scan = job.kind == 'scan' %}
 {% set item_status_labels = {'pending':'等待中','running':'處理中','completed':'已完成','failed':'失敗','cancelled':'已取消'} %}
 {% set stage_labels = {'queued':'等待 Worker','prefilter':'本機預篩選','local':'本機分析','local_fallback':'本機備援','cache':'模型快取','inherited':'沿用模型結果','single':'Vision 分析','stage_one':'第一階段分析','stage_two':'第二階段分析','completed':'已完成','no_content':'沒有可處理內容','virtual_no_content':'未產生虛擬畫面'} %}

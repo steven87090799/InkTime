@@ -140,7 +140,7 @@ class ProviderRepository:
                     secret_key if api_key else None,
                     int(json_bool(payload, "enabled", default=True)),
                     int(payload.get("priority", 100)),
-                    int(json_bool(payload, "supports_vision", default=capabilities.vision)),
+                    int(json_bool(payload, "supports_vision", default=bool(previous_row["supports_vision"]) if previous_row else capabilities.vision)),
                     int(requested_batch),
                     int(capabilities.json_schema),
                     payload.get("rate_limit_rpm"),

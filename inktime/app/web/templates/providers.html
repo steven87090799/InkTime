@@ -94,7 +94,14 @@ const mandatory=['gpt-6.1-sol','gpt-6-astra'].includes(fields.model.value.trim()
 fields.openai_reasoning.querySelector('option[value=none]').disabled=mandatory;
 if(mandatory&&fields.openai_reasoning.value==='none')fields.openai_reasoning.value='low';
 }
-function resetProvider(){providerForm.reset();delete providerForm.dataset.revision;fields.id.value='';fields.model.value='';fields.model_mode.value='explicit';fields.enabled.value='true';fields.priority.value=100;fields.max_concurrency.value=2;fields.rate_limit_rpm.value=20;fields.timeout_seconds.value=120;fields.cooldown_seconds.value=300;fields.supports_json_schema.checked=true;fields.options_json.value='';fields.base_url.value='https://api.openai.com/v1';fields.model.value='gpt-6-luna';fields.openai_api_mode.value='responses';fields.openai_reasoning.value='none';fields.openai_organization.value='';fields.openai_project.value='';syncOpenAIFields();fields.daily_free_first.checked=false;document.getElementById('provider-title').textContent='新增 Provider';syncModelPicker();}
+let lookupGeneration=0;
+function clearProviderLookup(){
+  lookupGeneration++;
+  document.getElementById('provider-model-suggestions').replaceChildren();
+  document.getElementById('openai-models-status').textContent='尚未查驗此帳戶權限。';
+}
+fields.kind.addEventListener('change',clearProviderLookup);
+function resetProvider(){clearProviderLookup();providerForm.reset();delete providerForm.dataset.revision;fields.id.value='';fields.model.value='';fields.model_mode.value='explicit';fields.enabled.value='true';fields.priority.value=100;fields.max_concurrency.value=2;fields.rate_limit_rpm.value=20;fields.timeout_seconds.value=120;fields.cooldown_seconds.value=300;fields.supports_json_schema.checked=true;fields.options_json.value='';fields.base_url.value='https://api.openai.com/v1';fields.model.value='gpt-6-luna';fields.openai_api_mode.value='responses';fields.openai_reasoning.value='none';fields.openai_organization.value='';fields.openai_project.value='';syncOpenAIFields();fields.daily_free_first.checked=false;document.getElementById('provider-title').textContent='新增 Provider';syncModelPicker();}
 document.getElementById('add-provider').onclick=()=>{resetProvider();providerDialog.showModal();};
 function openProvider(provider,modelOnly=false){resetProvider();providerForm.dataset.revision=provider.updated_at;document.getElementById('provider-title').textContent=modelOnly?'選擇使用模型':'編輯 Provider';for(const key of ['id','name','kind','base_url','model','priority','max_concurrency','rate_limit_rpm','token_limit_tpm','timeout_seconds','cooldown_seconds'])if(fields[key])fields[key].value=provider[key]??'';fields.model_mode.value=!provider.model?'inherit':provider.model==='openrouter/free'?'router_free':'explicit';fields.options_json.value=JSON.stringify(provider.options||{},null,2);fields.daily_free_first.checked=Boolean(provider.options?.daily_free_first);fields.enabled.value=provider.enabled?'true':'false';fields.supports_batch.checked=Boolean(provider.supports_batch);fields.supports_json_schema.checked=Boolean(provider.supports_json_schema);fields.openai_api_mode.value=provider.options?.api_mode||'chat_completions';fields.openai_reasoning.value=provider.options?.reasoning_effort||'none';fields.openai_organization.value=provider.options?.organization_id||'';fields.openai_project.value=provider.options?.project_id||'';syncOpenAIFields();syncModelPicker();providerDialog.showModal();if(modelOnly)fields.model_mode.focus();}
 document.querySelectorAll('.edit-provider').forEach(button=>button.onclick=()=>openProvider(providers.find(item=>item.id===button.dataset.id)));
@@ -105,7 +112,10 @@ providerForm.onsubmit=async event=>{event.preventDefault();const nullableNumber=
 const submitProvider=providerForm.onsubmit;providerForm.onsubmit=async event=>{event.preventDefault();return window.inktimeRunAction(providerForm,()=>submitProvider(event));};
 document.getElementById('openai-models-check').onclick=async()=>{
 if(!fields.id.value){window.inktimeSetStatus('#openai-models-status','請先儲存 OpenAI Provider 與 Key，再查驗帳戶模型。','error');return;}
-const response=await window.inktimeFetch(`/api/v1/providers/${fields.id.value}/models`),data=await window.inktimeDecodeJson(response);
+clearProviderLookup();
+const generation=lookupGeneration,providerId=fields.id.value;
+const response=await window.inktimeFetch(`/api/v1/providers/${encodeURIComponent(providerId)}/models`),data=await window.inktimeDecodeJson(response);
+if(generation!==lookupGeneration||fields.id.value!==providerId)return;
 if(!response.ok){window.inktimeSetStatus('#openai-models-status',data.message||'模型查驗失敗','error');return;}
 const available=data.models.filter(item=>item.available),list=document.getElementById('provider-model-suggestions');list.replaceChildren();
 for(const model of available){const option=document.createElement('option');option.value=model.id;list.appendChild(option);}

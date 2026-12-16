@@ -12,7 +12,7 @@ from uuid import uuid4
 from PIL import Image, ImageDraw
 
 from inktime.app.core.ai_trace_payloads import bounded_text
-from inktime.app.domain.analysis import REPAIR_TOKEN_CAP
+from inktime.app.domain.analysis.plan import repair_output_token_cap
 from inktime.app.domain.analysis.json_repair import (
     assert_semantic_repair_integrity,
     repair_source_object,
@@ -363,8 +363,8 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
             except AnalysisValidationError:
                 pass
         if not schema_valid and level == 3:
-            repair_source = repair_source_object(response.content)
             try:
+                repair_source = repair_source_object(response.content)
                 semantic_snapshot = semantic_repair_snapshot(repair_source)
             except AnalysisValidationError:
                 semantic_snapshot = None
@@ -402,7 +402,7 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
                     validation_error="synthetic contract schema validation failed",
                     immutable_semantic_values=semantic_snapshot,
                     model=model,
-                    max_tokens=REPAIR_TOKEN_CAP,
+                    max_tokens=repair_output_token_cap(getattr(budgets, "settings", None)),
                     stage="single",
                     provider_request_context_id=provider_request_context_id,
                 )

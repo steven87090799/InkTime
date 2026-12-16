@@ -1860,17 +1860,18 @@ class PhotoRepository:
         return [photo_id for photo_id in requested if photo_id in allowed][: max(1, limit)]
 
     def eligible_photo_batches(
-        self, *, group_by: str, limit: int, include_all_active: bool = False
+        self, *, group_by: str, limit: int, include_all_active: bool = False, identities=None, skipped=None
     ) -> list[tuple[str, list[str]]]:
         """完整照片庫模式以年份或第一層資料夾拆成可暫停／續跑的既有工作。"""
         where = "p.lifecycle_status='active' AND COALESCE(p.never_upload,0)=0"
         if not include_all_active:
             where += " AND p.eligible=1 AND p.exclusion_status IN ('eligible','manually_restored')"
-        remaining = max(1, min(int(limit), 100_000))
+        remaining = max(0, min(int(limit), 100_000))
         with self.database.session() as connection:
             rows = connection.execute(
                 f"""
-                SELECT p.id,p.relative_path,p.captured_at,p.created_at FROM photos p WHERE {where}
+                SELECT p.id,p.relative_path,p.captured_at,p.created_at,p.sha256,p.exif_json,p.screenshot_likelihood
+                FROM photos p WHERE {where}
                 ORDER BY EXISTS (
                     SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id
                     AND a.schema_version IN (4,5,6) AND a.score_kind='semantic'
@@ -1881,10 +1882,21 @@ class PhotoRepository:
                 (remaining,),
             ).fetchall()
         groups: dict[str, list[str]] = {}
+        seen = set()
         for row in rows:
+            if identities is not None:
+                sha = row["sha256"]
+                reason = ("missing_identity" if not sha else "screenshot" if is_confirmed_screenshot(row)
+                          else "duplicate" if sha in seen else None)
+                if reason:
+                    if skipped is not None:
+                        skipped[reason] = skipped.get(reason, 0) + 1
+                    continue
+                seen.add(sha)
+                identities[row["id"]] = sha
             path = str(row["relative_path"] or "")
             key = (
-                path.split("/", 1)[0] or "根目錄"
+                ("資料夾／" + path.split("/", 1)[0] if "/" in path else "根目錄")
                 if group_by == "folder"
                 else str(row["captured_at"] or row["created_at"] or "未知")[:4]
             )
@@ -1905,6 +1917,25 @@ class PhotoRepository:
 
     def is_top_candidate(self, photo_id: str, limit: int) -> bool:
         return photo_id in set(self.eligible_photo_ids(limit=max(1, min(int(limit), 10_000))))
+
+    @staticmethod
+    def available_slots(connection, periods, daily_limit, monthly_limit, *, photo_id=None):
+        remaining = []
+        for period, limit in (("day", daily_limit), ("month", monthly_limit)):
+            if limit <= 0:
+                continue
+            count = connection.execute(
+                """SELECT COUNT(*) FROM (
+                     SELECT photo_id FROM api_usage WHERE provider<>'local'
+                       AND started_at>=? AND started_at<? AND photo_id IS NOT NULL
+                     UNION SELECT photo_id FROM budget_reservations WHERE state='active'
+                       AND photo_id IS NOT NULL AND created_at>=? AND created_at<?
+                   ) WHERE photo_id IS NOT ?""",
+                (periods[period + "_start"], periods[period + "_end"],
+                 periods[period + "_start"], periods[period + "_end"], photo_id),
+            ).fetchone()[0]
+            remaining.append(max(0, limit - count))
+        return min(remaining, default=100_000)
 
     def ai_limit_reached(self, *, daily_limit: int, monthly_limit: int, periods: dict[str, str] | None = None) -> bool:
         if periods is None:
@@ -1966,6 +1997,29 @@ class PhotoRepository:
             except (TypeError, ValueError, KeyError):
                 continue
         return None
+
+    def batch_cache_page(self, keys, *, provider, model_name, prompt_version, schema_version):
+        requested = [[sha, _effective_cache_version(prompt_version, fp), fp] for sha, fp in keys]
+        if not requested:
+            return {}
+        with self.database.session() as connection:
+            rows = connection.execute(
+                """SELECT c.* FROM json_each(?) k JOIN ai_analysis_cache c
+                   ON c.content_sha256=json_extract(k.value,'$[0]')
+                   AND c.prompt_version=json_extract(k.value,'$[1]')
+                   AND c.vision_request_fingerprint=json_extract(k.value,'$[2]')
+                   WHERE c.provider=? AND c.model_name=? AND c.schema_version=? AND c.schema_kind='full'""",
+                (json.dumps(requested), provider, model_name, schema_version),
+            ).fetchall()
+        result = {}
+        for row in rows:
+            try:
+                result[(row["content_sha256"], row["vision_request_fingerprint"])] = {
+                    "raw_json": row["raw_json"], "result": json.loads(row["result_json"]),
+                }
+            except (ValueError, TypeError):
+                continue
+        return result
 
     def get_ai_cache(
         self,

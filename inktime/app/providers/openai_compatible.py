@@ -914,6 +914,13 @@ class OpenAICompatibleProvider(VisionProvider):
                     error = body.get("error") if isinstance(body.get("error"), dict) else body
                     if isinstance(error, dict):
                         provider_error_code = str(error.get("code") or error.get("type") or "") or None
+                        refusals = {400: {"invalid_request_error", "invalid_request"},
+                                    401: {"invalid_api_key", "authentication_error"},
+                                    429: {"rate_limit_exceeded", "insufficient_quota"}}
+                        if (str(provider_error_code) in refusals.get(status, set())
+                                and isinstance(body.get("error"), dict)
+                                and not any(k in body or k in error for k in ("usage", "choices", "cost", "output"))):
+                            response_info["pre_execution_refusal"] = True
                         if provider_error_code:
                             provider_error_code = bounded_text(
                                 self._redact(provider_error_code), maximum_bytes=120

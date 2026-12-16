@@ -1537,7 +1537,7 @@ class SettingsRepository:
 
     def ensure_defaults(self) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with self.database.session() as connection:
+        with self.database.transaction(operation="settings_defaults") as connection:
             # Determine upgrade intent before inserting the new key.  A fresh
             # database starts seasonal; an existing installation keeps the
             # old ai_mode policy through the compatibility adapter.

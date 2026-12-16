@@ -19,7 +19,7 @@
     <label>最長執行時間（秒）<input name="timeout_seconds" type="number" min="30" max="86400" value="{{ task.timeout_seconds }}" required></label>
     <label>失敗重試次數<input name="retry_count" type="number" min="0" max="10" value="{{ task.retry_count }}" required></label>
     <label>重試間隔（秒）<input name="retry_interval_seconds" type="number" min="30" max="86400" value="{{ task.retry_interval_seconds }}" required></label>
-    <label class="setting-full-width">此工作專屬設定（JSON）<textarea name="config" rows="10">{{ task.config|tojson(indent=2) }}</textarea><small>包含掃描批次／Missing 安全比例、NAS 高負載延後、換圖提前分鐘／顯示時間／裝置／候選年份／退回策略、AI 入口模式，以及快取容量與保留天數。</small></label>
+    <label class="setting-full-width">此工作專屬設定（JSON）<textarea name="config" rows="10">{{ task.config|tojson(indent=2) }}</textarea><small>掃描 check_missing 關閉時不標示遺失。AI 以頂層 Cron 和時窗為準，fixed_times 與 night_window 僅供讀取。new_photo_delay_minutes 自照片入庫時計算。包含掃描批次／Missing 安全比例、NAS 高負載延後、換圖提前分鐘／顯示時間／裝置／候選年份／退回策略、AI 入口模式，以及快取容量與保留天數。</small></label>
     <div><button class="primary">儲存此排程</button> <button type="button" class="secondary run-now">立即建立背景工作</button>{% if task.key == 'display_prepare' %} <button type="button" class="secondary preview-playlist">預覽實際 Playlist</button>{% endif %} <span class="test-status" aria-live="polite"></span></div>
   </form>{% endif %}
 </section>

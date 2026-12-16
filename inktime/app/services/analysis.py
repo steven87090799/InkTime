@@ -48,6 +48,7 @@ from inktime.app.domain.photos.quality_policy import (
     is_confirmed_screenshot,
     local_candidate_score,
 )
+from inktime.app.providers.base import compatible_rejection_confirmed
 from inktime.app.providers.base import ProviderResponse, Usage, VisionAttemptState, VisionProvider, request_definitely_not_sent
 from inktime.app.providers.base import assert_complete_response, provider_process_timeout, openai_request_rejected
 from inktime.app.repositories.photos import PhotoRepository
@@ -59,7 +60,7 @@ from inktime.app.repositories.billable_operations import (
     UnreconciledOperationError,
     paid_operation_lock_name,
 )
-from inktime.app.repositories.model_evidence import ModelReceiptReadError, read_saved_photo_response
+from inktime.app.repositories.model_evidence import ModelReceiptReadError, read_saved_transport, validate_saved_transport
 from inktime.app.services.budgets import BudgetService
 from inktime.app.services.usage_tracking import record_failed_unknown_usage
 from inktime.app.services.usage_periods import usage_periods
@@ -213,21 +214,8 @@ class PhotoAnalysisService:
             "daily_photo_limit": int(settings.get("analysis.ai_daily_photo_limit", 0)),
             "monthly_photo_limit": int(settings.get("analysis.ai_monthly_photo_limit", 0)),
         }
-        analysis_model_value = settings.get("model.analysis_model", None)
-        legacy_model_value = settings.get("model.high_model", None)
-        # Existing installations may have a customized legacy high model.  A
-        # newly inserted canonical default must not silently discard it; once
-        # the new key is explicitly customized, it becomes authoritative.
-        legacy_is_authoritative = (
-            callable(getattr(settings, "is_explicit", None))
-            and not settings.is_explicit("model.analysis_model")
-            and settings.is_explicit("model.high_model")
-        )
-        analysis_model = str(
-            (legacy_model_value if legacy_is_authoritative else analysis_model_value)
-            or legacy_model_value
-            or settings.get("model.low_model", "high-quality-vision")
-        )
+        from inktime.app.domain.analysis.plan import effective_analysis_model
+        analysis_model = effective_analysis_model(settings)
         effort = "none"
         # Only new Responses routes expose an independent effort. Historical
         # route/plan shapes and the OpenRouter scoring contract remain stable.
@@ -775,11 +763,9 @@ class PhotoAnalysisService:
         if saved is None:
             return None
         try:
-            receipt = read_saved_photo_response(saved)
+            context, request, plan, plan_json, response = read_saved_transport(saved)
         except ModelReceiptReadError as exc:
             raise UnreconciledOperationError("無法核對已保存的模型請求，禁止自動重送") from exc
-        context, request, response, result = receipt.context, receipt.request, receipt.response, receipt.result
-        plan = receipt.plan
         operation_id = str(saved["id"])
         provider_name = str(context.get("provider") or "stored-provider")
         stored_provider_id = context.get("provider_id") or saved["reserved_provider_id"]
@@ -809,6 +795,7 @@ class PhotoAnalysisService:
                     and pricing_provider.estimate_cost(response.served_model or model, response.usage) is not None)
             ):
                 self.budgets.release("vision:" + operation_id)
+        result = validate_saved_transport(context, request, plan, plan_json, response).result
         with self.photos.database.transaction(operation="analysis_recover_paid") as connection:
             result = self._save_result(
                 photo_id=photo_id, job_id=job_id, stage="single", provider=provider_id, model=model,
@@ -817,7 +804,7 @@ class PhotoAnalysisService:
                 schema_kind="full", score_kind=SEMANTIC_SCORE_KIND,
                 prompt_version=str(context.get("prompt_version") or plan.get("prompt_version") or PROMPT_VERSION),
                 analysis_fingerprint=context.get("analysis_fingerprint") or (stored_analysis_fingerprint(plan) if plan else None),
-                analysis_spec_json=receipt.plan_json,
+                analysis_spec_json=plan_json,
                 vision_request_fingerprint=saved["request_fingerprint"],
                 vision_input_spec_json=context.get("vision_input_spec_json"),
                 analysis_source="recovered", connection=connection,
@@ -848,6 +835,7 @@ class PhotoAnalysisService:
         _excluded_providers: set[str] | None = None,
         _trace_id: str | None = None,
     ) -> tuple[dict, str, float, bool, str, str, str, str, Usage, int, str | None]:
+        plan_model = model
         selected_channel = None
         selected_provider = provider
         # Enumerate Frozen Route identities before consulting network state.
@@ -1131,7 +1119,7 @@ class PhotoAnalysisService:
                 return self._model_call(
                     provider=provider,
                     image_factory=image_factory,
-                    model=model,
+                    model=plan_model,
                     detail=detail,
                     stage=stage,
                     job_id=job_id,
@@ -1377,7 +1365,7 @@ class PhotoAnalysisService:
             )
             raise
         except Exception as error:
-            if openai_request_rejected(actual_call_provider, error):
+            if (openai_request_rejected(actual_call_provider, error) or compatible_rejection_confirmed(actual_call_provider, error)):
                 operations.finish_rejected(operation_id, error)
                 if self.budgets:
                     self.budgets.release("vision:" + operation_id)
@@ -1445,11 +1433,11 @@ class PhotoAnalysisService:
             )
             raise
         total_cost, vision_usage_id = self._record(
-            provider, model, job_id, photo_id, stage, response, started_at, started_perf,
+            actual_call_provider, model, job_id, photo_id, stage, response, started_at, started_perf,
             operation_id=operation_id,
         )
         if self.budgets and (response.usage.provider_reported_cost is not None or
-                             (response.usage.tokens_reported and provider.estimate_cost(str(response.served_model or model), response.usage) is not None)):
+                             (response.usage.tokens_reported and actual_call_provider.estimate_cost(str(response.served_model or model), response.usage) is not None)):
             self.budgets.release("vision:" + operation_id)
         self._trace_write(
             "update_run_progress",

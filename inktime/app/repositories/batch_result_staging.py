@@ -64,19 +64,23 @@ class BatchResultStore(MutableMapping):
 
     def has_complete_file(self, source_file: str, *, legacy_checkpoint: bool) -> bool:
         with self._session() as connection:
-            proof = connection.execute(
-                "SELECT line_count FROM batch_result_files WHERE batch_id=? AND source_file=?",
-                (self.batch_id, source_file),
-            ).fetchone()
-            if proof is None and not legacy_checkpoint:
-                return False
-            count, first, last = connection.execute(
-                """SELECT COUNT(*),MIN(o.line_number),MAX(o.line_number)
-                   FROM batch_result_occurrences o
-                   JOIN batch_result_raw r ON r.batch_id=o.batch_id AND r.line_sha256=o.line_sha256
-                   WHERE o.batch_id=? AND o.source_file=?""",
-                (self.batch_id, source_file),
-            ).fetchone()
+            return self.file_is_complete(connection, self.batch_id, source_file, legacy_checkpoint)
+
+    @staticmethod
+    def file_is_complete(connection, batch_id, source_file, legacy_checkpoint=False):
+        proof = connection.execute(
+            "SELECT line_count FROM batch_result_files WHERE batch_id=? AND source_file=?",
+            (batch_id, source_file),
+        ).fetchone()
+        if proof is None and not legacy_checkpoint:
+            return False
+        count, first, last = connection.execute(
+            """SELECT COUNT(*),MIN(o.line_number),MAX(o.line_number)
+               FROM batch_result_occurrences o
+               JOIN batch_result_raw r ON r.batch_id=o.batch_id AND r.line_sha256=o.line_sha256
+               WHERE o.batch_id=? AND o.source_file=?""",
+            (batch_id, source_file),
+        ).fetchone()
         if proof is not None and int(proof[0]) != count:
             return False
         if count == 0:

@@ -2,7 +2,9 @@
 set -euo pipefail
 
 repository_root=$(git rev-parse --show-toplevel)
-ci_root="${repository_root}/.ci-nas"
+ci_root=$(mktemp -d "${repository_root}/.ci-nas.XXXXXXXX")
+export COMPOSE_PROJECT_NAME="inktime-ci-$(basename "$ci_root" | tr '[:upper:].' '[:lower:]-')"
+started=0
 data_path="${ci_root}/data"
 photo_path="${ci_root}/photos"
 env_file="${ci_root}/nas.env"
@@ -23,10 +25,10 @@ compose() (
 )
 
 cleanup() {
-  if [ -f "$env_file" ]; then
-    compose v1.0.0-ci-b down --remove-orphans || true
+  if [ "$started" -eq 1 ] && [ -f "$env_file" ]; then
+    compose v1.0.0-ci-b down || true
   fi
-  if [[ "$ci_root" == "${repository_root}/.ci-nas" ]]; then
+  if [[ "$ci_root" == "${repository_root}/.ci-nas."???????? && ! -L "$ci_root" ]]; then
     sudo rm -rf -- "$ci_root"
   fi
 }
@@ -89,7 +91,7 @@ export INKTIME_IMAGE_REPOSITORY=localhost:5000/ambient-wrong
 export INKTIME_IMAGE_TAG=latest
 
 run_updater() {
-  sudo env \
+  sudo env COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME" \
     INKTIME_DATA_PATH="$INKTIME_DATA_PATH" \
     INKTIME_PHOTO_PATH="$INKTIME_PHOTO_PATH" \
     INKTIME_IMAGE_REPOSITORY="$INKTIME_IMAGE_REPOSITORY" \
@@ -97,6 +99,7 @@ run_updater() {
     "$updater" "$@"
 }
 
+started=1
 run_updater --initialize v1.0.0-ci-a "$env_file"
 
 assert_runtime_contract() {
@@ -305,7 +308,7 @@ else
 fi
 SH
 chmod 755 "${race_bin}/docker"
-sudo env PATH="${race_bin}:${PATH}" NAS_REAL_DOCKER="$(command -v docker)" \
+sudo env COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME" PATH="${race_bin}:${PATH}" NAS_REAL_DOCKER="$(command -v docker)" \
   NAS_RACE_TARGET="${registry}:v1.0.0-ci-b" NAS_RACE_REPLACEMENT="${registry}:v1.0.0-ci-contract-mismatch" \
   NAS_RACE_MARKER="${ci_root}/race-triggered" \
   INKTIME_DATA_PATH="$INKTIME_DATA_PATH" INKTIME_PHOTO_PATH="$INKTIME_PHOTO_PATH" \

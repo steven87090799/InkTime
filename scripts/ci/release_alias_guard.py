@@ -15,17 +15,20 @@ def stable_version(value: str) -> tuple[int, int, int]:
 
 
 def _versions(value) -> list[str]:
+    if not isinstance(value, dict):
+        raise ValueError("latest 缺少平台資料")
     versions = []
-    if isinstance(value, dict):
-        config = value.get("config", value.get("Config", {}))
-        labels = config.get("Labels", {}) if isinstance(config, dict) else {}
-        if isinstance(labels, dict) and "org.opencontainers.image.version" in labels:
-            versions.append(str(labels["org.opencontainers.image.version"]))
-        for child in value.values():
-            versions.extend(_versions(child))
-    elif isinstance(value, list):
-        for child in value:
-            versions.extend(_versions(child))
+    for platform in ("linux/amd64", "linux/arm64"):
+        image = value.get(platform)
+        if not isinstance(image, dict):
+            raise ValueError(f"latest 缺少 {platform}")
+        if image.get("architecture", platform.split("/")[1]) != platform.split("/")[1] or image.get("os", "linux") != "linux":
+            raise ValueError(f"latest 架構不符 {platform}")
+        config = image.get("config", image.get("Config"))
+        labels = config.get("Labels") if isinstance(config, dict) else None
+        if not isinstance(labels, dict) or not labels.get("org.opencontainers.image.version"):
+            raise ValueError(f"latest 缺少 {platform} 版本")
+        versions.append(str(labels["org.opencontainers.image.version"]))
     return versions
 
 
@@ -43,11 +46,19 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--current-image-json", type=Path)
+    parser.add_argument("--current-digest")
+    parser.add_argument("--candidate-digest")
     args = parser.parse_args()
     current = json.loads(args.current_image_json.read_text(encoding="utf-8")) if args.current_image_json else None
     if args.current_image_json and current is None:
         raise ValueError("latest image inspect 沒有可驗證的版本資訊")
-    print("publish_latest=" + str(can_promote_latest(args.candidate, current)).lower())
+    promote = can_promote_latest(args.candidate, current)
+    same = current is not None and stable_version(_versions(current)[0]) == stable_version(args.candidate)
+    if same and (not re.fullmatch(r"sha256:[a-f0-9]{64}", args.current_digest or "")
+                 or args.candidate_digest != args.current_digest):
+        raise ValueError("相同版本的 latest 與正式映像摘要不符")
+    print("publish_latest=" + str(promote).lower())
+    print("latest_release=" + str(promote or same).lower())
     return 0
 
 

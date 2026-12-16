@@ -108,21 +108,20 @@ class SchedulerRunner:
     def _run_observability(self, observability, monotonic_now: float) -> None:
         """Run observability work only when its own deadline is due."""
 
-        if monotonic_now - self.last_observability_heartbeat_at >= OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS:
-            self._safe_step(
-                "observability_heartbeat",
-                lambda: observability.heartbeat("scheduler"),
-            )
-            self.last_observability_heartbeat_at = monotonic_now
-        if monotonic_now - self.last_observability_tick_at >= OBSERVABILITY_TICK_INTERVAL_SECONDS:
-            self._safe_step(
-                "observability_tick",
-                lambda: observability.tick(include_platform=False, include_cleanup=False),
-            )
-            self.last_observability_tick_at = monotonic_now
-        if monotonic_now - self.last_observability_platform_at >= OBSERVABILITY_PLATFORM_INTERVAL_SECONDS:
-            self._safe_step("observability_platform", observability.platform_tick)
-            self.last_observability_platform_at = monotonic_now
+        for name, interval, action in (
+            ("heartbeat", OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS, lambda: observability.heartbeat("scheduler")),
+            ("tick", OBSERVABILITY_TICK_INTERVAL_SECONDS, lambda: observability.tick(include_platform=False, include_cleanup=False)),
+            ("platform", OBSERVABILITY_PLATFORM_INTERVAL_SECONDS, lambda: observability.platform_tick()),
+        ):
+            key = f"last_observability_{name}_at"
+            retry = f"_observability_{name}_retry"
+            if monotonic_now - getattr(self, key) < interval or monotonic_now < getattr(self, retry, 0):
+                continue
+            if self._safe_step(f"observability_{name}", action):
+                setattr(self, key, monotonic_now)
+                setattr(self, retry, 0)
+            else:
+                setattr(self, retry, monotonic_now + min(interval, 30 if name == "platform" else 5))
 
     def request_stop(self, *_args) -> None:
         self.stop.set()
@@ -185,7 +184,10 @@ class SchedulerRunner:
         schedule_repository = self.app.extensions["inktime_schedule_repository"]
         job_repository = self.app.extensions["inktime_job_repository"]
         for task in schedule_repository.due(now):
-            active_job = job_repository.active_dedupe_job(f"scheduled:{task['key']}")
+            key = f"scheduled:{task['key']}"
+            if task["kind"] == "analysis":
+                key += ":" + str(task.get("retry_occurrence_at") or task["next_run"])
+            active_job = job_repository.active_dedupe_job(key)
             if active_job is not None:
                 if str(active_job["status"]) == "pending":
                     try:
@@ -752,7 +754,7 @@ class SchedulerRunner:
         if is_scheduled:
             common.update(
                 scheduled_task=task["key"],
-                scheduled_occurrence_at=str(task["next_run"]),
+                scheduled_occurrence_at=str(task.get("retry_occurrence_at") or task["next_run"]),
             )
         if task["kind"] == "scan":
             root_path = str(
@@ -773,6 +775,7 @@ class SchedulerRunner:
                     "build_thumbnails": bool(config.get("build_thumbnails", True)),
                     "trigger_source": trigger_source,
                     "disk_batch_size": int(config.get("batch_size", 500)),
+                    "check_missing": bool(config.get("check_missing", True)),
                     "missing_threshold_percent": float(config.get("missing_safe_percent", 10)),
                 },
             )
@@ -821,7 +824,10 @@ class SchedulerRunner:
                 created_by="system",
                 budget_limit=None,
                 priority=3,
-                dedupe_key=f"{dedupe_key}:{task['next_run']}" if is_scheduled else None,
+                dedupe_key=f"{dedupe_key}:{common['scheduled_occurrence_at']}" if is_scheduled else None,
+                created_before=(now.astimezone(timezone.utc) - timedelta(
+                    minutes=int(config.get("new_photo_delay_minutes", 0)),
+                )).isoformat(),
             )
         else:
             job_id = repository.create_maintenance(

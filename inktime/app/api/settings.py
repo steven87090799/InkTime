@@ -687,7 +687,8 @@ def save_provider():
             model = validate_model_id(kind, payload.get("model"), base_url=payload["base_url"])
             payload["model"] = model or None
         payload["enabled"] = json_bool(payload, "enabled", default=True, error_prefix="SET-003")
-        payload["supports_vision"] = json_bool(payload, "supports_vision", default=True, error_prefix="SET-003")
+        if "supports_vision" in payload:
+            payload["supports_vision"] = json_bool(payload, "supports_vision", error_prefix="SET-003")
         payload["supports_batch"] = json_bool(payload, "supports_batch", default=False, error_prefix="SET-003")
         payload["supports_json_schema"] = json_bool(
             payload, "supports_json_schema", default=True, error_prefix="SET-003"
@@ -720,6 +721,10 @@ def save_provider():
     except JsonScalarError as exc:
         abort(400, description=str(exc))
     try:
+        from inktime.app.domain.analysis.plan import request_token_reserve
+        minimum_tokens = request_token_reserve(current_app.extensions["inktime_settings_repository"])
+        if payload["token_limit_tpm"] and payload["token_limit_tpm"] < minimum_tokens:
+            raise ValueError(f"TPM 至少需要 {minimum_tokens} 才能容納一次請求")
         provider_id = current_app.extensions["inktime_provider_repository"].save(payload, g.user["id"])
     except (ValueError, KeyError) as exc:
         abort(409 if str(exc).startswith("CONFIG_CONFLICT") else 400, description=f"SET-003 {exc}")

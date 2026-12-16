@@ -613,14 +613,8 @@ def paid_operations_page():
     page = request.args.get("page", 1, type=int)
     if page < 1 or page > 100000:
         abort(400, description="page 超出範圍")
-    with database.session() as connection:
-        rows = connection.execute(
-            "SELECT o.id,o.content_sha256,o.state,o.created_at,o.response_json,o.resolution_note,"
-            "u.provider,u.model,u.request_id,COALESCE(u.actual_cost,u.estimated_cost) AS cost "
-            "FROM billable_operations o LEFT JOIN api_usage u ON u.operation_id=o.id "
-            "WHERE o.state IN ('started','response') ORDER BY o.created_at DESC,o.id DESC LIMIT 101 OFFSET ?",
-            ((page - 1) * 100,),
-        ).fetchall()
+    from inktime.app.repositories.billable_operations import BillableOperationRepository
+    rows, total = BillableOperationRepository(database).pending_page(page=page)
     with database.session() as connection:
         legacy_evidence = [dict(row) for row in connection.execute(
             "SELECT * FROM legacy_paid_evidence ORDER BY created_at DESC,id DESC LIMIT 101 OFFSET ?", ((page-1)*100,),
@@ -640,14 +634,10 @@ def paid_operations_page():
         item["legacy_usage_id"] = context.get("legacy_usage_id")
         item["provider"] = item["provider"] or context.get("provider") or "舊操作，請參考 AI Trace"
         item["model"] = item["model"] or context.get("model") or "未知"
-        if item["response_json"]:
-            saved = json.loads(item["response_json"])
-            item["request_id"] = item["request_id"] or saved.get("request_id")
-            if item["cost"] is None:
-                item["cost"] = (saved.get("usage") or {}).get("provider_reported_cost")
+        item["request_id"] = item["request_id"] or context.get("transport_request_id")
         operations.append(item)
     return render_template("paid_operations.html", operations=operations, legacy_evidence=legacy_evidence[:100],
-                           page=page, has_more=len(rows)>100 or len(legacy_evidence)>100,
+                           page=page, has_more=page*100 < total or len(legacy_evidence)>100,
                            restore_guard=database.path.with_suffix(database.path.suffix + ".paid-reconciliation-required").exists())
 
 

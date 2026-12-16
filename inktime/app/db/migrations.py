@@ -2835,6 +2835,29 @@ MIGRATIONS = (
         "停用 Shadow 尚未支援的預覽產出",
         ("UPDATE shadow_config SET generate_preview=0 WHERE generate_preview<>0",),
     ),
+    Migration(
+        84,
+        "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
+        (
+            "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
+            "CREATE INDEX idx_api_usage_started_julian ON api_usage(julianday(started_at))",
+            """UPDATE api_usage AS u SET provider_id=r.provider_id
+               FROM billable_operations o JOIN budget_reservations r ON r.id='vision:'||o.id
+               JOIN providers p ON p.id=r.provider_id
+               WHERE u.operation_id=o.id AND u.provider_id IS NULL AND r.provider_kind='openai'
+                 AND (p.kind='openai' OR p.base_url LIKE 'https://api.openai.com/%')
+                 AND u.photo_id=r.photo_id AND u.job_id=r.job_id
+                 AND json_extract(CASE WHEN json_valid(o.resolution_note) THEN o.resolution_note END,
+                                  '$.provider_id')=r.provider_id
+                 AND NOT EXISTS(SELECT 1 FROM openai_budget_receipts WHERE usage_id=u.id)""",
+            """CREATE VIEW openai_usage_pending_review AS
+               SELECT u.id AS usage_id, u.operation_id, u.started_at, r.provider_id AS reserved_provider_id
+               FROM api_usage u LEFT JOIN budget_reservations r ON r.id='vision:'||u.operation_id
+               WHERE u.provider_id IS NULL AND u.operation_id IS NOT NULL
+                 AND (r.provider_kind IS NULL OR r.provider_kind='openai')
+                 AND NOT EXISTS(SELECT 1 FROM openai_budget_receipts WHERE usage_id=u.id)""",
+        ),
+    ),
 )
 
 
@@ -3328,7 +3351,7 @@ def _apply_migration_64_contracts(connection: sqlite3.Connection) -> None:
         connection.execute(f"ALTER TABLE {quote(temporary)} RENAME TO {quote(table)}")  # noqa: S608
     for row in indexes:
         connection.execute(str(row[0]))
-    for row in objects:
+    for row in sorted(objects, key=lambda row: row["type"] != "view"):
         connection.execute(str(row["sql"]))
     connection.execute(
         "CREATE UNIQUE INDEX idx_queue_active_device_release_unique ON device_content_queue_items(device_id,release_id) "
@@ -3378,7 +3401,7 @@ def _apply_migration_66_contracts(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE devices_contract_v66 RENAME TO devices")
     for item in indexes:
         connection.execute(str(item[0]))
-    for item in objects:
+    for item in sorted(objects, key=lambda item: item["type"] != "view"):
         connection.execute(str(item["sql"]))
 
 
@@ -3553,38 +3576,14 @@ def _assert_no_unfinished_migration(database: Database) -> None:
         raise MigrationError(
             f"MIGRATION-002 無法安全復原{context}；SQLite recovery transaction 失敗"
         ) from exc
-    recovery = str(unfinished["backup_path"] or "最近一次 pre-migration SQLite 備份")
+    if not unfinished["backup_path"]:
+        raise MigrationError("MIGRATION-002 未完成的遷移沒有已記錄的備份。請停止寫入，保留資料庫並核對結構與歷史。")
+    recovery = str(unfinished["backup_path"])
     raise MigrationError(
         "MIGRATION-002 偵測到未完成 Migration "
         f"{unfinished['schema_version']}（{unfinished['migration_name']}）；平台已停止啟動，"
         f"不得繼續寫入。請停止所有 InkTime 程序後由 {recovery} 還原。"
     )
-
-
-def _start_history(
-    database: Database,
-    migration: Migration,
-    backup_path: Path | None,
-    *,
-    started_at: str,
-) -> int | None:
-    with database.session() as connection:
-        if not _table_exists(connection, "migration_history"):
-            return None
-        cursor = connection.execute(
-            """
-            INSERT INTO migration_history(
-                schema_version,migration_name,migration_started_at,migration_status,backup_path
-            ) VALUES (?,?,?,'running',?)
-            """,
-            (
-                migration.version,
-                migration.name,
-                started_at,
-                str(backup_path) if backup_path else None,
-            ),
-        )
-        return int(cursor.lastrowid) if cursor.lastrowid is not None else None
 
 
 def _finish_history(
@@ -3728,7 +3727,9 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
                     "migration_name": migration.name,
                 },
             )
-            history_id = _start_history(database, migration, backup_path, started_at=started_at)
+            # The completed history row commits with the DDL. A process exit
+            # before commit leaves neither a running row nor a schema change.
+            history_id = None
             history_completed_in_transaction = False
             try:
                 with database.transaction(operation="schema_migration", schema_rebuild=migration.version in {64, 66, 70}) as connection:

@@ -13,7 +13,7 @@
 <section class="metrics">
   <article><span>目前版本</span><strong>{{ current_profile.name }}</strong></article>
   <article><span>版本數</span><strong>{{ versions|length }}</strong></article>
-  <article><span>啟用 Provider</span><strong>{{ provider_count }}</strong></article>
+  <article><span>可送圖 Provider</span><strong>{{ provider_count }}</strong></article>
   <article><span>已有評分照片</span><strong>{{ distribution.count }}</strong></article>
   <article><span>原始分中位數</span><strong>{{ distribution.median if distribution.median is not none else '—' }}</strong></article>
   <article><span>原始分範圍</span><strong>{{ distribution.spread if distribution.spread is not none else '—' }}</strong></article>

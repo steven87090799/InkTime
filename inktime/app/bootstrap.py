@@ -294,6 +294,7 @@ def _build_service_graph(
         database,
         config.data_dir,
         config.cache_dir / "thumbnails",
+        backup_dir=config.backup_dir, release_dir=config.release_dir,
         settings_repository=settings_repository,
     )
     notification_service = DeviceNotificationService(database, settings_repository, secret_store)

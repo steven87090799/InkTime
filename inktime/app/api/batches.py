@@ -57,7 +57,11 @@ def _parameters(payload: dict) -> dict:
         {"scope", "sample_count", "photo_ids", "budget_limit", "privacy_acknowledged"},
         error_prefix="BATCH-API-001",
     )
-    scope = payload.get("scope", "sample")
+    ids = _photo_ids(payload)
+    scope = payload.get("scope", "manual_selection" if "photo_ids" in payload else "sample")
+    if ("photo_ids" in payload and (scope != "manual_selection" or not ids)
+            or scope == "manual_selection" and not ids):
+        raise ValueError("photo_ids 必須搭配手動選取且不可空白")
     if type(scope) is not str or scope not in {
         "sample",
         "all_eligible_missing_analysis",
@@ -85,7 +89,7 @@ def _parameters(payload: dict) -> dict:
     return {
         "scope": scope,
         "sample_count": sample_count,
-        "photo_ids": _photo_ids(payload),
+        "photo_ids": ids,
         "budget_limit": budget_limit,
         **consent,
     }

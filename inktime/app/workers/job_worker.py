@@ -436,14 +436,17 @@ class BoundedJobWorker:
                     break
 
                 budget = job["budget_limit"]
-                if budget is not None and float(budget) > 0 and float(job["spent"]) >= float(budget):
+                at_limit = budget is not None and float(budget) > 0 and float(job["spent"]) >= float(budget)
+                if at_limit and not futures:
+                    if self._finalize_if_done(job_id):
+                        break
                     self.repository.transition(
                         job_id, {"running", "retrying"}, "budget_exceeded", "budget_exceeded"
                     )
                     break
 
                 if (
-                    not timeout_triggered
+                    not timeout_triggered and not at_limit
                     and not self.stop_event.is_set()
                     and job["status"] in {"running", "retrying"}
                     and len(futures) < dispatch_capacity

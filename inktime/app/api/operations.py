@@ -83,9 +83,11 @@ def _cache_cleanup_parameters(payload: dict) -> tuple[int, int]:
 
 def _current_analysis_retention_identity() -> tuple[tuple[str, ...], tuple[str, ...]]:
     settings = current_app.extensions["inktime_settings_repository"]
+    settings.invalidate_runtime_cache()
+    strategy = str(settings.get("analysis.strategy", "single"))
     plan = current_app.extensions["inktime_analysis_service"].build_plan(
-        strategy=str(settings.get("analysis.strategy", "single")),
-        provider_route=current_app.extensions["inktime_provider_service"].route_snapshot(),
+        strategy=strategy,
+        provider_route=[] if strategy == "local" else current_app.extensions["inktime_provider_service"].usable_route_snapshot(),
         scoring_profile_id=str(current_app.extensions["inktime_scoring_repository"].current()["id"]),
     )
     identity_plan = dict(plan)
@@ -647,6 +649,8 @@ def maintain_photo_analysis_retention():
             current_fingerprints=current_fingerprints,
             current_specs=current_specs,
         )
+        if _current_analysis_retention_identity() != (current_fingerprints, current_specs):
+            abort(409, description="RETENTION-002 設定已變更，請重新預覽")
         inventory["current_fingerprints"] = list(current_fingerprints)
         return inventory
     if str(payload.get("confirmation") or "") != PHOTO_ANALYSIS_RETENTION_CONFIRMATION:

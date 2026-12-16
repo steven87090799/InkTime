@@ -228,6 +228,7 @@ class PhotoScanner:
         disk_batch_size: int = 1_000,
         write_batch_size: int = 200,
         missing_threshold_ratio: float = 0.10,
+        check_missing: bool = True,
         cancel_requested: Callable[[], bool] | None = None,
         progress_callback: Callable[[dict], None] | None = None,
         progress_interval_items: int = 50,
@@ -612,7 +613,7 @@ class PhotoScanner:
             self.repository.record_scan_errors(scan_id, walk_errors)
         if cancel_requested():
             cancelled = True
-        if limit is not None or cancelled:
+        if limit is not None or cancelled or not check_missing:
             full_census = False
         scan = self.repository.finish_scan(
             scan_id,

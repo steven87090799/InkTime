@@ -35,6 +35,8 @@ class JobService:
         force_recompute: bool = False,
         analysis_spec: dict | None = None,
         request_fingerprint: str | None = None,
+        expected_hashes: dict | None = None,
+        created_before=None, library_root=None,
     ) -> str:
         if strategy not in self.STRATEGIES:
             raise ValueError("不支援的分析策略")
@@ -56,16 +58,18 @@ class JobService:
         if photo_ids is None:
             preview = self.repository.selection_preview(
                 analysis_fingerprint=analysis_fingerprint, selection_mode=selection_mode, limit=limit,
-                alternate_analysis_fingerprint=alternate,
+                alternate_analysis_fingerprint=alternate, created_before=created_before, library_root=library_root,
             )
             if not preview["limited_to"]:
                 raise NoEligibleCandidatesError("目前沒有符合條件的待分析照片")
             selected = self.repository.iter_pending_photo_ids(
                 analysis_fingerprint=analysis_fingerprint, selection_mode=selection_mode, limit=limit,
-                alternate_analysis_fingerprint=alternate,
+                alternate_analysis_fingerprint=alternate, created_before=created_before, library_root=library_root,
             )
         else:
-            selected = photo_ids
+            selected = list(dict.fromkeys(photo_ids))[:limit]
+            if not selected:
+                raise NoEligibleCandidatesError("沒有可排入的照片")
         return self.repository.create(
             name=name.strip() or "未命名分析工作",
             strategy=strategy,
@@ -80,6 +84,7 @@ class JobService:
             force_recompute=force_recompute,
             analysis_spec=analysis_spec,
             request_fingerprint=request_fingerprint,
+            expected_hashes=expected_hashes,
         )
 
     def start(self, job_id: str) -> None:
@@ -137,6 +142,8 @@ class JobService:
         dedupe_key = f"retry-current-route:{job_id}:{analysis_fingerprint}"
         existing = self.repository.get_by_dedupe_key(dedupe_key)
         if existing is not None:
+            if existing["status"] in {"cancelled", "completed", "completed_with_errors", "failed"}:
+                raise InvalidJobTransition(f"補救工作 {existing['id']} 已結束，未重新排入，請重新選片確認")
             return {
                 "id": str(existing["id"]),
                 "affected": len(photo_ids),

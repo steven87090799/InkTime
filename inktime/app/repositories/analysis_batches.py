@@ -8,6 +8,7 @@ import json
 from typing import Any, Iterable, List
 
 from inktime.app.db import Database
+from .batch_result_staging import BatchResultStore
 
 
 ACTIVE_BATCH_STATUSES = {
@@ -196,10 +197,10 @@ class AnalysisBatchRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def create_with_items(self, batch: dict[str, Any], items: Iterable[dict[str, Any]]) -> int:
+    def create_with_items(self, batch: dict[str, Any], items: Iterable[dict[str, Any]], *, connection=None) -> int:
         now = utc_now()
         item_rows = list(items)
-        with self.database.transaction() as connection:
+        with (self.database.transaction() if connection is None else nullcontext(connection)) as connection:
             connection.execute(
                 """
                 INSERT INTO analysis_batches(
@@ -829,7 +830,7 @@ class AnalysisBatchRepository:
                     reconciliation_error_code=NULL,reconciliation_error_message=NULL,phase_started_at=?,
                     side_effect_owner=NULL,side_effect_lease_until=NULL,side_effect_version=side_effect_version+1,
                     updated_at=?
-                WHERE id=? AND status='upload_unknown' AND remote_batch_id IS NULL
+                WHERE id=? AND status='upload_unknown' AND remote_batch_id IS NULL AND input_file_delete_unknown=0
                 """,
                 (input_file_id, input_file_bytes, now, now, batch_id),
             )
@@ -842,6 +843,18 @@ class AnalysisBatchRepository:
                     (now, batch_id),
                 )
         return bool(cursor.rowcount)
+
+    def claim_abandon_upload(self, batch_id, file_id, version):
+        # A crash after this point requires deletion reconciliation. Recovery
+        # must never bind an input which a prior process may have deleted.
+        with self.database.transaction() as connection:
+            return connection.execute(
+                """UPDATE analysis_batches SET input_file_id=?,input_file_delete_unknown=1,
+                       side_effect_version=side_effect_version+1,abandon_confirmed_at=?,updated_at=?
+                   WHERE id=? AND status='upload_unknown' AND remote_batch_id IS NULL
+                     AND side_effect_version=? AND (input_file_id IS NULL OR input_file_id=?)""",
+                (file_id, utc_now(), utc_now(), batch_id, version, file_id),
+            ).rowcount == 1
 
     def abandon_unknown_upload(self, batch_id: str, *, confirmed_deleted: bool) -> bool:
         if not confirmed_deleted:
@@ -856,7 +869,7 @@ class AnalysisBatchRepository:
             cursor = connection.execute(
                 """
                 UPDATE analysis_batches SET remote_status='abandoned',abandon_confirmed_at=?,
-                    input_file_deleted=1,updated_at=?
+                    input_file_deleted=1,input_file_delete_unknown=0,updated_at=?
                 WHERE id=? AND status='upload_unknown'
                 """,
                 (now, now, batch_id),
@@ -1215,6 +1228,42 @@ class AnalysisBatchRepository:
             if cursor.rowcount != 1:
                 raise KeyError(batch_id)
 
+    @staticmethod
+    def _can_clean(connection, row) -> bool:
+        if row is None or row["status"] not in TERMINAL_BATCH_STATUSES | {"cleanup_pending"}:
+            return False
+        if row["remote_status"] in {"submission_unknown", "upload_unknown"}:
+            return False
+        if row["status"] == "cleanup_pending":
+            if row["cleanup_final_action"] not in {"fail", "cancel", "complete", "abandon"}:
+                return False
+            if row["remote_batch_id"] and (
+                row["remote_status"] not in TERMINAL_BATCH_STATUSES
+                or connection.execute(
+                    "SELECT 1 FROM analysis_batch_items WHERE batch_id=? "
+                    "AND status IN ('pending','submitted','upload_unknown','submission_unknown') LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+            ):
+                return False
+        return all(
+            not row[key] or BatchResultStore.file_is_complete(connection, row["id"], row[key])
+            for key in ("output_file_id", "error_file_id")
+        )
+
+    def cleanup_snapshot(self, batch_id: str, *, retry_version: int | None = None):
+        with self.database.transaction() as connection:
+            row = connection.execute("SELECT * FROM analysis_batches WHERE id=?", (batch_id,)).fetchone()
+            if not self._can_clean(connection, row):
+                return None
+            if retry_version is not None:
+                if row["side_effect_version"] != retry_version:
+                    return None
+                if any(row[f"{kind}_file_id"] and not row[f"{kind}_file_deleted"]
+                       for kind in ("input", "output", "error")):
+                    self.update_batch(batch_id, connection=connection, cleanup_status="pending")
+            return dict(row)
+
     def claim_cleanup_file(
         self, batch_id: str, file_kind: str, owner: str, lease_until: str
     ) -> tuple[str, bool] | None:
@@ -1229,10 +1278,10 @@ class AnalysisBatchRepository:
         now = utc_now()
         with self.database.transaction() as connection:
             before = connection.execute(
-                f"SELECT {file_column},{unknown_column} FROM analysis_batches WHERE id=? AND {file_column} IS NOT NULL AND {deleted_column}=0",  # noqa: S608
+                "SELECT * FROM analysis_batches WHERE id=?",
                 (batch_id,),
             ).fetchone()
-            if before is None:
+            if not self._can_clean(connection, before):
                 return None
             cursor = connection.execute(
                 f"""

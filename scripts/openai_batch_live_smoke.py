@@ -59,12 +59,17 @@ def _save(path: Path, value: dict, *, initial: bool = False) -> None:
 @contextmanager
 def _receipt_lock(path: Path):
     lock = path.with_name(path.name + ".lock")
-    descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        os.close(descriptor)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
-        lock.unlink(missing_ok=True)
+        os.close(descriptor)
 
 
 def _validate_outputs(remote: dict, expected: list[str], files: list[Path]) -> dict:
@@ -201,6 +206,9 @@ def _run(provider, path: Path, *, resume: bool, recovered_id: str | None) -> int
                 return 3
             time.sleep(5)
             remote = provider.retrieve_batch(receipt["remote_batch_id"])
+        receipt.update(state="checking", output_file_id=remote.get("output_file_id"),
+                       error_file_id=remote.get("error_file_id"))
+        _save(path, receipt)
         files = []
         for key in ("output_file_id", "error_file_id"):
             if remote.get(key):
@@ -209,9 +217,11 @@ def _run(provider, path: Path, *, resume: bool, recovered_id: str | None) -> int
                 files.append(file_path)
         summary = _validate_outputs(remote, receipt["custom_ids"], files)
         cleanup_ids = sorted({receipt.get("input_file_id"), remote.get("output_file_id"), remote.get("error_file_id")} - {None, ""})
-        receipt.update(state="harvested", summary=summary, remote_status=remote.get("status"), remote_file_ids=cleanup_ids)
+        receipt.update(state="harvested" if summary["accepted"] else "review", summary=summary, remote_status=remote.get("status"), remote_file_ids=cleanup_ids)
         _save(path, receipt)  # Persist sanitized analyses and full usage before remote cleanup.
         print(json.dumps(summary, ensure_ascii=False))
+        if not summary["accepted"]:
+            return 1
         cleanup_failed = []
         for file_id in cleanup_ids:
             try:

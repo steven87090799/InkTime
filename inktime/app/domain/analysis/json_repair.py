@@ -13,7 +13,7 @@ from copy import deepcopy
 import json
 from typing import Any
 
-from inktime.app.domain.analysis.schema import AnalysisValidationError, analysis_json_decoder
+from inktime.app.domain.analysis.schema import AnalysisValidationError, analysis_json_decoder, analysis_result_schema, _validate
 
 
 LEGACY_V4_SEMANTIC_INTEGRITY_FIELDS = frozenset(
@@ -90,8 +90,8 @@ def _wrapped_object(text: str) -> dict[str, Any] | None:
         try:
             value, end = decoder.raw_decode(text[index:])
         except json.JSONDecodeError:
-            index += 1
-            continue
+            # Never promote a child of an invalid array/object to the answer.
+            return None
         absolute_end = index + end
         if isinstance(value, (dict, list)):
             candidates.append((index, absolute_end, value))
@@ -139,7 +139,15 @@ def repair_source_object(raw: str) -> dict[str, Any] | None:
         if len(lines) >= 3:
             text = "\n".join(lines[1:-1]).strip()
     try:
-        candidate = ast.literal_eval(text)
+        tree = ast.parse(text, mode="eval")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                names = [ast.literal_eval(key) for key in node.keys]
+                if any(type(name) is not str for name in names) or len(names) != len(set(names)):
+                    return None
+            if isinstance(node, (ast.Set, ast.Tuple)):
+                return None
+        candidate = ast.literal_eval(tree)
     except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
         return None
     return candidate if isinstance(candidate, dict) else None
@@ -164,6 +172,11 @@ def semantic_repair_snapshot(source: dict[str, Any] | None) -> dict[str, Any]:
         )
         error.code = "VLM-007"
         raise error
+    if version is not None and type(version) is not int:
+        raise AnalysisValidationError("schema_version 格式不合法")
+    schema = analysis_result_schema(version if version is not None else 4, include_visible_detail="visible_detail" in fields)
+    for field in fields:
+        _validate(source[field], schema["schema"]["properties"][field], field)
     return {field: deepcopy(source[field]) for field in fields}
 
 
@@ -173,7 +186,9 @@ def assert_semantic_repair_integrity(
     """Reject a repair response that added or changed photo semantics."""
 
     changed = sorted(
-        field for field, original in snapshot.items() if repaired.get(field) != original
+        field for field, original in snapshot.items()
+        if json.dumps(repaired.get(field), sort_keys=True, allow_nan=False)
+        != json.dumps(original, sort_keys=True, allow_nan=False)
     )
     if changed:
         error = AnalysisValidationError(

@@ -44,15 +44,24 @@ MAX_TEST_PHOTO_BYTES = 25 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
+def _effective_preview_route():
+    route = current_app.extensions["inktime_provider_service"].usable_route_snapshot()
+    if route:
+        first = current_app.extensions["inktime_provider_repository"].get(route[0]["provider_id"])
+        if first and first.get("kind") == "openai":
+            return route[:1]
+    return route
+
+
 def _prompt_preview(rules: str | None = None) -> dict:
     """Inspect current settings only; never create a client, upload or call a model."""
     scope = request.args.get("scope", "analysis")
     if scope not in {"analysis", "scoring_test"}:
         abort(400, description="SET-002 不支援的提示詞預覽範圍")
-    settings = current_app.extensions["inktime_settings_repository"]
+    route = _effective_preview_route()
     profile = current_app.extensions["inktime_scoring_repository"].current()
     plan = current_app.extensions["inktime_analysis_service"].build_plan(
-        strategy="single", provider_route=[], scoring_profile_id=str(profile["id"]),
+        strategy="single", provider_route=route, scoring_profile_id=str(profile["id"]),
     )
     controls = plan["caption_controls"]
     saved_rules = str(plan["scoring_rules"])
@@ -66,14 +75,9 @@ def _prompt_preview(rules: str | None = None) -> dict:
     assert canonical_format is not None
     schema = canonical_format["json_schema"]
     providers = []
-    provider_service = current_app.extensions["inktime_provider_service"]
-    usable_ids = (
-        {str(item["provider_id"]) for item in provider_service.usable_route_snapshot()}
-        if scope == "analysis"
-        else None
-    )
-    for row in current_app.extensions["inktime_provider_repository"].list():
-        if not row["enabled"] or (usable_ids is not None and str(row["id"]) not in usable_ids):
+    for channel in route:
+        row = current_app.extensions["inktime_provider_repository"].get(channel["provider_id"])
+        if not row or not row["enabled"]:
             continue
         provider_kind = effective_provider_kind(
             str(row.get("kind") or "openai_compatible"), str(row["base_url"]),
@@ -94,9 +98,7 @@ def _prompt_preview(rules: str | None = None) -> dict:
             )
         providers.append({
             "name": row["name"],
-            "model": row.get("model") or (
-                plan["model"] if scope == "analysis" else settings.get("model.high_model", "gpt-4o")
-            ),
+            "model": row.get("model") or plan["model"],
             "response_format": response_format,
             "schema_chars": len(json.dumps(response_format, ensure_ascii=False)) if response_format else 0,
             "fallback_system_prompt": fallback_system_prompt,
@@ -173,11 +175,7 @@ def scoring_page():
         "scoring.html",
         current_profile=repository.current(),
         versions=repository.list(),
-        provider_count=sum(
-            1
-            for provider in current_app.extensions["inktime_provider_repository"].list()
-            if provider["enabled"]
-        ),
+        provider_count=len(_effective_preview_route()),
         distribution=distribution,
         recommended_rules=DISTINCTIVE_SCORING_RULES,
         prompt_preview=_prompt_preview(),

@@ -39,10 +39,10 @@ class AnalysisBackfillRepository:
         return f"""WITH population AS {materialization} (
             SELECT p.id,p.sha256,p.relative_path,p.captured_at,p.created_at,{display}
               COALESCE((SELECT t.job_id FROM analysis_backfill_tasks t WHERE t.content_sha256=p.sha256 ORDER BY t.id DESC LIMIT 1),
-                (SELECT ji.job_id FROM job_items ji WHERE ji.photo_id=p.id ORDER BY ji.available_at DESC,ji.id DESC LIMIT 1)) AS last_job_id,
+                (SELECT ji.job_id FROM job_items ji WHERE ji.photo_id=p.id AND ji.analysis_content_sha256=p.sha256 ORDER BY ji.available_at DESC,ji.id DESC LIMIT 1)) AS last_job_id,
               CASE
                 WHEN EXISTS(SELECT 1 FROM job_items ri JOIN jobs rj ON rj.id=ri.job_id
-                  JOIN photos rp ON rp.id=ri.photo_id WHERE rp.sha256=p.sha256 AND ri.status='running'
+                  WHERE ri.analysis_content_sha256=p.sha256 AND ri.status='running'
                   AND rj.kind IN ('analysis','analysis_batch')) THEN 'running'
                 WHEN ({self.uncertain_sql()}) THEN 'unknown'
                 WHEN {saved_model_result_sql('p.sha256')} THEN 'completed'
@@ -53,7 +53,7 @@ class AnalysisBackfillRepository:
                 WHEN EXISTS(SELECT 1 FROM analysis_backfill_tasks t WHERE t.content_sha256=p.sha256
                   AND t.status IN ('failed','unknown') AND COALESCE(t.error_code,'')<>'DAILY-DEFERRED') OR EXISTS(
                   SELECT 1 FROM job_items fi JOIN jobs fj ON fj.id=fi.job_id
-                  WHERE fi.photo_id=p.id AND fi.status='failed' AND fj.kind IN ('analysis','analysis_batch')) THEN 'failed'
+                  WHERE fi.photo_id=p.id AND (fi.analysis_content_sha256=p.sha256 OR COALESCE(fi.analysis_content_sha256,'')='') AND fi.status='failed' AND fj.kind IN ('analysis','analysis_batch')) THEN 'failed'
                 WHEN COALESCE(p.sha256,'')='' OR p.local_features_status<>'complete' THEN 'preprocessing'
                 ELSE 'missing' END AS coverage_status
             FROM photos p JOIN libraries l ON l.id=p.library_id
@@ -132,7 +132,7 @@ class AnalysisBackfillRepository:
                 selected.append(dict(row))
         return selected
 
-    def claim_hook(self, rows: list[dict], provider_id: str):
+    def claim_hook(self, rows: list[dict], provider_id: str, *, advance_cursor=True):
         def claim(connection, job_id):
             control = connection.execute("SELECT * FROM analysis_backfill_control WHERE id=1").fetchone()
             if not control["enabled"] or control["pause_reason"] or control["provider_id"] != provider_id:
@@ -149,6 +149,8 @@ class AnalysisBackfillRepository:
                     "INSERT INTO analysis_backfill_tasks(content_sha256,photo_id,job_id,status,created_at,updated_at) "
                     "VALUES (?,?,?,'queued',?,?)", (row["sha256"], row["id"], job_id, utc_now(), utc_now()),
                 )
+            if not advance_cursor:
+                return
             last = rows[-1]
             connection.execute("UPDATE analysis_backfill_control SET cursor_date=?,cursor_id=? WHERE id=1",
                                (last["captured_at"] or last["created_at"], last["id"]))
