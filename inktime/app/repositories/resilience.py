@@ -425,6 +425,11 @@ class ResilienceRepository:
                 )
             elif table == "photo_pair_feedback":
                 connection.execute(
+                    "DELETE FROM photo_pair_feedback WHERE user_id=? AND device_id IS ? "
+                    "AND photo_id=? AND secondary_photo_id IS ? AND feedback_type=?",
+                    (user_id, device_id, photo_id, secondary, kind),
+                )
+                connection.execute(
                     """INSERT INTO photo_pair_feedback(user_id,device_id,photo_id,secondary_photo_id,decision_trace_id,feedback_type,value,expires_at,metadata_json,created_at,updated_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,device_id,photo_id,secondary_photo_id,feedback_type) DO UPDATE SET value=excluded.value,expires_at=excluded.expires_at,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at""",
                     (
@@ -453,6 +458,11 @@ class ResilienceRepository:
                      expires_at, metadata, now, now),
                 )
             else:
+                connection.execute(
+                    "DELETE FROM layout_feedback WHERE user_id=? AND device_id IS ? "
+                    "AND decision_trace_id IS ? AND feedback_type=?",
+                    (user_id, device_id, linked_trace, kind),
+                )
                 connection.execute(
                     f"""INSERT INTO {table}(user_id,device_id,photo_id,secondary_photo_id,decision_trace_id,feedback_type,value,expires_at,metadata_json,created_at,updated_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,device_id,decision_trace_id,feedback_type) DO UPDATE SET value=excluded.value,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at""",  # noqa: S608 -- table selected from fixed feedback-type mapping

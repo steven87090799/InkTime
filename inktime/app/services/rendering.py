@@ -1207,8 +1207,9 @@ class RenderService:
         score_kind: str = SEMANTIC_SCORE_KIND,
     ) -> list[Any]:
         orientation_sql = self._adaptive_orientation_sql(frame_orientation)
+        # SQLite treats naive legacy times as UTC. Keep invalid confirmed timestamps in the recent tier.
         recent_exists_sql = """
-            (p.display_count>0 AND julianday(p.last_displayed_at)>=julianday('now','-14 days'))
+            (p.display_count>0 AND COALESCE(julianday(p.last_displayed_at),julianday('now'))>=julianday('now','-14 days'))
         """
         if recent_mode == "fresh":
             recent_sql = f"NOT ({recent_exists_sql})"
@@ -1221,28 +1222,34 @@ class RenderService:
             if score_kind == SEMANTIC_SCORE_KIND
             else RenderCandidateRepository.LOCAL_SQL_PREDICATE
         )
-        with self.database.session() as connection:
-            rows = connection.execute(
-                f"""
-                SELECT p.*,l.root_path,a.types_json,a.semantic_json,a.raw_json,a.schema_version,a.score_kind,
-                       (p.display_count>0) ever_displayed,
-                       (p.display_count>0 AND julianday(p.last_displayed_at)>=julianday('now','-14 days')) recently_displayed
-                FROM photos p JOIN libraries l ON l.id=p.library_id
-                LEFT JOIN photo_analysis a ON a.id=(
-                    SELECT latest.id FROM photo_analysis latest WHERE latest.photo_id=p.id
-                    ORDER BY {preferred_analysis_order_sql('latest')} LIMIT 1
-                )
-                WHERE {predicate}
-                  AND p.id<>? AND ({orientation_sql}) AND ({recent_sql}) AND ({where_sql})
-                  AND NOT EXISTS (SELECT 1 FROM photo_feedback f WHERE f.photo_id=p.id
-                      AND f.feedback_type='SKIP_TEMPORARILY'
-                      AND (f.expires_at IS NULL OR julianday(f.expires_at)>julianday('now'))
-                      AND (f.device_id IS NULL OR f.device_id IN (SELECT value FROM json_each(?))))
-                ORDER BY {order_sql} LIMIT ?
-                """,
-                (*parameters, json.dumps(self._selection_devices.get()), int(limit)),
-            ).fetchall()
-        return list(rows)
+        available = []
+        for page in range(4):
+            with self.database.session() as connection:
+                rows = connection.execute(
+                    f"""
+                    SELECT p.*,l.root_path,a.types_json,a.semantic_json,a.raw_json,a.schema_version,a.score_kind,
+                           (p.display_count>0) ever_displayed,
+                           (p.display_count>0 AND COALESCE(julianday(p.last_displayed_at),julianday('now'))>=julianday('now','-14 days')) recently_displayed
+                    FROM photos p JOIN libraries l ON l.id=p.library_id
+                    LEFT JOIN photo_analysis a ON a.id=(
+                        SELECT latest.id FROM photo_analysis latest WHERE latest.photo_id=p.id
+                        ORDER BY {preferred_analysis_order_sql('latest')} LIMIT 1
+                    )
+                    WHERE {predicate}
+                      AND p.id<>? AND ({orientation_sql}) AND ({recent_sql}) AND ({where_sql})
+                      AND NOT EXISTS (SELECT 1 FROM photo_feedback f WHERE f.photo_id=p.id
+                          AND f.feedback_type='SKIP_TEMPORARILY'
+                          AND (f.expires_at IS NULL OR julianday(f.expires_at)>julianday('now'))
+                          AND (f.device_id IS NULL OR f.device_id IN (SELECT value FROM json_each(?))))
+                    ORDER BY {order_sql} LIMIT ? OFFSET ?
+                    """,
+                    (*parameters, json.dumps(self._selection_devices.get()), int(limit), page * limit),
+                ).fetchall()
+            available.extend(self._available_adaptive_candidates(list(rows)))
+            if len(available) >= limit or len(rows) < limit:
+                return available[:limit]
+        LOGGER.warning("Adaptive pair search reached page limit, eligible=%d", len(available))
+        return available
 
     def _adaptive_pair_metadata(self, primary: dict[str, Any]) -> None:
         with self.database.session() as connection:
@@ -1322,7 +1329,7 @@ class RenderService:
         def select(rows: list[Any]) -> dict[str, Any] | None:
             return select_pair_candidate(
                 primary,
-                self._available_adaptive_candidates(rows),
+                rows,
                 frame_orientation=frame_orientation,
             )
 
@@ -2768,36 +2775,28 @@ class RenderService:
                                    "combined_score": row["score"], "base_score": row["score"],
                                    "adjusted_score": row["score"], "score_components": row["snapshot"]}
                                   for row in detail["candidates"][:50-len(candidates)])
-        algorithm = self.resilience.algorithm_version(
-            name="render_selection",
-            version="v1",
-            configuration={"layout": layout},
-            renderer="server",
-            layout=layout,
-            pairing="v1",
-            scoring="v1",
-        )
-        trace = self.resilience.create_trace(
-            execution_mode="production",
-            algorithm_version_id=algorithm,
-            primary_photo_id=photo_ids[0] if photo_ids else None,
-            secondary_photo_id=(
-                photo_ids[1]
-                if layout in {"photo_pair", "photo_pair_caption"} and len(photo_ids) > 1
-                else None
-            ),
-            layout_mode=layout,
-            candidates=candidates,
-            candidate_count=total_candidates,
-            eligible_count=total_candidates,
-            context={"selection_run_ids": run_ids, "selection_methods": methods,
-                     "release_ids": [str(row.get("release_id") or row.get("id") or "") for row in releases],
-                     "candidate_source": "photo_selection_history"},
-        )
-        if releases:
-            self.resilience.attach_release(
-                trace, str(releases[0].get("release_id") or releases[0].get("id") or "")
-            )
+        for release in releases:
+            options = release.get("render_options") or {}
+            plans = options.get("render_plans") or []
+            release_id = str(release.get("release_id") or release.get("id") or "")
+            for index, plan in enumerate(plans):
+                actual_layout = str(plan["layout"])
+                algorithm = self.resilience.algorithm_version(
+                    name="render_selection", version="v1", configuration={"layout": actual_layout},
+                    renderer="server", layout=actual_layout, pairing="v1", scoring="v1",
+                )
+                actual_ids = {plan["primary_photo_id"], plan.get("secondary_photo_id")}
+                trace = self.resilience.create_trace(
+                    execution_mode="production", algorithm_version_id=algorithm,
+                    primary_photo_id=plan["primary_photo_id"], secondary_photo_id=plan.get("secondary_photo_id"),
+                    device_id=options.get("device_id"), layout_mode=actual_layout, fit_mode=plan.get("fit_mode"),
+                    candidates=[dict(c, selected=c["photo_id"] in actual_ids) for c in candidates],
+                    candidate_count=total_candidates, eligible_count=total_candidates,
+                    context={"selection_run_ids": run_ids, "selection_methods": methods,
+                             "release_ids": [release_id], "frame_index": index, "scope": "frame",
+                             "candidate_scope": "selection_runs", "candidate_source": "photo_selection_history"},
+                )
+                self.resilience.attach_release(trace, release_id)
 
     @staticmethod
     def _month_day_distance(target: date, month_day: Any) -> int | None:
@@ -3226,29 +3225,42 @@ class RenderService:
         with self._device_selection_scope(device_ids):
             return self._select_auto_photo_candidates_scoped(*args, **kwargs)
 
+    def _selection_policy(self) -> dict[str, Any]:
+        mode = execution_mode(self.settings)
+        seasonal = mode == "seasonal_ai" and content_mode(self.settings) != "photo_only"
+        selection = self.settings.get("render.selection_mode", "history_today")
+        fallback = self.settings.get("render.history_today_fallback", "nearby_then_ranked")
+        if seasonal:
+            fallback = ("seasonal_outside_high_score" if self.settings.get("render.seasonal_outside_fallback", True)
+                        else "keep_current")
+        elif selection == "top_ranked":
+            fallback = "none"
+        return {
+            "execution_mode": mode, "seasonal": seasonal, "selection_mode": selection,
+            "seasonal_window_days": self.settings.get("analysis.seasonal_window_days", 5) if seasonal else None,
+            "history_today_window_days": self.settings.get("render.history_today_window_days", 7),
+            "seasonal_priority_min_score": self.settings.get("render.seasonal_priority_min_score", 60),
+            "fallback": fallback,
+            "policy": "confirmed_display_quality_lottery_v3" if seasonal else "least_displayed_seasonal_date_v2",
+        }
+
     def _select_auto_photo_candidates_scoped(
         self, quantity: int, *, frame_orientation: str, target_date: date | None = None, record_history: bool = False, candidate_years=None,
     ) -> list[dict[str, Any]]:
         # The configured pool bounds memory/work. Output quantity bounds frames,
         # not sources: an unpairable burst must not hide lower-ranked sources.
         rows = self._auto_photo_candidate_pool(target_date=target_date, record_history=record_history, candidate_years=candidate_years)
-        allowed: list[dict[str, Any]] = []
+        frames = []
         for allowed in self._auto_candidate_stages(rows):
-            if len(select_auto_photo_frames(allowed, frame_orientation=frame_orientation, count=quantity)) >= quantity:
+            frames = select_auto_photo_frames(allowed, frame_orientation=frame_orientation, count=quantity)
+            if len(frames) >= quantity:
                 break
-        # Only publish the sources of actual frames. A 1,000-photo candidate
-        # pool must not trip the 200-source release validation limit.
-        selected = [row for frame in select_auto_photo_frames(
-            allowed, frame_orientation=frame_orientation, count=quantity,
-        ) for row in frame]
+        selected = [row for frame in frames for row in frame]
         if record_history:
             run_id = DisplayHistoryRepository(self.database).record_selection(
                 target=target_date or self._today(), candidates=rows, selected=selected,
-                method="automatic", context={"policy": "confirmed_display_quality_lottery_v3",
-                    "requested_frames": quantity, "composition_pool": True,
-                    "selection_mode": self.settings.get("render.selection_mode", "history_today"),
-                    "execution_mode": execution_mode(self.settings),
-                    "fallback": "seasonal_outside_high_score" if self.settings.get("render.seasonal_outside_fallback", True) else "keep_current",
+                method="automatic", context={**self._selection_policy(),
+                    "requested_frames": quantity, "composition_pool": True, "candidate_years": candidate_years or [],
                     "seed_date": (target_date or self._today()).isoformat()},
             )
             for row in selected:
@@ -3284,7 +3296,6 @@ class RenderService:
         pool_bound = max(20, min(int(self.settings.get("render.local_candidate_limit", 200)), 1000))
         limit = max(1, min(int(limit), pool_bound if composition_pool else (100 if paired_sources else 50)))
         target = target_date or self._today()
-        mode = execution_mode(self.settings)
         # Presentation selects its own contract; background AI may still be busy.
         pool: list[dict[str, Any]] = []
         selected = self._select_candidates_for_score_kind(
@@ -3298,12 +3309,8 @@ class RenderService:
         if record_history:
             run_id = DisplayHistoryRepository(self.database).record_selection(
                 target=target, candidates=pool, selected=selected, method="automatic",
-                context={"selection_mode": self.settings.get("render.selection_mode", "history_today"),
-                         "execution_mode": mode, "seasonal_window_days": self.settings.get("analysis.seasonal_window_days", 5),
-                         "seasonal_priority_min_score": self.settings.get("render.seasonal_priority_min_score", 60),
-                         "fallback": self.settings.get("render.history_today_fallback", "nearby_then_ranked"),
-                         "candidate_years": candidate_years or [], "requested_count": limit,
-                         "composition_pool": composition_pool, "policy": "confirmed_display_quality_lottery_v3" if mode == "seasonal_ai" else "least_displayed_seasonal_date_v2"},
+                context={**self._selection_policy(), "candidate_years": candidate_years or [],
+                         "requested_count": limit, "composition_pool": composition_pool},
             )
             for row in selected:
                 row["selection_run_id"] = run_id
@@ -3360,7 +3367,7 @@ class RenderService:
         recent_days = filters.get("exclude_recent_days")
         if isinstance(recent_days, int) and recent_days > 0:
             clauses.append(
-                "(p.display_count=0 OR julianday(p.last_displayed_at)<julianday('now', ?))"
+                "(p.display_count=0 OR COALESCE(julianday(p.last_displayed_at),julianday('now'))<julianday('now', ?))"
             )
             params.append(f"-{recent_days} days")
         if bool(filters.get("unseen_only")):
@@ -3415,7 +3422,7 @@ class RenderService:
                 f"""
                 WITH history_rows AS (
                 SELECT p.id,p.sha256,p.relative_path,p.captured_at,p.captured_date,p.captured_month_day,
-                       p.local_candidate_score,p.exclusion_status,
+                       p.local_candidate_score,p.exclusion_status,(p.display_count>0) AS confirmed_display,
                        p.manual_override,l.root_path,p.e6_score,
                        a.provider,a.model,a.prompt_version,a.schema_version,a.ranking_rule_version,
                        a.memory_score,a.visual_score,a.local_quality_score,a.final_ranking_score,
@@ -3443,6 +3450,7 @@ class RenderService:
         allowed = self.candidates.get_many(
             (item["id"] for item in rows), local=content_mode(self.settings) == "photo_only"
         )
+        selection_kind = self._selection_score_kind()
         for stored in rows:
             row = dict(stored)
             eligible = allowed.get(str(row["id"]))
@@ -3456,7 +3464,9 @@ class RenderService:
                 row["city"] = values.get("city_candidate")
                 row["country"] = values.get("country_candidate")
                 row["types"] = json.loads(str(row.get("types_json") or "[]"))
-                if str(row.get("score_kind") or "") == LOCAL_QUALITY_SCORE_KIND:
+                row["analysis_score_kind"] = row.get("score_kind")
+                row["selection_score_kind"] = selection_kind
+                if row["selection_score_kind"] == LOCAL_QUALITY_SCORE_KIND:
                     row["local_quality_score"] = round(float(row.get("final_score") or 0.0), 2)
                     row["distinguishing_score"] = None
                     row["ranking_percentile"] = None
@@ -3639,7 +3649,7 @@ class RenderService:
             fallback = reservoir(fallback, row, seen)
             if mode == "top_n":
                 if seen > top_limit:
-                    break
+                    continue
                 selected = reservoir(selected, row, seen)
             elif mode == "weighted":
                 weight = max(0.1, float(row["final_score"]))
@@ -3653,7 +3663,7 @@ class RenderService:
                     preferred_seen += 1
                     selected = reservoir(selected, row, preferred_seen)
             elif mode == "prefer_unseen":
-                if not self._was_displayed(str(row["id"])):
+                if not row["confirmed_display"]:
                     preferred_seen += 1
                     selected = reservoir(selected, row, preferred_seen)
             else:
@@ -3666,23 +3676,19 @@ class RenderService:
                 "filters": filters,
                 "month_day": month_day,
             }
-        return self._history_selection(
+        population = min(seen, top_limit) if mode == "top_n" else preferred_seen or seen
+        result = self._history_selection(
             str(selected["captured_at"])[:10], [selected], f"same_day_{mode}", filters
         )
-
-    def _was_displayed(self, photo_id: str) -> bool:
-        with self.database.session() as connection:
-            return bool(
-                connection.execute(
-                    "SELECT 1 FROM photos WHERE id=? AND display_count>0", (photo_id,)
-                ).fetchone()
-            )
+        for item in (result, selected):
+            item.update(candidate_count=seen, sampling_count=population, returned_count=1)
+        return result
 
     def _history_selection(
         self, history_date: str, candidates: list[dict[str, Any]], method: str, filters: dict[str, Any]
     ) -> dict[str, Any]:
         for candidate in candidates:
-            candidate["candidate_count"] = len(candidates)
+            candidate.update(candidate_count=len(candidates), sampling_count=len(candidates), returned_count=len(candidates))
             candidate["selection_method"] = method
             candidate["history_date"] = history_date
             candidate["month_day"] = history_date[5:10]
@@ -3691,7 +3697,7 @@ class RenderService:
             "status": "ok",
             "history_date": history_date,
             "month_day": history_date[5:10],
-            "candidate_count": len(candidates),
+            "candidate_count": len(candidates), "sampling_count": len(candidates), "returned_count": len(candidates),
             "selection_method": method,
             "filters": filters,
             "candidates": candidates,

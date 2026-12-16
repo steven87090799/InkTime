@@ -93,7 +93,7 @@ def test_history_selection_filters_unavailable_excluded_and_same_day_reroll(app,
     "row_count",
     [10_000, pytest.param(100_000, marks=pytest.mark.performance)],
 )
-def test_history_selection_synthetic_rows_is_bounded_sqlite_work(app, tmp_path, row_count):
+def test_history_selection_synthetic_rows_is_bounded_sqlite_work(app, tmp_path, row_count, monkeypatch):
     root = tmp_path / "synthetic"
     root.mkdir()
     (root / "selected.jpg").write_bytes(b"x")
@@ -151,17 +151,66 @@ def test_history_selection_synthetic_rows_is_bounded_sqlite_work(app, tmp_path, 
         ranking_score=75,
         final_ranking_score=75,
     )
-    statements: list[str] = []
-    with database.session() as connection:
-        connection.set_trace_callback(statements.append)
+    statements = _trace_history_connections(database, monkeypatch)
     started = time.monotonic()
     result = app.extensions["inktime_render_service"].select_random_history_day({}, rng=FirstChoice())
     elapsed = time.monotonic() - started
     assert result["status"] == "ok"
     assert result["candidates"][0]["id"] == "selected"
     assert elapsed < 8
-    assert (
-        len([statement for statement in statements if statement.lstrip().upper().startswith("SELECT")]) <= 2
-    )
+    _assert_history_queries(statements, pages=1, dates=1)
+    with database.session() as connection:
+        connection.execute("SELECT id FROM photos WHERE id='selected'").fetchone()
+    with pytest.raises(AssertionError):
+        _assert_history_queries(statements, pages=1, dates=1)
     with sqlite3.connect(database.path) as connection:
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def _trace_history_connections(database, monkeypatch):
+    statements = []
+    connect = type(database).connect
+
+    def observed(self):
+        connection = connect(self)
+        if self.path == database.path:
+            connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(type(database), "connect", observed)
+    return statements
+
+
+def _assert_history_queries(statements, *, pages, dates):
+    queries = [" ".join(sql.upper().split()) for sql in statements
+               if sql.lstrip().upper().startswith(("SELECT", "WITH"))]
+    photo_queries = [sql for sql in queries if "FROM PHOTOS " in sql]
+    assert sum("WITH HISTORY_ROWS" in sql for sql in queries) == pages
+    assert sum("SELECT DISTINCT P.CAPTURED_DATE" in sql for sql in queries) == dates
+    assert len(photo_queries) == dates + 2 * pages
+
+
+def test_prefer_unseen_streams_two_usable_pages(app, tmp_path, monkeypatch):
+    database = app.extensions["inktime_database"]
+    service = app.extensions["inktime_render_service"]
+    original = service.settings.get
+    monkeypatch.setattr(service.settings, "get", lambda k, *args, **kwargs:
+                        "photo_only" if k == "render.content_mode" else original(k, *args, **kwargs))
+    library_id = service.photos.ensure_library("跨頁歷史", tmp_path)
+    now = "2020-07-22T00:00:00+00:00"
+    files = [f"fixture-{i}.jpg" for i in range(501)]
+    for name in files:
+        (tmp_path / name).write_bytes(b"fixture")
+    with database.transaction() as connection:
+        connection.executemany(
+            """INSERT INTO photos(id,library_id,relative_path,status,captured_at,captured_date,
+                captured_month_day,capture_date_status,lifecycle_status,eligible,local_candidate_score,
+                local_features_status,created_at,updated_at)
+                VALUES (?,?,?,'analyzed',?,'2020-07-22','07-22','valid','active',1,75,'complete',?,?)""",
+            [(name, library_id, name, now, now, now) for name in files],
+        )
+    statements = _trace_history_connections(database, monkeypatch)
+    result = service.reroll_history_day({"month_day": "07-22", "mode": "prefer_unseen"}, rng=FirstChoice())
+    assert result["candidate_count"] == result["sampling_count"] == 501
+    assert result["returned_count"] == 1
+    _assert_history_queries(statements, pages=2, dates=0)

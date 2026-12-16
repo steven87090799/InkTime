@@ -2,8 +2,8 @@
   <div class="panel-head">
     <div>
       <p class="eyebrow">AI 啟用檢查</p>
-      <h2 id="ai-readiness-title">{{ 'AI 設定已就緒' if ai_readiness.ready else 'AI 尚未完成啟用' }}</h2>
-      <p>{% if ai_readiness.ready %}建立 Vision 工作需要的靜態設定都已完成；正式大量分析前仍建議做一次實際連線與圖片契約測試。{% else %}完成下列全部必要項目後，「單次完整 Vision 分析」才會開放。每個未完成項目都附有直接處理入口。{% endif %}</p>
+      <h2 id="ai-readiness-title">{{ '模型靜態設定已就緒' if ai_readiness.ready else 'AI 尚未完成啟用' }}</h2>
+      <p>{% if ai_readiness.execution_mode == 'seasonal_ai' %}目前為同期模式，這裡無法建立單次完整 Vision 工作。請使用<a href="/analysis/seasonal">歷年同期分析</a>，依設定範圍執行。{% elif ai_readiness.single_available %}建立 Vision 工作需要的靜態設定都已完成；正式大量分析前仍建議做一次實際連線與圖片契約測試。{% else %}完成下列全部必要項目後，「單次完整 Vision 分析」才會開放。每個未完成項目都附有直接處理入口。{% endif %}</p>
     </div>
     <span class="status {{ 'ok' if ai_readiness.ready else 'warning' }}">必要項目 {{ ai_readiness.ready_count }} / {{ ai_readiness.required_count }}</span>
   </div>

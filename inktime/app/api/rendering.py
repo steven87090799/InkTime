@@ -938,12 +938,18 @@ def _history_response(selection: dict) -> dict:
     if selection.get("status") != "ok":
         return selection
     settings = current_app.extensions["inktime_settings_repository"]
+    from inktime.app.domain.rendering.palette import quantization_parameters
+
+    values = settings.get_many(["render.profile", "render.layout", "render.dither"])
+    profile = DISPLAY_PROFILES[values.get("render.profile", "safe_4c")]
+    dither = str(values.get("render.dither", "floyd_steinberg"))
     for candidate in selection["candidates"]:
         candidate["renderer"] = "server"
-        candidate["render_profile"] = str(settings.get("render.profile", "safe_4c"))
-        candidate["palette_version"] = str(settings.get("render.profile", "safe_4c"))
-        candidate["preset"] = str(settings.get("render.layout", "auto_photo"))
-        candidate["dither"] = str(settings.get("render.dither", "floyd_steinberg"))
+        candidate["render_profile"] = profile.key
+        candidate["palette_version"] = quantization_parameters(profile, dither, "oklab", 1.0)["palette_version"]
+        candidate["palette_source"] = "settings_estimate"
+        candidate["preset"] = str(values.get("render.layout", "auto_photo"))
+        candidate["dither"] = dither
         candidate["render_ms"] = None
     return selection
 
