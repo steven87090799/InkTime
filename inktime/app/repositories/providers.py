@@ -31,7 +31,7 @@ class ProviderRepository:
         self.database = database
         self.secrets = secrets
 
-    def list(self):
+    def list(self, *, routing_only: bool = False):
         with self.database.session() as connection:
             rows = connection.execute("SELECT * FROM providers ORDER BY priority,name").fetchall()
         values = []
@@ -45,9 +45,12 @@ class ProviderRepository:
                 and is_openrouter_base_url(str(item.get("base_url") or ""))
             )
             secret = self.secrets.get(row["api_key_secret"]) if row["api_key_secret"] else None
-            item["api_key_masked"] = mask_secret(secret or "")
             item["api_key_configured"] = bool(secret)
-            item["pricing"] = self.pricing(str(row["id"]))
+            if routing_only:
+                item.pop("api_key_secret", None)
+            else:
+                item["api_key_masked"] = mask_secret(secret or "")
+                item["pricing"] = self.pricing(str(row["id"]))
             values.append(item)
         return values
 

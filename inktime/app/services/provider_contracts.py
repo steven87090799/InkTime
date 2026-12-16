@@ -18,8 +18,8 @@ from inktime.app.domain.analysis.json_repair import (
     repair_source_object,
     semantic_repair_snapshot,
 )
-from inktime.app.domain.analysis.schema import AnalysisValidationError, validate_model_response
-from inktime.app.providers.base import ProviderResponse, VisionAttemptState, IncompleteProviderResponse, assert_complete_response
+from inktime.app.domain.analysis.schema import analysis_json_decoder, AnalysisValidationError, validate_model_response
+from inktime.app.providers.base import request_definitely_not_sent, ProviderResponse, VisionAttemptState, IncompleteProviderResponse, assert_complete_response
 
 
 CONTRACT_LEVELS = (1, 2, 3)
@@ -53,15 +53,8 @@ def _synthetic_contract_image(path: Path, shapes=None) -> Path:
 def _usage_snapshot(provider: Any, model: str, response: ProviderResponse) -> dict[str, Any]:
     usage = response.usage
     reported = usage.provider_reported_cost
-    usage_missing = (
-        usage.input_tokens <= 0
-        and usage.output_tokens <= 0
-        and usage.cached_tokens <= 0
-        and usage.cache_write_tokens <= 0
-        and usage.reasoning_tokens <= 0
-        and reported is None
-    )
-    estimated = None if usage_missing else provider.estimate_cost(model, usage)
+    served = str(response.served_model or model)
+    estimated = provider.estimate_cost(served, usage) if usage.tokens_reported else None
     if reported is not None:
         source = "provider_reported"
     elif estimated is not None:
@@ -69,6 +62,8 @@ def _usage_snapshot(provider: Any, model: str, response: ProviderResponse) -> di
     else:
         source = "unknown"
     return {
+        "model": served, "tokens_reported": usage.tokens_reported,
+        "usage_status": "pass" if usage.tokens_reported else "partial" if reported is not None else "missing",
         "input_tokens": max(0, int(usage.input_tokens)),
         "output_tokens": max(0, int(usage.output_tokens)),
         "cached_tokens": max(0, int(usage.cached_tokens)),
@@ -154,7 +149,8 @@ def _checks(provider: Any, *, level: int, ok: bool, schema_valid: bool | None, u
         "vision": "not_run" if level == 1 else "not_verified" if level == 3 else "pass" if ok and schema_valid else "fail",
         "visual_accuracy": "not_run" if level == 1 else "not_verified" if level == 3 else "pass" if ok else "fail",
         "json_schema": "not_run" if level < 2 else "pass" if schema_valid else "fail",
-        "usage": "not_run" if usage is None else "pass",
+        "usage": "not_run" if usage is None else usage["usage_status"],
+        "model_list_membership": "not_verified",
         "cost_source": usage.get("cost_source") if usage is not None else None,
         "privacy_policy": _privacy_policy_snapshot(provider),
     }
@@ -184,6 +180,7 @@ def _safe_failure(
         "message": message,
         "vision_requests": vision_requests,
         "repair_requests": repair_requests,
+        "local_vision_attempts": int(level >= 2),
         "repair_attempts": repair_attempts,
         "repair_responses": repair_responses,
         "network_request_attempts": network_request_attempts,
@@ -203,23 +200,23 @@ def _safe_failure(
     return result
 
 
-def _level2_format_valid(content: str) -> bool:
+def _level2_answer(content: str) -> dict | None:
     try:
-        value = json.loads(content)
-        shapes = value.get("detected_shapes") if isinstance(value, dict) else None
-        return (isinstance(value, dict) and set(value) == {"vision_ok", "detected_shapes"}
-                and type(value["vision_ok"]) is bool and isinstance(shapes, list)
-                and len(shapes) <= 3 and all(isinstance(shape, str) and shape in SHAPE_NAMES for shape in shapes)
-                and len(set(shapes)) == len(shapes))
-    except (TypeError, ValueError):
-        return False
+        value = analysis_json_decoder().decode(content)
+    except (TypeError, ValueError, RecursionError, AnalysisValidationError):
+        return None
+    shapes = value.get("detected_shapes") if isinstance(value, dict) else None
+    if (isinstance(value, dict) and set(value) == {"vision_ok", "detected_shapes"}
+            and type(value["vision_ok"]) is bool and isinstance(shapes, list)
+            and len(shapes) <= 3 and all(isinstance(shape, str) and shape in SHAPE_NAMES for shape in shapes)
+            and len(set(shapes)) == len(shapes)):
+        return value
+    return None
 
 
 def _valid_level2_response(content: str, expected_shapes=("rectangle", "circle")) -> bool:
-    if not _level2_format_valid(content):
-        return False
-    value = json.loads(content)
-    return value["vision_ok"] is True and set(value["detected_shapes"]) == set(expected_shapes)
+    answer = _level2_answer(content)
+    return bool(answer and answer["vision_ok"] and set(answer["detected_shapes"]) == set(expected_shapes))
 
 
 def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None) -> dict[str, Any]:
@@ -252,7 +249,7 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
         result: dict[str, Any] = {
             "level": level,
             "ok": bool(valid),
-            "message": "Level 1 connection and model capability passed" if valid else "Level 1 connection failed",
+            "message": "Level 1 connection passed. Model availability, image understanding and output format were not tested." if valid else "Level 1 connection failed",
             "vision_requests": 0,
             "repair_requests": 0,
             "repair_attempts": 0,
@@ -288,6 +285,7 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
         vision_requests = 1
         network_request_attempts = 1
         vision_started = True
+        attempt = VisionAttemptState()
         try:
             response = paid_call("analyze",
                 image_path=image_path,
@@ -296,12 +294,16 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
                 stage=LEVEL2_STAGE if level == 2 else "single",
                 max_tokens=256 if level == 2 else 2048,
                 reasoning_effort="none",
-                vision_attempt=VisionAttemptState(),
+                vision_attempt=attempt,
                 provider_request_context_id=provider_request_context_id,
             )
             network_responses = 1
             vision_completed = True
         except Exception as exc:
+            if not attempt.vision_started and (request_definitely_not_sent(exc) or
+                                                str(getattr(exc, "code", "")).startswith("BUDGET-")):
+                network_request_attempts = vision_requests = 0
+                vision_started = False
             message, provider_error = _provider_failure_message(
                 f"Level {level} synthetic Vision failed", exc
             )
@@ -331,8 +333,9 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
             )
         schema_valid = False
         if level == 2:
-            schema_valid = _level2_format_valid(response.content)
-            if not _valid_level2_response(response.content, expected_shapes):
+            answer = _level2_answer(response.content)
+            schema_valid = answer is not None
+            if not answer or not answer["vision_ok"] or set(answer["detected_shapes"]) != set(expected_shapes):
                 result = {
                     "level": level,
                     "ok": False,
@@ -414,6 +417,9 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
                 # bounded usage fields, never raw provider response content.
                 for key in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens"):
                     usage[key] += repair_usage[key]
+                if usage["usage_status"] != repair_usage["usage_status"]:
+                    usage["usage_status"] = "partial"
+                usage["tokens_reported"] &= repair_usage["tokens_reported"]
                 usage["unknown_cost_count"] += repair_usage["unknown_cost_count"]
                 if repair_usage["provider_reported_cost"] is not None:
                     usage["provider_reported_cost"] = (

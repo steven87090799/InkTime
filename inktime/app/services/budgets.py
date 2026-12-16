@@ -317,7 +317,15 @@ class BudgetService:
                 and getattr(provider, "kind", None) == "openai" and self.openai.enabled()
                 and self.settings.get("analysis.openai_backfill_policy", "oldest") != "oldest"):
             raise OpenAIBudgetExceeded("review", "請先確認此 OpenAI 模型的價格，才能使用每月額度")
-        return max(0.0, float(estimate)) if estimate is not None else floor
+        if estimate is not None and math.isfinite(estimate) and estimate > 0:
+            return float(estimate)
+        kind = getattr(provider, "kind", None)
+        options = getattr(provider, "options", {}) or {}
+        caps = options.get("max_price", {})
+        if kind == "ollama" or (kind == "openrouter" and options.get("free_only")
+                                 and all(caps.get(key) == 0 for key in ("prompt", "completion", "request", "image"))):
+            return 0.0
+        return floor
 
     def call(self, provider, method: str, **kwargs):
         """Shared paid-call gate for diagnostics and live benchmark subrequests."""

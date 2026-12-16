@@ -731,7 +731,8 @@ class BatchAnalysisService:
             "cache_hits": skipped["cache_hits"],
             "sha_duplicates": skipped["sha_duplicates"],
             "never_upload_excluded": skipped["never_upload_excluded"],
-            "selection_excluded": skipped["never_upload_excluded"],
+            "confirmed_screenshot_excluded": skipped["confirmed_screenshot_excluded"],
+            "selection_excluded": skipped["never_upload_excluded"] + skipped["confirmed_screenshot_excluded"],
             "library_never_upload_count": skipped.get("library_never_upload_count", 0),
             "paid_operation_held": skipped.get("paid_operation_held", 0),
             "paid_operation_hold_message": (
@@ -1211,7 +1212,7 @@ class BatchAnalysisService:
             Usage(input_tokens=max(8000, int(limits["budget.max_tokens"])), output_tokens=FULL_ANALYSIS_TOKEN_CAP),
             batch=True,
         )
-        if quote is None:
+        if quote is None or not 0 < quote < float("inf"):
             raise BatchLifecycleError("Batch 價格不完整，請先核對", "BATCH-COST-UNKNOWN")
         return quote
 
@@ -1637,6 +1638,8 @@ class BatchAnalysisService:
             "cache_hits": skipped["cache_hits"],
             "sha_duplicates": skipped["sha_duplicates"],
             "never_upload_excluded": skipped["never_upload_excluded"],
+            "confirmed_screenshot_excluded": skipped["confirmed_screenshot_excluded"],
+            "library_never_upload_count": skipped.get("library_never_upload_count", 0),
             "paid_operation_held": skipped.get("paid_operation_held", 0),
             "analysis_fingerprint": analysis_fp,
             "model": model,
@@ -3405,7 +3408,7 @@ class BatchAnalysisService:
             )
             return result
 
-    def get_detail(self, batch_id: str, *, item_page: int = 1, include_raw: bool = True) -> dict[str, Any] | None:
+    def get_detail(self, batch_id: str, *, item_page: int = 1, shard_page: int = 1, include_raw: bool = True) -> dict[str, Any] | None:
         batch = self.batches.get(batch_id)
         if batch is None:
             return None
@@ -3421,20 +3424,21 @@ class BatchAnalysisService:
         result["items"] = items[:page_size]
         result["item_page"] = item_page
         result["has_more_items"] = len(items) > page_size
-        input_path = Path(str(batch["local_input_path"])) if batch["local_input_path"] else None
-        result["actual_jsonl_bytes"] = input_path.stat().st_size if input_path and input_path.is_file() else 0
-        shard_rows = self.batches.list(limit=500)
-        result["shard_sizes"] = []
-        for shard in shard_rows:
-            if str(shard.get("job_id") or "") != str(batch["job_id"] or ""):
-                continue
-            shard_path = Path(str(shard["local_input_path"])) if shard.get("local_input_path") else None
-            result["shard_sizes"].append(
-                {
-                    "batch_id": str(shard["id"]),
-                    "bytes": shard_path.stat().st_size if shard_path and shard_path.is_file() else 0,
-                }
-            )
+        def describe(shard):
+            saved = shard.get("input_file_bytes")
+            local_path = shard.get("local_input_path")
+            try:
+                size = Path(local_path).stat().st_size if local_path else None
+            except OSError:
+                size = None
+            return {"batch_id": str(shard["id"]), "bytes": saved if saved is not None else size,
+                    "local_state": "保留" if size is not None else "已清或不存在" if saved is not None else "未知"}
+
+        current = describe(dict(batch))
+        result.update(actual_jsonl_bytes=current["bytes"], local_input_state=current["local_state"])
+        shards, total = self.batches.shard_page(batch["job_id"], batch_id, shard_page)
+        result.update(shard_sizes=[describe(row) for row in shards], shard_total=total,
+                      shard_page=shard_page, has_more_shards=shard_page * 100 < total)
         imported = int(batch["imported_items"] or 0)
         costs = self.batches.cost_summary(batch_id, item_ids=[str(item["id"]) for item in result["items"]])
         result.update({key: costs[key] for key in ("cost_complete", "unknown_cost_items", "known_cost")})

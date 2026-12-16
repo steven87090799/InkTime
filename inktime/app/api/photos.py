@@ -434,11 +434,7 @@ def queue_photo_ai(photo_id: str):
 def queue_exclusions_ai():
     payload = _payload()
     photo_ids = _batch_photo_ids(payload)
-    photo_ids = [
-        photo_id
-        for photo_id in photo_ids
-        if _repository().get_with_path(photo_id) is not None
-    ]
+    photo_ids = _repository().existing_requested_ids(photo_ids)
     try:
         return _queue_ai(
             photo_ids,
@@ -492,13 +488,16 @@ def queue_ai_mode_run():
         periods = usage_periods(str(settings.get("general.timezone", "Asia/Taipei")))
         with _repository().database.session() as connection:
             limit = _repository().available_slots(connection, periods, daily_limit, monthly)
-        identities, skipped = {}, {}
+        identities, skipped, scope_info = {}, {}, {}
+        offset = payload.get("offset", 0)
+        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+            abort(400, description="IMG-004 接續位置不合法")
         batches = _repository().eligible_photo_batches(
-            group_by=group_by, limit=limit, identities=identities, skipped=skipped,
+            group_by=group_by, limit=limit, identities=identities, skipped=skipped, scope_info=scope_info, offset=offset,
         )
         signature = request_fingerprint({
             "actor": actor, "plan": analysis_plan, "prices": prices, "batch_by": group_by,
-            "identities": identities, "groups": batches, "strategy": strategy,
+            "offset": offset, "identities": identities, "groups": batches, "strategy": strategy,
         })
         requested = payload.get("confirmation_id")
         request_key = (request.headers.get("Idempotency-Key") or "").strip() or (
@@ -522,7 +521,7 @@ def queue_ai_mode_run():
             return {
                 "error_code": "VLM-009", "confirmation_id": signature, "skipped": skipped,
                 "message": "請核對目前範圍、模型及費率，確認時一併送回 confirmation_id",
-                "photos": queued_now, "eligible_total": _repository().count_active_eligible(),
+                "photos": queued_now, **scope_info,
                 "estimate": current_app.extensions["inktime_job_service"].estimate(queued_now, strategy),
                 "confirmation_required": True,
             }, 409
@@ -587,6 +586,7 @@ def queue_ai_mode_run():
                 try:
                     snapshot = {
                         "pricing_fp": pricing_fp,
+                        "scope_info": scope_info,
                         "skipped": skipped,
                         "analysis_fingerprint": analysis_fingerprint,
                         "analysis_spec": analysis_plan,
@@ -640,6 +640,7 @@ def queue_ai_mode_run():
                     failures.append({"group": batch["group"], **_ai_job_error(exc)})
             response = {
                 "jobs": jobs, "queued": sum(job["queued"] for job in jobs), "batch_by": group_by,
+                **snapshot.get("scope_info", {}),
                 "skipped": snapshot.get("skipped", {}), "failed": failures,
             }
             if failures:

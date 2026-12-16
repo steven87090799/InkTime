@@ -405,6 +405,17 @@ class AnalysisBatchRepository:
 
         return self.list(statuses={"upload_unknown", "submission_unknown"}, limit=limit, owner_id=owner_id, offset=offset)
 
+    def shard_page(self, job_id, batch_id, page):
+        where, value = ("job_id=?", job_id) if job_id else ("id=?", batch_id)
+        with self.database.session() as connection:
+            connection.execute("BEGIN")
+            total = connection.execute(f"SELECT COUNT(*) FROM analysis_batches WHERE {where}", (value,)).fetchone()[0]  # noqa: S608
+            rows = connection.execute(
+                f"SELECT id,local_input_path,input_file_bytes FROM analysis_batches WHERE {where} "  # noqa: S608
+                "ORDER BY created_at,id LIMIT 100 OFFSET ?", (value, (page - 1) * 100)
+            )
+            return [dict(row) for row in rows], total
+
     def list_for_job(self, job_id: str, *, limit: int = 500) -> List[dict]:
         with self.database.session() as connection:
             rows = connection.execute(

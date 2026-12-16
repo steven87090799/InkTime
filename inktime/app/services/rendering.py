@@ -982,7 +982,8 @@ class RenderService:
         row = analysis
         if row is None:
             return ""
-        return str(row.get("side_caption") or "").strip()
+        from inktime.app.domain.analysis.schema import visible_caption
+        return visible_caption(str(row.get("side_caption") or ""))
 
     def _caption(self, photo_id: str) -> str:
         if content_mode(self.settings) == "photo_only":
@@ -1124,7 +1125,8 @@ class RenderService:
             ).fetchone()
         if row is None:
             return ""
-        return str(row["side_caption"] or "").strip()
+        from inktime.app.domain.analysis.schema import visible_caption
+        return visible_caption(str(row["side_caption"] or ""))
 
     def _draw_footer_caption(
         self, draw, text: str, *, x: int, top: int, bottom: int, width: int, fill: str = "black"

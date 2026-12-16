@@ -168,8 +168,11 @@ def _run(provider, path: Path, *, resume: bool, recovered_id: str | None) -> int
             if receipt.get("version") != 1 or receipt.get("endpoint") != ENDPOINT:
                 raise ValueError("不相容的 receipt")
             if receipt.get("state") == "harvested":
-                print(json.dumps(receipt["summary"], ensure_ascii=False))
-                return 0 if receipt["summary"]["accepted"] else 1
+                pending = receipt.get("cleanup_pending_file_ids",
+                                      receipt.get("cleanup_failed_file_ids", receipt.get("remote_file_ids", [])))
+                print(json.dumps({"summary": receipt["summary"], "cleanup_pending_file_ids": pending,
+                                  "cleanup_status": receipt.get("cleanup_status", "unknown")}, ensure_ascii=False))
+                return 0 if receipt["summary"]["accepted"] and not pending else 1
             remote_id = receipt.get("remote_batch_id")
             if not remote_id and recovered_id:
                 remote = provider.retrieve_batch(recovered_id)
@@ -217,7 +220,8 @@ def _run(provider, path: Path, *, resume: bool, recovered_id: str | None) -> int
                 files.append(file_path)
         summary = _validate_outputs(remote, receipt["custom_ids"], files)
         cleanup_ids = sorted({receipt.get("input_file_id"), remote.get("output_file_id"), remote.get("error_file_id")} - {None, ""})
-        receipt.update(state="harvested" if summary["accepted"] else "review", summary=summary, remote_status=remote.get("status"), remote_file_ids=cleanup_ids)
+        receipt.update(state="harvested" if summary["accepted"] else "review", summary=summary, remote_status=remote.get("status"), remote_file_ids=cleanup_ids,
+                       cleanup_status="pending" if summary["accepted"] else "held", cleanup_pending_file_ids=cleanup_ids.copy())
         _save(path, receipt)  # Persist sanitized analyses and full usage before remote cleanup.
         print(json.dumps(summary, ensure_ascii=False))
         if not summary["accepted"]:
@@ -225,13 +229,18 @@ def _run(provider, path: Path, *, resume: bool, recovered_id: str | None) -> int
         cleanup_failed = []
         for file_id in cleanup_ids:
             try:
-                provider.delete_remote_file(file_id)
+                deleted = provider.delete_remote_file(file_id)
+                if not isinstance(deleted, dict) or deleted.get("id") != file_id or deleted.get("deleted") is not True:
+                    raise ValueError("遠端未確認刪除")
+                receipt["cleanup_pending_file_ids"].remove(file_id)
+                _save(path, receipt)
             except Exception:
                 cleanup_failed.append(file_id)
                 print(json.dumps({"cleanup": "manual_follow_up_required", "file_id": file_id}))
         receipt["cleanup_failed_file_ids"] = cleanup_failed
+        receipt["cleanup_status"] = "partial" if cleanup_failed else "completed"
         _save(path, receipt)
-        return 0 if summary["accepted"] else 1
+        return 1 if cleanup_failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:

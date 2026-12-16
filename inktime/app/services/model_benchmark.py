@@ -105,9 +105,16 @@ class BenchmarkAxis:
 
     @property
     def label(self) -> str:
+        return self.label_for_cap(self.live_cap)
+
+    @property
+    def live_cap(self) -> int:
+        return 3072 if self.variants_enabled else 2048
+
+    def label_for_cap(self, cap: int) -> str:
         return (
             f"{self.provider}/{self.model} | {self.image_max_side}px | "
-            f"{self.prompt_profile} | output_cap={3072 if self.variants_enabled else 2048} | "
+            f"{self.prompt_profile} | output_cap={cap} | "
             f"reasoning={self.reasoning_effort}"
         )
 
@@ -630,7 +637,7 @@ class ModelBenchmarkService:
         metrics["input_tokens"] += usage.input_tokens
         metrics["cached_tokens"] += usage.cached_tokens
         metrics["cache_write_tokens"] += usage.cache_write_tokens
-        metrics["uncached_tokens"] += max(0, usage.input_tokens - usage.cached_tokens)
+        metrics["uncached_tokens"] += max(0, usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens)
         metrics["output_tokens"] += usage.output_tokens
         metrics["reasoning_tokens"] += usage.reasoning_tokens
         if usage.provider_reported_cost is not None:
@@ -682,7 +689,13 @@ class ModelBenchmarkService:
             images = [Path(str(record["path"])) for record in selected]
             report["selected_count"] = len(images)
             report["excluded_counts"] = excluded
+            seen = set()
             for axis in axes:
+                label = axis.label_for_cap(FULL_ANALYSIS_TOKEN_CAP)
+                key = (label, json.dumps(axis.options, sort_keys=True))
+                if key in seen:
+                    continue
+                seen.add(key)
                 provider = self._provider(axis)
                 axis_images = _resize_fixture_images(
                     images, Path(directory) / f"offline-{len(report['axes']):03d}", axis.image_max_side
@@ -714,8 +727,8 @@ class ModelBenchmarkService:
                 metrics["avg_image_bytes"] = _average(item.get("image_bytes", 0) for item in request_metrics)
                 metrics["avg_system_prompt_chars"] = _average(item.get("prompt_chars", 0) for item in request_metrics)
                 metrics["avg_schema_chars"] = _average(item.get("schema_chars", 0) for item in request_metrics)
-                report["axes"].append({"axis": axis.label, "metrics": metrics})
-                report["contract_metrics"].append({"axis": axis.label, "metrics": metrics})
+                report["axes"].append({"axis": label, "metrics": metrics})
+                report["contract_metrics"].append({"axis": label, "metrics": metrics})
         return report
 
     def run_live(
@@ -831,7 +844,7 @@ class ModelBenchmarkService:
                                 model=axis.model,
                                 detail="high",
                                 stage="single",
-                                max_tokens=3072 if axis.variants_enabled else 2048,
+                                max_tokens=axis.live_cap,
                                 caption_controls=(
                                     _caption_controls(axis.variants_enabled)
                                     if axis.prompt_profile == "advanced"
@@ -1048,19 +1061,22 @@ def markdown_report(report: dict[str, Any]) -> str:
             "- max_cost: bounded post-response stop; unknown cost stops subsequent Provider requests and is never treated as zero.",
         )
     if report["mode"] == "live-quality":
-        lines.extend(
+        lines[-3:-3] = (
             [
                 "- cost_denominator: `attempted_photos`.",
                 "- quality_metrics_scope: `schema_valid_only`; ranking_metrics_scope: `schema_valid_and_rank_labeled_only`.",
             ]
         )
+    def cell(value):
+        return " ".join(str(value).splitlines()).replace("\\", "\\\\").replace("|", "\\|")
+
     for item in report["axes"]:
-        metrics = item["metrics"]
+        metrics = {key: cell(value) for key, value in item["metrics"].items()}
         lines.append(
             "| {axis} | {selected_photos} | {attempted_photos} | {schema_valid_photos} | "
             "{quality_coverage_rate} | {ranking_coverage_rate} | {provider_requests} | {success_count} | "
             "{known_cost_total} | {cost_complete} | {avg_cost_per_attempted_photo} | {unknown_cost_count} |".format(
-                axis=item["axis"], **metrics
+                axis=cell(item["axis"]), **metrics
             )
         )
     lines.extend(

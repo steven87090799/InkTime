@@ -625,7 +625,6 @@ def test_concurrent_schedulers_claim_one_poll_side_effect(app, monkeypatch):
     def retrieve(_batch_id):
         with poll_lock:
             poll_calls["count"] += 1
-        time.sleep(0.05)
         return {
             "id": "remote-live",
             "status": "in_progress",
@@ -634,18 +633,23 @@ def test_concurrent_schedulers_claim_one_poll_side_effect(app, monkeypatch):
 
     fake.retrieve_batch = retrieve
     monkeypatch.setattr(service, "_provider", lambda _provider_id, _plan: fake)
-    original_claim = repository.claim_poll
+    original_claim = service.batches.claim_poll
+    claims = []
     claim_barrier = threading.Barrier(2)
 
     def synchronized_claim(*args, **kwargs):
-        result = original_claim(*args, **kwargs)
         claim_barrier.wait(timeout=5)
+        result = original_claim(*args, **kwargs)
+        with poll_lock:
+            claims.append((args[3], result))
         return result
 
-    monkeypatch.setattr(repository, "claim_poll", synchronized_claim)
+    monkeypatch.setattr(service.batches, "claim_poll", synchronized_claim)
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _value: service.poll_due(limit=1), range(2)))
 
+    assert len(claims) == 2 and claims[0][0] == claims[1][0]
+    assert sum(success for _, success in claims) == 1
     assert sum(result["polled"] for result in results) == 1
     assert poll_calls["count"] == 1
     assert dict(repository.get("concurrent-poll"))["status"] == "in_progress"
@@ -1498,7 +1502,26 @@ def test_terminal_import_pending_cleanup_never_reimports_results(
         assert final["cleanup_status"] == "completed"
 
 
-def test_terminal_import_cleanup_claims_are_concurrent_and_idempotent(app, tmp_path):
+def _race_terminal_reads(service, batch_id, monkeypatch):
+    get = service.batches.get
+    barrier = threading.Barrier(2)
+    local = threading.local()
+
+    def read(*args, **kwargs):
+        row = get(*args, **kwargs)
+        if not getattr(local, "read", False):
+            local.read = True
+            assert row["cleanup_status"] not in {"completed", "not_required"}
+            barrier.wait(timeout=5)
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.batches, "get", read)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            return list(executor.map(lambda _: service.import_batch(batch_id), range(2)))
+
+
+def test_terminal_import_cleanup_claims_are_concurrent_and_idempotent(app, tmp_path, monkeypatch):
     service, fake, repository, batch_id = _prepare_terminal_import_case(
         app, tmp_path, "completed_with_errors", "partial", remote_files=True
     )
@@ -1510,23 +1533,13 @@ def test_terminal_import_cleanup_claims_are_concurrent_and_idempotent(app, tmp_p
         job_items_before = [
             dict(row) for row in connection.execute("SELECT * FROM job_items WHERE job_id=?", (job_id,))
         ]
-    original_delete = fake.delete_remote_file
-    delete_lock = threading.Lock()
-
-    def slow_delete(file_id: str):
-        with delete_lock:
-            result = original_delete(file_id)
-            time.sleep(0.05)
-            return result
-
-    fake.delete_remote_file = slow_delete
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(lambda _value: service.import_batch(batch_id), range(2)))
+    results = _race_terminal_reads(service, batch_id, monkeypatch)
 
     assert results == [
         {"batch_id": batch_id, "cleanup_only": True},
         {"batch_id": batch_id, "cleanup_only": True},
     ]
+    assert service.import_batch(batch_id) == {"batch_id": batch_id, "already_imported": True}
     final = dict(repository.get(batch_id))
     assert final["status"] == batch_before["status"]
     assert final["remote_status"] == batch_before["remote_status"]
@@ -2623,13 +2636,13 @@ def test_terminal_frozen_plan_cleanup_is_safe_for_two_schedulers_and_retry_repla
     item_before = dict(repository.items(batch_id)[0])
     monkeypatch.setattr(service, "_enqueue_import", lambda *_args, **_kwargs: "held")
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(lambda _value: service.import_batch(batch_id), range(2)))
+    results = _race_terminal_reads(service, batch_id, monkeypatch)
 
     assert results == [
         {"batch_id": batch_id, "cleanup_only": True},
         {"batch_id": batch_id, "cleanup_only": True},
     ]
+    assert service.import_batch(batch_id) == {"batch_id": batch_id, "already_imported": True}
     service.retry_cleanup(batch_id)
     service.import_batch(batch_id)
     final = dict(repository.get(batch_id))

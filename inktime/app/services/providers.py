@@ -152,7 +152,7 @@ class ProviderService:
     def operational_revision(provider: dict[str, Any]) -> str:
         return provider_revision(provider)
 
-    def route_snapshot(self) -> list[dict]:
+    def route_snapshot(self, *, rows=None) -> list[dict]:
         """Allowlisted ordered routing identity for an Analysis Plan."""
         return [
             {
@@ -165,17 +165,18 @@ class ProviderService:
                    if row.get("kind") == "openai" and row.get("options", {}).get("api_mode") == "responses" else {}),
             }
             for row in sorted(
-                (row for row in self.repository.list() if row["enabled"] and row.get("usage_scope", "normal") == "normal"),
+                (row for row in (self.repository.list() if rows is None else rows) if row["enabled"] and row.get("usage_scope", "normal") == "normal"),
                 key=lambda row: (int(row.get("priority") or 100), str(row.get("name") or row["id"])),
             )
         ]
 
-    def usable_route_snapshot(self) -> list[dict]:
+    def usable_route_snapshot(self, *, rows=None) -> list[dict]:
         """Return enabled, configured Vision routes without making paid/network calls."""
 
         analysis_model = effective_analysis_model(self.settings).strip()
         usable_ids: set[str] = set()
-        for row in self.repository.list():
+        rows = self.repository.list() if rows is None else rows
+        for row in rows:
             if not (
                 bool(row.get("enabled"))
                 and bool(row.get("supports_vision"))
@@ -199,7 +200,7 @@ class ProviderService:
             except ValueError:
                 continue
             usable_ids.add(str(row["id"]))
-        return [item for item in self.route_snapshot() if str(item["provider_id"]) in usable_ids]
+        return [item for item in self.route_snapshot(rows=rows) if str(item["provider_id"]) in usable_ids]
 
     def complementary_route(self, lane: str, provider_id: str | None = None) -> list[dict]:
         """An explicit single-provider lane never inherits the normal failover route."""

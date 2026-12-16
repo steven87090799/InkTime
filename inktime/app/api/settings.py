@@ -919,7 +919,7 @@ def costs_page():
     with database.session() as connection:
         summary = connection.execute(
             f"""
-            SELECT COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :day_start AND started_at < :day_end THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) today,
+            SELECT MIN(started_at) AS first_usage_at,COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :day_start AND started_at < :day_end THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) today,
                    COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :week_start AND started_at <= :now THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) week,
                    COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :month_start AND started_at < :month_end THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) month,
                    COALESCE(SUM(CASE WHEN cost_source='unknown' AND {evidence} THEN 1 ELSE 0 END),0) unknown_count,

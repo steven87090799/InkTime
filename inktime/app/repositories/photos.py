@@ -1323,6 +1323,14 @@ class PhotoRepository:
         )
         return result
 
+    def existing_requested_ids(self, photo_ids: Sequence[str]) -> list[str]:
+        with self.database.session() as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT p.id FROM json_each(?) j JOIN photos p ON p.id=j.value "
+                "JOIN libraries l ON l.id=p.library_id ORDER BY j.key",
+                (json.dumps(list(dict.fromkeys(photo_ids))),),
+            )]
+
     def get_with_path(self, photo_id: str):
         with self.database.session() as connection:
             return connection.execute(
@@ -1877,26 +1885,35 @@ class PhotoRepository:
         return [photo_id for photo_id in requested if photo_id in allowed][: max(1, limit)]
 
     def eligible_photo_batches(
-        self, *, group_by: str, limit: int, include_all_active: bool = False, identities=None, skipped=None
+        self, *, group_by: str, limit: int, include_all_active: bool = False, identities=None, skipped=None, scope_info=None, offset: int = 0
     ) -> list[tuple[str, list[str]]]:
         """完整照片庫模式以年份或第一層資料夾拆成可暫停／續跑的既有工作。"""
-        where = "p.lifecycle_status='active' AND COALESCE(p.never_upload,0)=0"
+        where = ("p.lifecycle_status='active' AND COALESCE(p.never_upload,0)=0 "
+                 "AND EXISTS (SELECT 1 FROM libraries l WHERE l.id=p.library_id AND l.enabled=1)")
         if not include_all_active:
             where += " AND p.eligible=1 AND p.exclusion_status IN ('eligible','manually_restored')"
         remaining = max(0, min(int(limit), 100_000))
         with self.database.session() as connection:
+            if scope_info is not None:
+                connection.execute("BEGIN")
+                total = connection.execute(f"SELECT COUNT(*) FROM photos p WHERE {where}").fetchone()[0]  # noqa: S608
+                leftover = max(0, total - offset - remaining)
+                scope_info.update(eligible_total=total, selection_limit=remaining, offset=offset,
+                                  remaining=leftover, next_offset=offset + remaining if leftover and remaining else None,
+                                  remaining_reason=("per_run_limit" if remaining == 100_000 else "quota") if leftover else None,
+                                  continuation="同一範圍依 next_offset 重新預覽，額度不足請待額度恢復。")
             rows = connection.execute(
                 f"""
                 SELECT p.id,p.relative_path,p.captured_at,p.created_at,p.sha256,p.exif_json,p.screenshot_likelihood
                 FROM photos p WHERE {where}
-                ORDER BY EXISTS (
+                ORDER BY CASE WHEN ? THEN 0 ELSE EXISTS (
                     SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id
                     AND a.schema_version IN (4,5,6) AND a.score_kind='semantic'
                     AND a.ranking_score IS NOT NULL
-                ),COALESCE(p.captured_at,p.created_at),p.relative_path,p.id
-                LIMIT ?
+                ) END,COALESCE(p.captured_at,p.created_at),p.relative_path,p.id
+                LIMIT ? OFFSET ?
                 """,
-                (remaining,),
+                (scope_info is not None, remaining, offset),
             ).fetchall()
         groups: dict[str, list[str]] = {}
         seen = set()

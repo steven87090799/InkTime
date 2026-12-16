@@ -489,6 +489,11 @@ class OpenAICompatibleProvider(VisionProvider):
         # Keys stay in memory, never enter logs, evidence or process specs.
         return (self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest(), resource)
 
+    def inspect_free_daily_quota(self) -> dict:
+        # Do not replenish or debit the dispatch cache from a dashboard read.
+        result = self._read_free_daily_quota()
+        return {**result, "observed_at": datetime.now(timezone.utc).isoformat(), "estimated": False}
+
     def free_daily_quota(self) -> dict[str, int]:
         with _FREE_METADATA_LOCK:
             key = self._free_metadata_key("quota:" + datetime.now(timezone.utc).date().isoformat())

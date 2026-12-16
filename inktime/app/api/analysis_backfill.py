@@ -129,7 +129,7 @@ def complementary_free_quota():
     router = None
     try:
         router = service.providers.build_router(service.providers.complementary_route("openrouter_daily"))
-        return router.channels[0].provider.free_daily_quota()
+        return router.channels[0].provider.inspect_free_daily_quota()
     except (ValueError, RuntimeError):
         return {"message": "無法確認剩餘免費次數；未呼叫模型，也不會啟用付費接續"}, 409
     finally:

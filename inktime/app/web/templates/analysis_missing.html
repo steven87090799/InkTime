@@ -100,7 +100,7 @@
   document.getElementById('check-free-quota').addEventListener('click', event => window.inktimeRunAction({button:event.currentTarget, status:dualMessage}, async () => {
     const response = await window.inktimeFetch('/api/v1/analysis/complementary/free-quota');
     const data = await response.json();
-    window.inktimeSetStatus(dualMessage, response.ok ? `OpenRouter 今日免費：已用 ${data.used}／${data.limit}，剩餘 ${data.remaining} 次（UTC 日重置）` : data.message, response.ok ? 'success' : 'error');
+    window.inktimeSetStatus(dualMessage, response.ok ? `OpenRouter 今日免費：已用 ${data.used}／${data.limit}，剩餘 ${data.remaining} 次（UTC 日重置，供應商回報時間 ${data.observed_at}，非預估）` : data.message, response.ok ? 'success' : 'error');
   }));
   async function change(button, path, payload) {
     return window.inktimeRunAction({button, status: message}, async () => {

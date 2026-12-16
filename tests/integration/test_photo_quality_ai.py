@@ -987,7 +987,7 @@ def test_cache_wait_deadline_covers_one_vision_request(app, tmp_path, monkeypatc
     assert leases and set(leases) == {252}
 
 
-def test_full_v5_json_uses_semantic_ranking_independent_of_gps(app, tmp_path):
+def test_full_v6_json_uses_semantic_ranking_independent_of_gps(app, tmp_path):
     photo_id = _scan(app, tmp_path)[0]
     _setting(app, "analysis.ai_mode", "eligible")
     with app.extensions["inktime_database"].session() as connection:

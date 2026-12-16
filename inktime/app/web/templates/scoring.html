@@ -12,7 +12,7 @@
 
 <section class="metrics">
   <article><span>目前版本</span><strong>{{ current_profile.name }}</strong></article>
-  <article><span>版本數</span><strong>{{ versions|length }}</strong></article>
+  <article><span>版本數</span><strong>{{ version_count }}</strong></article>
   <article><span>可送圖 Provider</span><strong>{{ provider_count }}</strong></article>
   <article><span>已有評分照片</span><strong>{{ distribution.count }}</strong></article>
   <article><span>原始分中位數</span><strong>{{ distribution.median if distribution.median is not none else '—' }}</strong></article>
@@ -72,6 +72,8 @@
 
 <section class="panel">
   <h2>規則版本歷史</h2>
+  {% if version_page > 1 %}<a href="?page={{ version_page-1 }}">較新版本</a>{% endif %}
+  {% if version_page*50 < version_count %}<a href="?page={{ version_page+1 }}">較舊版本</a>{% endif %}
   <div class="table-wrap"><table><thead><tr><th>版本</th><th>契約與權重</th><th>最愛</th><th>建立時間</th><th>操作</th></tr></thead><tbody>
   {% for version in versions %}
     <tr><td><strong>{{ version.name }}</strong>{% if version.is_active %}<small>目前使用中</small>{% endif %}</td><td>{% if version.ranking_contract_version == 4 %}Vision v4：回憶 {{ version.memory_weight }}／視覺 {{ version.visual_weight }}／本機品質 {{ version.local_weight }}{% else %}舊版：回憶 {{ version.memory_weight }}／美感 {{ version.beauty_weight }}／技術 {{ version.technical_weight }}／情緒 {{ version.emotion_weight }}{% endif %}</td><td>{% if version.ranking_contract_version == 4 %}+{{ prompt_preview.favorite_special_level_boost }} 級{% else %}+{{ version.legacy_favorite_score_bonus }} 分{% endif %}</td><td>{{ version.created_at|human_datetime }}</td><td>{% if g.user.role == 'administrator' and not version.is_active and version.ranking_contract_version == 4 %}<button class="secondary restore-profile" data-id="{{ version.id }}">還原此版本</button>{% else %}—{% endif %}</td></tr>
@@ -180,7 +182,7 @@
           : `${usage.cost_source === 'provider_reported' ? 'Provider' : '估算'} ${money(usage.cost)}`;
       result.replaceChildren(
         cards,
-        element('h3', `${data.score_band}｜${analysis.caption}`),
+        element('h3', `${data.score_band}｜${analysis.side_caption || '模型未提供短句'}`),
         element('p', JSON.stringify(analysis.content_filter)),
         element('p', `類型：${(analysis.types || []).join('、')}`),
         element('small', `${data.profile.name} · ${usage.provider}/${usage.model} · ${usage.input_tokens + usage.output_tokens} Token · ${costSummary} · ${usage.latency_ms} ms`),
