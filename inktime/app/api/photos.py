@@ -692,7 +692,7 @@ def photo_detail(photo_id: str):
         with current_app.extensions["inktime_thumbnail_cache"].acquire_existing(str(photo["sha256"]), 1600) as cached:
             retained_preview = cached is not None
     photo_place = PhotoLocationRepository(current_app.extensions["inktime_database"]).get(photo)
-    location_name = (photo_place.display_label if photo_place else "") or current_app.extensions["inktime_location_resolver"].resolve(
+    location_name = (photo_place.display_label if photo_place else "") or ("臺灣" if photo_place and photo_place.precision == "boundary" else "") or current_app.extensions["inktime_location_resolver"].resolve(
         photo["gps_lat"],
         photo["gps_lon"],
         max_distance_km=float(
@@ -734,7 +734,7 @@ def photo_detail(photo_id: str):
             (photo_id, history_offset),
         ).fetchall()
         events = connection.execute(
-            "SELECT * FROM photo_events WHERE photo_id=? ORDER BY created_at DESC LIMIT 100", (photo_id,)
+            "SELECT * FROM photo_events WHERE photo_id=? ORDER BY created_at DESC,id DESC LIMIT 100", (photo_id,)
         ).fetchall()
     analysis_rows = []
     if preferred_analysis is not None:
@@ -806,6 +806,9 @@ def photo_detail(photo_id: str):
                 raw_analysis = {}
             if isinstance(raw_analysis, dict) and isinstance(raw_analysis.get("visible_detail"), str):
                 analysis["visible_detail"] = raw_analysis["visible_detail"]
+            orientation_record = raw_analysis.get("visual_orientation") if isinstance(raw_analysis, dict) else None
+            if isinstance(orientation_record, dict):
+                analysis["recorded_orientation"] = orientation_record
             exclusion = raw_analysis.get("display_exclusion") if isinstance(raw_analysis, dict) else None
             if isinstance(exclusion, dict):
                 labels = {

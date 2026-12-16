@@ -849,8 +849,8 @@ class RenderService:
         latitude, longitude = photo["gps_lat"], photo["gps_lon"]
         if latitude is None or longitude is None:
             return landmark
-        location = place.administrative_label if place and place.source != "offline-city-index" else ""
-        if not location and self.locations is not None:
+        location = place.administrative_label if place and not place.source.startswith("offline-city-index") else ""
+        if not location and self.locations is not None and not (place and place.precision == "boundary"):
             location = self.locations.resolve(
                 latitude, longitude,
                 max_distance_km=float(self.settings.get("render.location_max_distance_km", 80)),

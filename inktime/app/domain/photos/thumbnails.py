@@ -83,6 +83,8 @@ class ThumbnailCache:
 
     @staticmethod
     def _validate(path: Path, size: int) -> bool:
+        if path.is_symlink():
+            return False
         try:
             with Image.open(path) as image:
                 if image.format != "JPEG":
@@ -123,8 +125,7 @@ class ThumbnailCache:
         temporary: Path | None = None
         if destination.is_file() and self._validate(destination, size):
             # Cache hits refresh recency for cleanup without rewriting the generated thumbnail.
-            cached_stat = destination.stat()
-            os.utime(destination, ns=(time.time_ns(), cached_stat.st_mtime_ns))
+            os.utime(destination, None)
             return destination
         if destination.exists():
             destination.unlink()
@@ -175,14 +176,27 @@ class ThumbnailCache:
     @contextmanager
     def acquire_existing(self, content_hash: str, size: int):
         """Read a retained preview without requiring or recreating the original."""
-        for candidate_size in sorted(self.ALLOWED_SIZES, reverse=True):
-            if candidate_size > size:
-                continue
-            _, destination = self._destination(content_hash, candidate_size)
-            with self._generation_lock(destination.stem) as acquired:
-                assert acquired
-                if destination.is_file() and self._validate(destination, candidate_size):
-                    yield destination
+        normalized, _ = self._destination(content_hash, size)
+        sizes = sorted(self.ALLOWED_SIZES, key=lambda n: (n > size, abs(size - n)))
+        for version in (f"-{DERIVATIVE_VERSION}", "-v1", ""):
+            for candidate_size in sizes:
+                destination = self.root / f"{normalized}{version}-{candidate_size}.jpg"
+                with self._generation_lock(destination.stem) as acquired:
+                    assert acquired
+                    if (destination.is_symlink() or not destination.is_file()
+                            or not self._validate(destination, candidate_size)):
+                        continue
+                    os.utime(destination, None)
+                    if candidate_size <= size:
+                        yield destination
+                    else:
+                        # Only a bounded, validated retained JPEG is decoded.
+                        with tempfile.TemporaryDirectory(dir=self.root) as work:
+                            small = Path(work) / "thumbnail.jpg"
+                            with Image.open(destination) as image:
+                                image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                                image.convert("RGB").save(small, format="JPEG", quality=AI_IMAGE_JPEG_QUALITY)
+                            yield small
                     return
         yield None
 
@@ -215,9 +229,11 @@ class ThumbnailCache:
                 continue
             entries.identity[path] = _identity(stat)
             stem = path.stem.split("-", 1)[0].casefold()
-            size_text = path.stem.rsplit("-", 1)[-1]
-            size = int(size_text) if size_text.isdigit() else 0
-            entries.append((path, stat.st_size, stat.st_atime, size, stem))
+            parsed = re.fullmatch(r"[a-f0-9]{64}(?:-v[12])?-(512|1024|1600)", path.stem)
+            size = int(parsed[1]) if parsed else 0
+            # Only generation and real use touch mtime. Maintenance JPEG
+            # validation can change atime even on a read-only descriptor.
+            entries.append((path, stat.st_size, stat.st_mtime, size, stem))
             if maximum is not None and len(entries) >= maximum:
                 break
         return entries
@@ -252,12 +268,9 @@ class ThumbnailCache:
                             continue
                         retained = retained_lookup([stem]) if retained_lookup else active_hashes
                         if stem in retained and size in self.ALLOWED_SIZES:
-                            if size == 512:
-                                if self._validate(path, size):
-                                    continue
-                            elif self._validate(path, size):
+                            if self._validate(path, size):
                                 _, basic = self._destination(stem, 512)
-                                if not self._validate(basic, 512):
+                                if path == basic or basic.is_symlink() or not self._validate(basic, 512):
                                     continue
                         path.unlink()
                         released += length
@@ -291,7 +304,7 @@ class ThumbnailCache:
             try:
                 stat = path.stat()
                 identity = getattr(inventory, "identity", {}).get(path, _identity(stat))
-                if identity != _identity(stat) or length != stat.st_size or accessed != stat.st_atime:
+                if identity != _identity(stat) or length != stat.st_size or accessed != stat.st_mtime:
                     continue
                 orphan = not _SHA256.fullmatch(stem) or stem not in active_hashes or size not in self.ALLOWED_SIZES
                 if not orphan and path in validate:
@@ -301,8 +314,14 @@ class ThumbnailCache:
                     if identity[:4] != after[:4] or identity[-1] != after[-1]:
                         continue
                     identity = after
-                if not orphan and size == 512:
-                    continue
+                if not orphan:
+                    _, basic = self._destination(stem, 512)
+                    if path == basic:
+                        continue
+                    if path not in validate or basic.is_symlink() or not self._validate(basic, 512):
+                        continue
+                    if size == 512:
+                        orphan = True
                 candidate = (*row, identity)
                 if orphan or (retention_seconds and now - accessed > retention_seconds):
                     selected[path] = candidate

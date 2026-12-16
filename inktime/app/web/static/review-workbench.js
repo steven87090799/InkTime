@@ -74,7 +74,7 @@
         <div class="review-image-stage"><img loading="lazy" style="--review-rotation:${rotation}deg;--review-scale:${scale}" src="${escapeHtml(p.thumbnail_url)}" alt="照片縮圖，額外順時針旋轉 ${rotation} 度"></div>
         <div class="review-card-body">
           <span class="review-release-status${held ? ' is-held' : ''}" role="status">${releaseLabel}</span>
-          <strong>${escapeHtml(p.caption_override || p.side_caption || '尚未有短文案')}</strong>
+          <strong data-preserve-timestamps>${escapeHtml(p.caption_override || p.side_caption || '尚未有短文案')}</strong>
           <small>${escapeHtml(p.review_state)} · ${escapeHtml(p.review_taken_at || '日期未知')} · ${p.score_kind === 'semantic' ? 'AI 已完成' : 'AI 尚未分析'} · ${escapeHtml(p.analysis_provider || '—')}／${escapeHtml(p.analysis_model || '—')}</small>
           <small>${scores} · 內容分類最低信心 ${escapeHtml(p.confidence ?? '—')}</small>
           <small>${escapeHtml(reason)}${confidenceText} · ${p.low_confidence ? '低信心' : ''}</small>

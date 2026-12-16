@@ -370,11 +370,12 @@ class PhotoAnalysisService:
                 "value": values.get(key, "—"),
                 "threshold": check_thresholds.get(key, "—"),
                 "hit": bool(hit),
-                "enabled": bool(
+                "mandatory": key == "screenshot_strong",
+                "enabled": key == "screenshot_strong" or (bool(policy_settings["analysis.prefilter_enabled"]) and bool(
                     policy_settings["analysis.prefilter_screenshots"]
                     if key in screenshot_checks
                     else policy_settings["analysis.prefilter_low_quality"]
-                ),
+                )),
             }
             for key, hit in policy["evidence"]["checks"].items()
         ]

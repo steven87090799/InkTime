@@ -1143,8 +1143,9 @@ class PhotoRepository:
                 self._mark_library_ranking_dirty(connection, str(scan["library_id"]), now)
             connection.execute(
                 """
-                UPDATE scan_runs SET status='completed',reconciliation_status='confirmed',
-                    missing_marked_count=?,warning_code=NULL
+                UPDATE scan_runs SET status=CASE WHEN failed_count>0 THEN 'completed_with_warnings' ELSE 'completed' END,
+                    reconciliation_status='confirmed',missing_marked_count=?,
+                    warning_code=CASE WHEN failed_count>0 THEN 'SCAN-PHOTO-WARNINGS' END
                 WHERE id=?
                 """,
                 (int(cursor.rowcount), scan_id),

@@ -21,6 +21,13 @@ class PhotoLocationEnrichmentService:
         self.cities = cities
         self.districts = districts or DistrictResolver()
 
+    @staticmethod
+    def _current(place):
+        if not place or place.source in {"offline-city-index", "nlsc-1120317-sanhe"}:
+            return False
+        return (place.precision == "boundary" or place.source == "offline-city-index-v2"
+                or bool(place.city or place.full_address or place.district))
+
     def enrich(self, photo):
         if not self.settings.get('location.auto_enrich', True) or not photo['sha256']:
             return None
@@ -28,15 +35,15 @@ class PhotoLocationEnrichmentService:
             return None
         try:
             existing = self.repository.get(photo)
-            if existing is not None and (existing.district or existing.city or existing.full_address or existing.source == "offline-city-index"):
+            if self._current(existing):
                 return existing
-            version = 'offline-nlsc-1120317-cities-v1'
+            version = 'offline-nlsc-1120317-cities-v2'
             place = self.repository.cached(photo['gps_lat'], photo['gps_lon'], provider=version, language='zh-Hant')
             if place is None:
                 place = self.districts.resolve(photo['gps_lat'], photo['gps_lon'])
                 if place is None:
                     city = self.cities.resolve(photo['gps_lat'], photo['gps_lon'])
-                    place = PhotoPlace(city=city, source='offline-city-index',
+                    place = PhotoPlace(city=city, source='offline-city-index-v2',
                                        precision='approximate_city' if city else 'unavailable')
                 self.repository.cache(photo['gps_lat'], photo['gps_lon'], place, provider=version, language='zh-Hant')
             return self.repository.save_address(photo['id'], photo['sha256'], photo['gps_lat'], photo['gps_lon'], place)
@@ -76,7 +83,7 @@ class PhotoLocationEnrichmentService:
             try:
                 if row['cached_sha'] == row['sha256'] and row['cached_gps'] == coordinate_key(row['gps_lat'], row['gps_lon']):
                     cached = self.repository.matching_place(row, row["cached_place"], row["cached_gps"])
-                    if cached and (cached.district or cached.city or cached.full_address or cached.source == "offline-city-index"):
+                    if self._current(cached):
                         continue
             except (ValueError, TypeError):
                 pass

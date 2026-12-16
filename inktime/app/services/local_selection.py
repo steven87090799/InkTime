@@ -110,11 +110,9 @@ class LocalSelectionPolicy:
                     other_dt = datetime.fromisoformat(str(other.get("captured_at") or "").replace("Z", "+00:00"))
                 except ValueError:
                     other_dt = None
-                if other_dt is not None:
-                    if candidate_dt.tzinfo is None and other_dt.tzinfo is not None:
-                        candidate_dt = candidate_dt.replace(tzinfo=other_dt.tzinfo)
-                    if other_dt.tzinfo is None and candidate_dt.tzinfo is not None:
-                        other_dt = other_dt.replace(tzinfo=candidate_dt.tzinfo)
+                # Two naive wall clocks or two absolute times are comparable.
+                # A missing timezone never borrows another photo's offset.
+                if other_dt is not None and (candidate_dt.tzinfo is None) == (other_dt.tzinfo is None):
                     if abs((candidate_dt - other_dt).total_seconds()) <= 120:
                         penalty = max(penalty, 6.0)
             candidate_lat = cls._coordinate(candidate.get("gps_lat"))
