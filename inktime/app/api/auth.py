@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 from flask import Blueprint, current_app, flash, g, redirect, render_template, request, session, url_for
 
 from inktime.app.repositories.auth import AuthRepository
@@ -41,6 +43,7 @@ def setup():
                 flash(exc.public_message, "error")
             else:
                 session.clear()
+                session["session_id"] = uuid4().hex
                 session["user_id"] = user_id
                 session["session_version"] = 1
                 session.permanent = True
@@ -66,6 +69,7 @@ def login():
             flash("帳號或密碼錯誤。", "error")
         else:
             session.clear()
+            session["session_id"] = uuid4().hex
             session["user_id"] = user["id"]
             session["session_version"] = int(user["session_version"])
             session.permanent = True
@@ -77,6 +81,8 @@ def login():
 @bp.post("/logout")
 @login_required
 def logout():
+    _repository().revoke_session(str(g.user["id"]), session["session_id"],
+                                 all_devices=request.form.get("scope") == "all")
     session.clear()
     return redirect(url_for("auth.login"))
 

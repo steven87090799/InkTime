@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from flask import Blueprint, abort, current_app, g, render_template, request
 
 from inktime.app.api.device_auth import authenticate_device_request
@@ -176,7 +178,7 @@ def feedback_list():
     with current_app.extensions["inktime_database"].session() as connection:
         total = int(connection.execute("SELECT COUNT(*) FROM photo_feedback").fetchone()[0])
         rows = connection.execute(
-            "SELECT id,photo_id,device_id,decision_trace_id,feedback_type,value,expires_at,created_at,updated_at FROM photo_feedback ORDER BY updated_at DESC,id DESC LIMIT ? OFFSET ?",
+            "SELECT id,photo_id,device_id,decision_trace_id,feedback_type,value,expires_at,created_at,updated_at FROM photo_feedback ORDER BY julianday(updated_at) DESC,id DESC LIMIT ? OFFSET ?",
             (size, (page - 1) * size),
         ).fetchall()
     return {"items": [dict(row) for row in rows], "page": page, "page_size": size, "total": total}
@@ -194,16 +196,26 @@ def create_feedback():
 @bp.patch("/api/feedback/<int:feedback_id>")
 @administrator_required
 def patch_feedback(feedback_id: int):
-    payload = _feedback_payload()
+    try:
+        payload = _feedback_payload()
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    if not payload or payload.keys() - {"value", "days"}:
+        abort(400, description="FEEDBACK-001 只可更新回饋數值或暫時跳過天數")
     with current_app.extensions["inktime_database"].transaction() as connection:
         existing = connection.execute("SELECT * FROM photo_feedback WHERE id=?", (feedback_id,)).fetchone()
         if not existing:
             abort(404, description="FEEDBACK-001 找不到回饋")
-        if "value" in payload:
-            connection.execute(
-                "UPDATE photo_feedback SET value=?,updated_at=datetime('now') WHERE id=?",
-                (payload["value"], feedback_id),
-            )
+        now = datetime.now(timezone.utc)
+        expires = existing["expires_at"]
+        if "days" in payload:
+            if existing["feedback_type"] != "SKIP_TEMPORARILY":
+                abort(400, description="FEEDBACK-001 只有暫時跳過可設定天數")
+            expires = (now + timedelta(days=payload["days"])).isoformat()
+        connection.execute(
+            "UPDATE photo_feedback SET value=?,expires_at=?,updated_at=? WHERE id=?",
+            (payload.get("value", existing["value"]), expires, now.isoformat(), feedback_id),
+        )
     return {"status": "ok"}
 
 

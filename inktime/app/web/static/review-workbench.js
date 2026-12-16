@@ -5,7 +5,7 @@
   const summary = document.getElementById('review-summary');
   const status = document.getElementById('review-status');
   const drafts = new Map(), busy = new Set();
-  let cursor = null, selectedId = null, items = [], loading = false, generation = 0, controller;
+  let appliedQuery = null, cursor = null, selectedId = null, items = [], loading = false, generation = 0, controller;
   const params = () => new URLSearchParams([...new FormData(form).entries()].filter(([, value]) => value));
   const escapeHtml = value => String(value ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
   const select = index => {
@@ -128,6 +128,7 @@
     controller?.abort(); controller = new AbortController();
     const signal = controller.signal, current = ++generation;
     const baseQuery = params(), query = new URLSearchParams(baseQuery);
+    if (append && appliedQuery !== baseQuery.toString()) append = false;
     if (append && cursor) query.set('cursor', cursor);
     loading = true; more.disabled = true;
     const submit = form.querySelector('[type="submit"],button:not([type])');
@@ -142,6 +143,7 @@
       const known = new Set(previous.map(photo => photo.id));
       items = previous.concat(data.items.filter(photo => !known.has(photo.id)));
       if (!append) selectedId = null;
+      appliedQuery = baseQuery.toString();
       cursor = data.next_cursor; more.hidden = !data.has_more;
       history.replaceState(null, '', '?' + baseQuery);
       draw(); status.textContent = ''; summary.textContent = '摘要讀取中…';

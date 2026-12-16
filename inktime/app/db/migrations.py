@@ -2839,6 +2839,8 @@ MIGRATIONS = (
         84,
         "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
         (
+            """CREATE TABLE revoked_web_sessions(
+                session_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL)""",
             "ALTER TABLE device_notifications ADD COLUMN sending_owner TEXT",
             "ALTER TABLE device_notifications ADD COLUMN sending_until TEXT",
             "ALTER TABLE job_errors ADD COLUMN monitor_subject TEXT",

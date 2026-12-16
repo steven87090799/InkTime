@@ -15,7 +15,7 @@ SCOPE_LABELS = {
 RISK_LABELS = {"low": "低風險", "medium": "中風險", "high": "高風險"}
 
 CHOICE_EXPLANATIONS: dict[str, dict[Any, tuple[str, str]]] = {
-    "observability.detail_level": {
+    "observability.debug_level": {
         "normal": ("一般", "保留日常排錯需要的摘要，紀錄量較少。"),
         "detailed": ("詳細", "記錄更多執行細節，較容易排錯，但會增加日誌與資料量。"),
     },
@@ -37,12 +37,12 @@ CHOICE_EXPLANATIONS: dict[str, dict[Any, tuple[str, str]]] = {
         "full_library": ("分析完整照片庫", "忽略一般候選縮減策略；必須在建立工作時再次確認，成本最高。"),
         "on_demand": ("按需分析", "只在手動操作時送入 AI，不由一般排程自動執行。"),
     },
-    "analysis.prefilter_profile": {
+    "analysis.prefilter_sensitivity": {
         "conservative": ("保守", "寧可保留較多照片，降低誤排除，但 AI 候選與成本可能增加。"),
         "balanced": ("平衡", "在排除低品質照片與保留候選之間採用預設折衷。"),
         "aggressive": ("積極", "更嚴格排除低品質照片，可省成本，但較可能漏掉仍有意義的照片。"),
     },
-    "model.reasoning_effort": {
+    "batch.reasoning_effort": {
         "none": ("不使用額外推理", "要求模型直接處理；速度和相容性通常最好。"),
         "low": ("低", "使用少量推理預算。"),
         "medium": ("中", "使用中等推理預算，模型必須支援。"),
@@ -50,11 +50,11 @@ CHOICE_EXPLANATIONS: dict[str, dict[Any, tuple[str, str]]] = {
         "xhigh": ("極高", "只適合明確支援此等級的模型，否則可能請求失敗。"),
         "max": ("最大", "使用模型允許的最高推理預算，最可能增加延遲與成本。"),
     },
-    "render.history_layout_source": {
+    "render.selection_mode": {
         "history_today": ("歷史上的今天", "優先使用日期相近的回憶照片。"),
         "top_ranked": ("最高排序", "忽略日期接近度，優先使用綜合排序較高的照片。"),
     },
-    "render.history_fallback_mode": {
+    "render.history_today_fallback": {
         "nearby_then_ranked": ("鄰近日再退回排序", "先找日期相近照片，沒有合適候選時使用最高排序照片。"),
         "nearby_only": ("只用鄰近日", "找不到日期相近照片時不以一般高分照片替代。"),
         "ranked": ("直接使用排序", "不要求日期接近，直接選綜合分最高的照片。"),
@@ -73,14 +73,14 @@ CHOICE_EXPLANATIONS: dict[str, dict[Any, tuple[str, str]]] = {
         "oklab": ("OKLab 感知色差", "依人眼感知接近度挑電子紙顏色，通常較自然。"),
         "rgb": ("RGB 距離", "直接比較紅綠藍數值，較單純但不一定符合人眼感受。"),
     },
-    "observability.log_level": {
+    "system.log_level": {
         "DEBUG": ("除錯", "記錄最多細節；只建議短期排錯使用。"),
         "INFO": ("一般資訊", "記錄正常流程與重要狀態，適合日常使用。"),
         "WARNING": ("警告以上", "只記錄可能有問題或更嚴重事件。"),
         "ERROR": ("錯誤以上", "只保留失敗與嚴重故障，日常脈絡較少。"),
         "CRITICAL": ("只記錄嚴重故障", "紀錄最少，可能不足以追查一般錯誤。"),
     },
-    "observability.log_format": {
+    "system.log_format": {
         "human": ("人類可讀", "適合直接閱讀終端與日誌文字。"),
         "json": ("JSON 結構化", "適合日誌平台解析；直接閱讀較不直觀。"),
     },
@@ -169,9 +169,9 @@ ACTION_GROUPS: tuple[dict[str, Any], ...] = (
         ("Raw／Parsed／Final", "切換原始回應、解析結果與最終採用內容。", "只切換檢視，不修改資料。", "秘密資料會遮罩，Raw 也不代表未經安全處理。"),
     )},
     {"page": "評分控制中心", "href": "/scoring", "actions": (
-        ("套用範本", "把一組預先設計的權重與規則填入編輯器。", "仍需儲存新版本才會正式生效。", "範本是起點，不是所有相簿的標準答案。"),
+        ("套用範本", "把評分參考填入編輯器。", "仍需儲存新版本才會正式生效。", "範本是起點，不是所有相簿的標準答案。"),
         ("使用規則測試", "用測試照片或資料檢查目前未儲存規則。", "不會修改正式版本。", "先測試邊界案例與排除規則。"),
-        ("儲存新版本", "保存目前規則與權重為新的可追溯版本。", "之後新分析會使用新版本；舊結果不會自動重算。", "Vision v4 固定權重：回憶 50%、視覺 25%、本機品質 25%。"),
+        ("儲存新版本", "保存目前評分參考為新的可追溯版本。", "之後新分析會使用新版本；舊結果不會自動重算。", "回憶 67%、視覺 33% 與特殊加分均由伺服器固定計算。"),
         ("還原版本", "建立一個採用舊內容的新版本。", "不會刪除中間版本。", "還原後仍需重新分析才會改變既有照片分數。"),
     )},
     {"page": "相框、模擬與發布", "href": "/rendering", "actions": (
@@ -228,7 +228,7 @@ ACTION_GROUPS: tuple[dict[str, Any], ...] = (
 
 def _display_value(value: Any) -> str:
     if isinstance(value, dict) and "status" in value:
-        return "已設定" if str(value.get("status")) == "configured" else "未設定"
+        return {"configured": "已設定", "已設定": "已設定", "已變更": "已變更", "已清除": "已清除"}.get(str(value.get("status")), "未設定")
     if isinstance(value, bool):
         return "已啟用" if value else "已停用"
     if value is None or value == "":
@@ -249,7 +249,7 @@ def _setting_choice_rows(key: str, definition: dict[str, Any]) -> list[dict[str,
     choices = list(definition.get("choices") or [])
     labels = definition.get("choice_labels") or {}
     explanations = dict(CHOICE_EXPLANATIONS.get(key, {}))
-    if key in {"device.default_panel_profile", "render.panel_profile"}:
+    if key in {"device.default_panel_profile", "render.profile"}:
         explanations.update(PANEL_PROFILE_CHOICES)
     result = []
     for choice in choices:

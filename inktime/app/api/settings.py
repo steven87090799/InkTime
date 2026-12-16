@@ -248,21 +248,21 @@ def _apply_runtime_settings() -> None:
     current_app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=int(policy["security.session_minutes"]))
 
 
-def _bounded_counts() -> dict[str, int]:
+def _bounded_counts() -> dict[str, int | None]:
     database = current_app.extensions["inktime_database"]
     queries = {
         "affected_device_count": "SELECT COUNT(*) FROM devices WHERE enabled=1",
         "affected_photo_estimate": "SELECT COUNT(*) FROM photos",
         "affected_release_count": "SELECT COUNT(*) FROM releases",
     }
-    result: dict[str, int] = {}
+    result: dict[str, int | None] = {}
     with database.session() as connection:
         for key, sql in queries.items():
             try:
                 row = connection.execute(sql).fetchone()
                 result[key] = min(int(row[0]) if row else 0, 10_000_000)
             except Exception:
-                result[key] = 0
+                result[key] = None
     return result
 
 
@@ -279,6 +279,8 @@ def _impact(changed: dict[str, object]) -> dict[str, object]:
         for key in known
         if not SETTING_DEFINITIONS[key]["runtime_wired"]
     ]
+    if any(n is None for n in counts.values()):
+        warnings.append("部分影響數量查詢失敗，缺值表示未知，請稍後重新估算。")
     if "analysis.ai_mode" in known and known["analysis.ai_mode"] == "full_library":
         warnings.append("完整照片庫 AI 分析屬高風險變更；套用前需再次確認")
     if any(

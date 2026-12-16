@@ -83,9 +83,9 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "category": "系統監控與除錯",
         "default": 14,
         "type": "integer",
-        "description": "WARNING 以上與重要事件保留天數",
+        "description": "WARNING 以上與重要事件至少保留 7 天",
         "risk": "DEBUG 採較短保留，避免資料庫膨脹",
-        "min": 1,
+        "min": 7,
         "max": 365,
         "restart": False,
     },
@@ -1574,6 +1574,16 @@ class SettingsRepository:
                         local_processing_enabled=bool(existing.get("analysis.prefilter_enabled", True)),
                     )
                 )
+                # An interrupted legacy bootstrap can leave defaults without a
+                # policy. Never infer paid consent from an unowned partial set.
+                if (mode == "automatic_ai" and not any(row["updated_by"] for row in existing_rows)
+                        and not {"analysis.strategy", "analysis.prefilter_enabled", "render.profile"} <= existing.keys()):
+                    mode = "local_with_manual_ai"
+                    connection.execute(
+                        "INSERT INTO activity_events(source,source_id,severity,component,event,message,details_json,created_at) "
+                        "VALUES ('settings','partial-defaults','WARNING','settings','review_execution_mode',"
+                        "'初始化資料不完整，請人工確認 AI 執行模式','{}',?)", (now,)
+                    )
                 definition = SETTING_DEFINITIONS["analysis.execution_mode"]
                 connection.execute(
                     "INSERT OR IGNORE INTO settings(key,category,value_json,value_type,requires_restart,updated_at) VALUES (?,?,?,?,?,?)",

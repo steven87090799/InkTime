@@ -105,8 +105,20 @@ class AuthRepository:
                 (user_id,),
             ).fetchone()
 
-    def find_session_user(self, user_id: str, session_version: object):
-        if type(session_version) is not int:
+    def revoke_session(self, user_id: str, session_id: str, *, all_devices: bool) -> None:
+        now = datetime.now(timezone.utc)
+        with self.database.transaction() as connection:
+            # Cookie validation caps the sliding lifetime at 1,440 minutes.
+            connection.execute("DELETE FROM revoked_web_sessions WHERE revoked_at<?",
+                               ((now - timedelta(days=2)).isoformat(),))
+            if all_devices:
+                connection.execute("UPDATE users SET session_version=session_version+1 WHERE id=?", (user_id,))
+            else:
+                connection.execute("INSERT OR IGNORE INTO revoked_web_sessions VALUES (?,?)",
+                                   (session_id, now.isoformat()))
+
+    def find_session_user(self, user_id: str, session_version: object, session_id: object):
+        if type(session_version) is not int or not isinstance(session_id, str) or len(session_id) != 32:
             return None
         with self.database.session() as connection:
             return connection.execute(
@@ -114,8 +126,9 @@ class AuthRepository:
                 SELECT id,username,role,enabled,password_hash,session_version
                 FROM users
                 WHERE id=? AND enabled=1 AND session_version=?
+                  AND NOT EXISTS (SELECT 1 FROM revoked_web_sessions WHERE session_id=?)
                 """,
-                (user_id, session_version),
+                (user_id, session_version, session_id),
             ).fetchone()
 
     def authenticate(self, username: object, password: object):
