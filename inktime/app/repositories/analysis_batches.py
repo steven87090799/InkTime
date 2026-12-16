@@ -609,6 +609,9 @@ class AnalysisBatchRepository:
                     last_error_code=NULL,last_error_message=NULL
                 WHERE id=? AND status='preparing' AND input_file_id IS NULL
                   AND (side_effect_lease_until IS NULL OR side_effect_lease_until<=?)
+                  AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
+                      LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
+                      AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256))
                 """,
                 (attempt_id, owner, lease_until, now, now, batch_id, now),
             )
@@ -671,6 +674,9 @@ class AnalysisBatchRepository:
                     updated_at=?,last_error_code=NULL,last_error_message=NULL
                 WHERE id=? AND status='uploaded' AND input_file_id IS NOT NULL
                   AND (side_effect_lease_until IS NULL OR side_effect_lease_until<=?)
+                  AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
+                      LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
+                      AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256))
                 """,
                 (attempt_id, owner, lease_until, now, now, now, batch_id, now),
             )

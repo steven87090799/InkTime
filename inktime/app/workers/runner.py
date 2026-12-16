@@ -257,6 +257,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         cache = app.extensions["inktime_thumbnail_cache"]
         inventory = cache.inventory()
         return cache.cleanup(
+            retained_lookup=app.extensions["inktime_photo_repository"].active_hashes_for,
             max_bytes=int(settings.get("max_bytes", 5 * 1024 * 1024 * 1024)),
             retention_days=int(settings.get("retention_days", 30)),
             active_hashes=app.extensions["inktime_photo_repository"].active_hashes_for(

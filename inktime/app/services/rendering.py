@@ -246,6 +246,18 @@ class RenderService:
             "epaper_contrast_risk_rule_version": "epaper-contrast-risk-v1",
         }
 
+    def _plan_dimensions(self, row, *, metadata_only: bool):
+        data = dict(row)
+        size = (int(data.get("width") or 0), int(data.get("height") or 0))
+        if min(size) > 0 and len(str(data.get("sha256") or "")) == 64:
+            return size[::-1] if self._orientation_for(data).rotation_degrees in (90, 270) else size
+        if metadata_only:
+            raise PreviewNeedsDecode()
+        path = safe_join(Path(row["root_path"]), str(row["relative_path"]), decode_url=False)
+        source, _ = self._load_oriented_photo(row, path, target_size=(512, 512))
+        with source:
+            return source.size
+
     def resolve_render_plan(
         self,
         photo_id: str,
@@ -263,6 +275,7 @@ class RenderService:
         device_config: dict[str, Any] | None = None,
         selection_target_date: date | None = None,
         display_date: date | None = None,
+        metadata_only: bool = False,
     ) -> dict[str, Any]:
         """Resolve every data-dependent render choice before fingerprinting."""
         primary = self.photos.get_with_path(photo_id)
@@ -300,11 +313,8 @@ class RenderService:
         elif layout_key not in {"photo_pair", "photo_pair_caption", "adaptive_memory", "auto_photo"}:
             secondary_id = None
         if auto_photo_requested:
-            source_path = safe_join(Path(primary["root_path"]), str(primary["relative_path"]), decode_url=False)
-            source, _info = self._load_oriented_photo(primary, source_path, target_size=(512, 512))
-            with source:
-                primary_source_size = source.size
-                resolved_layout = auto_photo_layout(source.size, effective_orientation)
+            primary_source_size = self._plan_dimensions(primary, metadata_only=metadata_only)
+            resolved_layout = auto_photo_layout(primary_source_size, effective_orientation)
             if device.get("_auto_photo") and layout_key != resolved_layout:
                 raise ValueError("RENDER-005 照片方向已改變，必須重新準備自動版型")
             layout_key = resolved_layout
@@ -318,17 +328,15 @@ class RenderService:
                     raise InsufficientPhotoContentError("RENDER-005 自動照片需要另一張方向相符的照片")
                 secondary_id = str(candidate["id"])
         if layout_key == "adaptive_memory":
-            source_path = safe_join(Path(primary["root_path"]), str(primary["relative_path"]), decode_url=False)
-            source, _info = self._load_oriented_photo(primary, source_path, target_size=(512, 512))
-            with source:
-                source_orientation = photo_orientation(source.size)
+            source_orientation = photo_orientation(self._plan_dimensions(primary, metadata_only=metadata_only))
             if source_orientation in {"square", effective_orientation}:
                 layout_key = "photo_info"
                 secondary_id = None
             elif secondary_id is None:
-                candidate = self._select_adaptive_pair_candidate(
-                    dict(primary), frame_orientation=effective_orientation, target_date=selection_target_date,
-                )
+                with self._device_selection_scope([device["id"]] if device.get("id") else None):
+                    candidate = self._select_adaptive_pair_candidate(
+                        dict(primary), frame_orientation=effective_orientation, target_date=selection_target_date,
+                    )
                 if candidate is None:
                     layout_key = "photo_info"
                 else:
@@ -394,18 +402,11 @@ class RenderService:
         if auto_photo_requested:
             geometry = with_photo_date_footers(geometry)
             if layout_key == "photo_pair" and effective_orientation == "landscape" and secondary is not None:
-                second_path = safe_join(
-                    Path(secondary["root_path"]), str(secondary["relative_path"]), decode_url=False
-                )
-                second_source, _info = self._load_oriented_photo(
-                    secondary, second_path, target_size=(512, 512)
-                )
-                with second_source:
-                    assert primary_source_size is not None
-                    sizes = (primary_source_size, second_source.size)
-                    geometry = resolve_compact_pair_geometry(sizes)
-                    auto_pair_source_sizes = [list(size) for size in sizes]
-                    fit_key = "cover"
+                assert primary_source_size is not None
+                sizes = (primary_source_size, self._plan_dimensions(secondary, metadata_only=metadata_only))
+                geometry = resolve_compact_pair_geometry(sizes)
+                auto_pair_source_sizes = [list(size) for size in sizes]
+                fit_key = "cover"
             capture_date_labels = {
                 str(photo["id"]): self._date_label(self._captured_date(photo["captured_at"]))
                 if bool(self.settings.get("render.show_capture_date", True)) else ""
@@ -585,6 +586,21 @@ class RenderService:
             )
         return result
 
+    def _check_composition(self, plans, devices):
+        ids = self._render_plan_photo_ids(plans)
+        if len({plan["orientation"] for plan in plans}) != 1:
+            raise ValueError("RENDER-005 同一份發布的畫面方向必須一致")
+        with self.database.session() as connection:
+            skipped = connection.execute(
+                "SELECT 1 FROM photo_feedback WHERE photo_id IN (SELECT value FROM json_each(?)) "
+                "AND feedback_type='SKIP_TEMPORARILY' AND (expires_at IS NULL OR julianday(expires_at)>julianday('now')) "
+                "AND (device_id IS NULL OR device_id IN (SELECT value FROM json_each(?))) LIMIT 1",
+                (json.dumps(ids), json.dumps(devices)),
+            ).fetchone()
+        if skipped:
+            raise ValueError("RENDER-001 畫面包含暫時略過的照片，請重新選圖")
+        return str(plans[0]["orientation"])
+
     def _render_plan_rows(self, plans: list[dict[str, Any]]) -> list[Any]:
         ids = self._render_plan_photo_ids(plans)
         return [row for row in (self.photos.get_with_path(photo_id) for photo_id in ids) if row is not None]
@@ -649,6 +665,20 @@ class RenderService:
             "dither_strength": dither_strength,
         }
 
+    @staticmethod
+    def preview_revision(connection, plan):
+        ids = json.dumps([plan.get("primary_photo_id"), plan.get("secondary_photo_id")])
+        digest = hashlib.sha256()
+        for sql, params in (
+            ("SELECT key,value_json FROM settings WHERE key LIKE 'render.%' OR key IN "
+             "('general.timezone','analysis.execution_mode') OR key GLOB 'analysis.side_caption_*' ORDER BY key", ()),
+            ("SELECT * FROM photos WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (ids,)),
+            ("SELECT * FROM photo_locations WHERE photo_id IN (SELECT value FROM json_each(?)) ORDER BY photo_id", (ids,)),
+        ):
+            for row in connection.execute(sql, params):
+                digest.update(json.dumps(tuple(row), default=str).encode())
+        return digest.hexdigest()
+
     def preview_fingerprint(
         self,
         photo_id: str,
@@ -661,8 +691,10 @@ class RenderService:
         fit_mode: str | None = None,
         profile: str | None = None,
         dither: str | None = None,
+        metadata_only: bool = False,
     ) -> dict[str, Any]:
         plan = self.resolve_render_plan(
+            metadata_only=metadata_only,
             photo_id,
             layout=layout,
             crop_x=crop_x,
@@ -755,7 +787,10 @@ class RenderService:
                 "request_nonce": datetime.now(timezone.utc).isoformat(),
             }
         location_text = self.location_name(photo)
+        with self.database.transaction(immediate=False) as connection:
+            revision = self.preview_revision(connection, plan)
         return {
+            "snapshot_revision": revision,
             "preview_quantized": False,
             "render_plan": plan,
             "primary_photo": photo_version(photo, x=crop_x, y=crop_y),
@@ -794,6 +829,7 @@ class RenderService:
                 "resolved_identifier": hashlib.sha256(str(font_path).encode("utf-8")).hexdigest(),
                 "size": font_stat.st_size,
                 "mtime_ns": font_stat.st_mtime_ns,
+                "sha256": self.fonts.digest(font_path),
             },
             "weather_snapshot": weather_snapshot,
             "location_snapshot": hashlib.sha256(location_text.encode("utf-8")).hexdigest(),
@@ -808,7 +844,7 @@ class RenderService:
         latitude, longitude = photo["gps_lat"], photo["gps_lon"]
         if latitude is None or longitude is None:
             return landmark
-        location = place.administrative_label if place else ""
+        location = place.administrative_label if place and place.source != "offline-city-index" else ""
         if not location and self.locations is not None:
             location = self.locations.resolve(
                 latitude, longitude,
@@ -816,7 +852,7 @@ class RenderService:
             )
         if location and landmark and landmark != location:
             return f"{location}・{landmark}"
-        return location
+        return location or landmark
 
     @staticmethod
     def _fit_line(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int) -> str:
@@ -891,12 +927,22 @@ class RenderService:
             if photo["crop_focus_y"] is not None
             else 0.5
         )
+        # Automatic features use the EXIF-normalized scan. Manual controls
+        # already refer to the final, visually rotated image.
+        box = None if manual else self._subject_box(photo)
+        if not manual:
+            turns = self._orientation_for(photo).rotation_degrees // 90
+            for _ in range(turns):
+                focus_x, focus_y = 1.0 - focus_y, focus_x
+                if box is not None:
+                    left, top, right, bottom = box
+                    box = (1.0 - bottom, left, 1.0 - top, right)
         return fit_with_focus(
             source,
             size,
             focus_x=focus_x,
             focus_y=focus_y,
-            subject_box=None if manual else self._subject_box(photo),
+            subject_box=box,
         )
 
     def _caption_analyses(self, photo_ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -1155,8 +1201,7 @@ class RenderService:
     ) -> list[Any]:
         orientation_sql = self._adaptive_orientation_sql(frame_orientation)
         recent_exists_sql = """
-            EXISTS(SELECT 1 FROM display_history recent_dh WHERE recent_dh.photo_id=p.id
-                   AND recent_dh.displayed_at>=datetime('now','-14 days'))
+            (p.display_count>0 AND julianday(p.last_displayed_at)>=julianday('now','-14 days'))
         """
         if recent_mode == "fresh":
             recent_sql = f"NOT ({recent_exists_sql})"
@@ -1173,9 +1218,8 @@ class RenderService:
             rows = connection.execute(
                 f"""
                 SELECT p.*,l.root_path,a.types_json,a.semantic_json,a.raw_json,a.schema_version,a.score_kind,
-                       EXISTS(SELECT 1 FROM display_history dh WHERE dh.photo_id=p.id) ever_displayed,
-                       EXISTS(SELECT 1 FROM display_history dh WHERE dh.photo_id=p.id
-                              AND dh.displayed_at>=datetime('now','-14 days')) recently_displayed
+                       (p.display_count>0) ever_displayed,
+                       (p.display_count>0 AND julianday(p.last_displayed_at)>=julianday('now','-14 days')) recently_displayed
                 FROM photos p JOIN libraries l ON l.id=p.library_id
                 LEFT JOIN photo_analysis a ON a.id=(
                     SELECT latest.id FROM photo_analysis latest WHERE latest.photo_id=p.id
@@ -1183,9 +1227,13 @@ class RenderService:
                 )
                 WHERE {predicate}
                   AND p.id<>? AND ({orientation_sql}) AND ({recent_sql}) AND ({where_sql})
+                  AND NOT EXISTS (SELECT 1 FROM photo_feedback f WHERE f.photo_id=p.id
+                      AND f.feedback_type='SKIP_TEMPORARILY'
+                      AND (f.expires_at IS NULL OR julianday(f.expires_at)>julianday('now'))
+                      AND (f.device_id IS NULL OR f.device_id IN (SELECT value FROM json_each(?))))
                 ORDER BY {order_sql} LIMIT ?
                 """,
-                (*parameters, int(limit)),
+                (*parameters, json.dumps(self._selection_devices.get()), int(limit)),
             ).fetchall()
         return list(rows)
 
@@ -1561,11 +1609,14 @@ class RenderService:
         needs_e6 = photo["e6_score"] is None
         if not needs_crop and not needs_e6:
             return photo
-        with load_rgb(path, 512) as sample:
+        digest = str(photo["sha256"] or "")
+        if len(digest) != 64:
+            return photo
+        with load_rgb(path, 512, expected_content_sha256=digest) as sample:
             if needs_crop:
-                self.photos.update_crop_analysis(str(photo["id"]), analyze_crop_focus(sample))
+                self.photos.update_crop_analysis(str(photo["id"]), analyze_crop_focus(sample), expected_sha=digest)
             if needs_e6:
-                self.photos.update_e6_suitability(str(photo["id"]), evaluate_e6_suitability(sample))
+                self.photos.update_e6_suitability(str(photo["id"]), evaluate_e6_suitability(sample), expected_sha=digest)
         return self.photos.get_with_path(str(photo["id"])) or photo
 
     def ensure_photo_features(self, photo_id: str):
@@ -2430,7 +2481,7 @@ class RenderService:
                     )
                 ]
             else:
-                proposed = self.select_candidates_details(source_limit, target_date=selection_target,
+                proposed = self.select_candidates_details(source_limit, target_date=selection_target, paired_sources=source_limit > quantity,
                                                           record_history=True, device_ids=selection_devices)
             selected = list(dict.fromkeys(str(row["id"]) for row in proposed))
             selection_run_ids.extend(str(row["selection_run_id"]) for row in proposed if row.get("selection_run_id"))
@@ -2532,10 +2583,7 @@ class RenderService:
                     dither=str(dither_plan["effective_dither"]),
                     color_distance=color_distance,
                     dither_strength=dither_strength,
-                    orientation=str(
-                        device.get("frame_orientation")
-                        or self.settings.get("render.frame_orientation", "landscape")
-                    ),
+                    orientation=self._check_composition(composition_plans, [device_id]),
                     activate=False,
                     metadata={
                         "device_id": device_id,
@@ -2619,7 +2667,7 @@ class RenderService:
         dither = str(dither_plan["effective_dither"])
         color_distance = str(self.settings.get("render.color_distance", "oklab"))
         dither_strength = float(self.settings.get("render.dither_strength", 1.0))
-        release_orientation = str(plans[0]["orientation"]) if plans else "portrait"
+        release_orientation = self._check_composition(plans, selection_devices)
         manifests = []
         stage = _virtual_preview.stage if _virtual_preview is not None else self._stage_formal_release
         for profile_key in selected_profiles:
@@ -2937,7 +2985,7 @@ class RenderService:
                         else self.candidates.local_safety_passed(stored))
                 if self.candidates.available(stored) and safe:
                     content = str(stored["sha256"] or "")
-                    if date_priorities is not None and len(content) == 64:
+                    if len(content) == 64:
                         if content in seen_contents:
                             continue
                         seen_contents.add(content)
@@ -3035,13 +3083,16 @@ class RenderService:
         mode = str(self.settings.get("render.selection_mode", "history_today"))
         context = list(already_selected or [])
         selected_ids = {str(row["id"]) for row in context}
+        seen_hashes = {str(row.get("sha256") or "") for row in context}
         pool: dict[str, dict[str, Any]] = {}
 
         def append(rows: list[dict[str, Any]], match_type: str, distances=None) -> None:
             for row in rows:
                 identifier = str(row["id"])
-                if identifier in selected_ids or identifier in pool:
+                digest = str(row.get("sha256") or "")
+                if identifier in selected_ids or identifier in pool or (len(digest) == 64 and digest in seen_hashes):
                     continue
+                seen_hashes.add(digest)
                 row["match_type"] = match_type
                 row["day_distance"] = distances.get(str(row["captured_month_day"])) if distances else 0
                 pool[identifier] = row
@@ -3140,8 +3191,8 @@ class RenderService:
         # the lottery by forcing every low-score unseen source ahead of repeats.
         yield list(rows)
 
-    def _auto_photo_candidate_pool(self, *, target_date: date | None = None, record_history: bool = False) -> list[dict[str, Any]]:
-        rows = self.select_candidates_details(1000, target_date=target_date, composition_pool=True, record_history=False)
+    def _auto_photo_candidate_pool(self, *, target_date: date | None = None, record_history: bool = False, candidate_years=None) -> list[dict[str, Any]]:
+        rows = self.select_candidates_details(1000, target_date=target_date, candidate_years=candidate_years, composition_pool=True, record_history=False)
         result = []
         recent_cutoff = datetime.now(timezone.utc) - timedelta(days=14)
         for row in rows:
@@ -3161,11 +3212,11 @@ class RenderService:
             return self._select_auto_photo_candidates_scoped(*args, **kwargs)
 
     def _select_auto_photo_candidates_scoped(
-        self, quantity: int, *, frame_orientation: str, target_date: date | None = None, record_history: bool = False,
+        self, quantity: int, *, frame_orientation: str, target_date: date | None = None, record_history: bool = False, candidate_years=None,
     ) -> list[dict[str, Any]]:
         # The configured pool bounds memory/work. Output quantity bounds frames,
         # not sources: an unpairable burst must not hide lower-ranked sources.
-        rows = self._auto_photo_candidate_pool(target_date=target_date, record_history=record_history)
+        rows = self._auto_photo_candidate_pool(target_date=target_date, record_history=record_history, candidate_years=candidate_years)
         allowed: list[dict[str, Any]] = []
         for allowed in self._auto_candidate_stages(rows):
             if len(select_auto_photo_frames(allowed, frame_orientation=frame_orientation, count=quantity)) >= quantity:
@@ -3211,11 +3262,12 @@ class RenderService:
         target_date: date | None = None,
         candidate_years: list[int] | None = None,
         composition_pool: bool = False,
+        paired_sources: bool = False,
         record_history: bool = False,
     ) -> list[dict[str, Any]]:
         limit = quantity if quantity is not None else int(self.settings.get("render.quantity", 5))
         pool_bound = max(20, min(int(self.settings.get("render.local_candidate_limit", 200)), 1000))
-        limit = max(1, min(int(limit), pool_bound if composition_pool else 50))
+        limit = max(1, min(int(limit), pool_bound if composition_pool else (100 if paired_sources else 50)))
         target = target_date or self._today()
         mode = execution_mode(self.settings)
         # Presentation selects its own contract; background AI may still be busy.
@@ -3293,11 +3345,11 @@ class RenderService:
         recent_days = filters.get("exclude_recent_days")
         if isinstance(recent_days, int) and recent_days > 0:
             clauses.append(
-                "NOT EXISTS (SELECT 1 FROM display_history dh WHERE dh.photo_id=p.id AND dh.displayed_at>=datetime('now', ?))"
+                "(p.display_count=0 OR julianday(p.last_displayed_at)<julianday('now', ?))"
             )
             params.append(f"-{recent_days} days")
         if bool(filters.get("unseen_only")):
-            clauses.append("NOT EXISTS (SELECT 1 FROM display_history dh WHERE dh.photo_id=p.id)")
+            clauses.append("p.display_count=0")
         return " AND ".join(clauses), params
 
     def _history_query_rows(
@@ -3347,7 +3399,7 @@ class RenderService:
             return connection.execute(
                 f"""
                 WITH history_rows AS (
-                SELECT p.id,p.relative_path,p.captured_at,p.captured_date,p.captured_month_day,
+                SELECT p.id,p.sha256,p.relative_path,p.captured_at,p.captured_date,p.captured_month_day,
                        p.local_candidate_score,p.exclusion_status,
                        p.manual_override,l.root_path,p.e6_score,
                        a.provider,a.model,a.prompt_version,a.schema_version,a.ranking_rule_version,
@@ -3373,10 +3425,13 @@ class RenderService:
 
     def _usable_history_rows(self, rows) -> list[dict[str, Any]]:
         usable: list[dict[str, Any]] = []
+        allowed = self.candidates.get_many(
+            (item["id"] for item in rows), local=content_mode(self.settings) == "photo_only"
+        )
         for stored in rows:
             row = dict(stored)
-            available = self.candidates.available(row)
-            if available:
+            eligible = allowed.get(str(row["id"]))
+            if eligible and eligible.get("sha256") == row["sha256"]:
                 row["available"] = True
                 try:
                     details = json.loads(str(row.get("semantic_json") or "{}"))
@@ -3604,7 +3659,7 @@ class RenderService:
         with self.database.session() as connection:
             return bool(
                 connection.execute(
-                    "SELECT 1 FROM display_history WHERE photo_id=? LIMIT 1", (photo_id,)
+                    "SELECT 1 FROM photos WHERE id=? AND display_count>0", (photo_id,)
                 ).fetchone()
             )
 
@@ -3641,3 +3696,7 @@ class RenderService:
 
     def rollback(self, release_id: str) -> None:
         self.release_coordinator.rollback(release_id)
+
+
+class PreviewNeedsDecode(Exception):
+    """Missing oriented dimensions must be resolved by the preview worker."""

@@ -57,11 +57,11 @@ def _atomic_png_file(path: Path, image: Image.Image) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _open_saved_upload(path_value: str, suffix: str) -> tuple[Image.Image, str]:
+def _open_saved_upload(path_value: str, suffix: str, *, apply_exif: bool = True) -> tuple[Image.Image, str]:
     path = Path(path_value)
     with safe_image_open(path) as opened:
         source_size = f"{opened.width}x{opened.height}"
-        image = bounded_rgb(opened, 1600)
+        image = bounded_rgb(opened, 1600, apply_exif=apply_exif)
     return image, source_size
 
 
@@ -157,8 +157,12 @@ def _prepare_compare_child(
 ) -> dict[str, Any]:
     prepared = Path(prepared_path)
     prepared.mkdir(mode=0o700, parents=True)
-    image, source_size = _open_saved_upload(input_path, str(settings["input_suffix"]))
+    from inktime.app.domain.rendering.photo_renderer import resolve_photo_options
     configuration = dict(settings["configuration"])
+    options = resolve_photo_options(str(configuration["preset"]), dict(configuration["overrides"]))
+    image, source_size = _open_saved_upload(
+        input_path, str(settings["input_suffix"]), apply_exif=bool(options.get("exif_orientation", True))
+    )
     renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]))
     result = render_photo(
         renderer_image,
@@ -277,8 +281,12 @@ def _prepare_test_release_child(
 ) -> dict[str, Any]:
     prepared = Path(prepared_path)
     prepared.mkdir(mode=0o700, parents=True)
-    image, source_size = _open_saved_upload(input_path, str(settings["input_suffix"]))
+    from inktime.app.domain.rendering.photo_renderer import resolve_photo_options
     configuration = dict(settings["configuration"])
+    options = resolve_photo_options(str(configuration["preset"]), dict(configuration["overrides"]))
+    image, source_size = _open_saved_upload(
+        input_path, str(settings["input_suffix"]), apply_exif=bool(options.get("exif_orientation", True))
+    )
     renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]))
     result = render_photo(
         renderer_image,
@@ -716,6 +724,17 @@ class RenderWorkloadService:
 
         if cancelled():
             raise ProcessCallError("library preview lease lost")
+        if settings.get("resolve_preview"):
+            fingerprint = render_service.preview_fingerprint(
+                **{key: arguments.get(key) for key in ("photo_id", "layout", "crop_x", "crop_y",
+                                                       "secondary_photo_id", "orientation", "fit_mode", "profile")},
+                dither=arguments.get("requested_dither"),
+            )
+            fingerprint["preview_quantized"] = bool(arguments.get("quantized"))
+            arguments.update(render_plan=fingerprint["render_plan"],
+                             effective_dither=fingerprint["render_plan"]["effective_dither"],
+                             color_distance=fingerprint["render_settings"]["color_distance"],
+                             dither_strength=fingerprint["render_settings"]["strength"])
         plan = arguments.get("render_plan")
         if plan is None:
             display_day = arguments.get("calendar_display_date")
@@ -729,6 +748,18 @@ class RenderWorkloadService:
             )
             arguments["render_plan"] = plan
             fingerprint["render_plan"] = plan
+        def check_snapshot(connection):
+            expected = fingerprint.get("snapshot_revision")
+            if expected and render_service.preview_revision(connection, plan) != expected:
+                raise ValueError("RENDER-005 照片或渲染設定已變更，請重新預覽")
+            font_sha = (fingerprint.get("font_version") or {}).get("sha256")
+            if font_sha:
+                font = render_service.fonts.resolve(str(self.settings.get("render.font_path", "")))
+                if render_service.fonts.digest(font) != font_sha:
+                    raise ValueError("RENDER-005 字型已變更，請重新預覽")
+
+        with self.jobs.database.session() as connection:
+            check_snapshot(connection)
         image = render_cache.get(fingerprint)
         if image is not None:
             if cancelled():
@@ -752,6 +783,8 @@ class RenderWorkloadService:
             prepared.mkdir(mode=0o700, parents=True)
             snapshot_path = prepared / "render.db"
             self._preview_database_snapshot(render_service.database.path, snapshot_path, [plan])
+            with closing(sqlite3.connect(snapshot_path)) as frozen:
+                check_snapshot(frozen)
             if cancelled():
                 raise ProcessCallError("library preview lease lost")
             child_result = self.process_boundary.call(
@@ -777,6 +810,8 @@ class RenderWorkloadService:
                 image = opened.convert("RGB")
             if cancelled():
                 raise ProcessCallError("library preview lease lost")
+            with self.jobs.database.session() as connection:
+                check_snapshot(connection)
             cache_key = render_cache.put(fingerprint, image)
             cache_path = render_cache.root / f"{cache_key}.png"
             if cancelled():
@@ -910,7 +945,15 @@ class RenderWorkloadService:
             for color in colors
         ]
 
+    @staticmethod
+    def _check_font(settings):
+        if settings.get("font_version"):
+            fonts = FontManager(Path(settings["font_root"]), Path(settings["font_builtin_root"]))
+            if fonts.digest(fonts.resolve(settings["font_reference"])) != settings["font_version"]:
+                raise ValueError("RENDER-005 字型已變更，請重新預覽")
+
     def compare(self, settings: dict) -> dict:
+        self._check_font(settings)
         input_token = self._validate_token(str(settings["input_token"]))
         suffix = str(settings["input_suffix"])
         fingerprint = json.dumps(
@@ -939,6 +982,7 @@ class RenderWorkloadService:
                 process_name="inktime-render-child",
             )
             response.update({name: self._result_url(token, name) for name in ("original", "legacy", "new")})
+            self._check_font(settings)
             self._atomic_json(prepared / "result.json", response)
             with self._files.exclusive(self._files_lock):
                 cached = self._cached_compare(token)
@@ -987,7 +1031,8 @@ class RenderWorkloadService:
         except Exception:
             shutil.rmtree(prepared, ignore_errors=True)
             raise
-        self.delete_input(token, suffix=suffix)
+        # The input lease remains live until the worker commits the job result.
+        # Normal maintenance reclaims terminal inputs after the retention window.
         self.cleanup()
         result.update(
             {
@@ -1060,6 +1105,13 @@ class RenderWorkloadService:
             )
 
         def validate_device() -> dict:
+            self._check_font(settings)
+            if settings.get("operation") == "history_test_release":
+                from inktime.app.services.device_releases import DeviceReleaseService
+                if not DeviceReleaseService(self.jobs.database, self.release_dir).history_source_current(
+                    settings["source_photo_id"], settings["photo_sha"]
+                ):
+                    raise ValueError("HISTORY-002 相片版本或資格已變更，請重新預覽")
             current = self.devices.get(device_id)
             if current is None or not bool(current["enabled"]):
                 raise ValueError("DEVICE-006 找不到可用測試裝置")
@@ -1180,6 +1232,7 @@ class RenderWorkloadService:
                             "pipeline": prepared_result["pipeline"],
                             "source_size": prepared_result["source_size"],
                             "source_sha256": str(settings.get("photo_sha", "")),
+                            "history_photo_id": settings.get("source_photo_id") if settings.get("operation") == "history_test_release" else None,
                             "caption": prepared_result.get("caption", ""),
                             "font_reference": prepared_result.get("font_reference", ""),
                             "transport": transport,

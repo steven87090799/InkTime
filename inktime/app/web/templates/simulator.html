@@ -326,7 +326,7 @@
       downloadResult.href=body.new;
       downloadResult.hidden=false;
       const rows=document.getElementById('palette-stat-body'); rows.replaceChildren(...body.palette.map(item=>{const row=document.createElement('tr');const color=document.createElement('td');const swatch=document.createElement('i');swatch.style.backgroundColor=`rgb(${item.rgb.join(',')})`;color.append(swatch,document.createTextNode(item.name));const pixels=document.createElement('td');pixels.textContent=item.pixels.toLocaleString();const ratio=document.createElement('td');ratio.textContent=`${(item.ratio*100).toFixed(2)}%`;row.append(color,pixels,ratio);return row;})); document.getElementById('palette-statistics').hidden=false;
-      document.getElementById('save-preset')?.removeAttribute('disabled'); document.getElementById('send-test')?.removeAttribute('disabled'); setStatus('A/B 預覽完成；下載檔為 Server 新算法結果。','success');
+      document.getElementById('save-preset')?.removeAttribute('disabled'); if(!sendingTest)document.getElementById('send-test')?.removeAttribute('disabled'); setStatus('A/B 預覽完成；下載檔為 Server 新算法結果。','success');
     } catch(error) {
       if (error?.name !== 'AbortError' && current()) setStatus(error.message || 'A/B 預覽失敗','error');
     } finally {
@@ -373,12 +373,22 @@
       const completion=result.display_completed===true?'裝置已回報完成刷新。':'裝置已接受圖片；Stock 韌體沒有持久完成回報，請查看實體相框。'; transportStatus.className='simulator-status success'; transportStatus.textContent=`${completion} Release：${body.release_id}／HTTP ${result.http_status||'—'}`; setStatus('Stock 官方韌體傳送已由後端接受。','success');
     } catch(error) { transportStatus.className='simulator-status error'; transportStatus.textContent=error.message||'Stock 傳送失敗。'; setStatus(transportStatus.textContent,'error'); } finally { lockedControls.forEach((control,index)=>{control.disabled=disabledBefore[index];}); button.disabled=!lastResult||lastResultRevision!==compareRevision; }
   }
+  let sendingTest=false;
   async function sendTest() {
-    if (!ensureCurrentPreview()) return;
+    if (sendingTest || !ensureCurrentPreview()) return;
+    sendingTest=true;
+    const submittedRevision=compareRevision;
+    try { await sendCurrentTest(submittedRevision); }
+    finally {
+      sendingTest=false;
+      document.getElementById('send-test').disabled=!lastResult||lastResultRevision!==compareRevision;
+    }
+  }
+  async function sendCurrentTest(submittedRevision) {
     const select=document.getElementById('test-device'); if(!select.value){setStatus('請選擇測試裝置','error');return;} if(select.selectedOptions[0].dataset.profile!==profile.value){setStatus('裝置 Profile 與目前面板不相容','error');return;}
     if(document.getElementById('test-firmware-mode').value==='stock'){await sendStockTest();return;}
     const button=document.getElementById('send-test'); button.disabled=true; setStatus('Server 正式渲染並建立獨立測試 Release…');
-    try { const data=formData(); data.set('device_id',select.value); data.set('transport','custom'); data.set('delivery',document.getElementById('test-delivery').value); data.set('one_time',document.getElementById('one-time').checked); data.set('restore_formal',document.getElementById('restore-formal').checked); data.set('save_preset',document.getElementById('save-and-send').checked); data.set('preset_label','測試後儲存'); const response=await window.inktimeFetch('/api/v1/rendering/test-release',{method:'POST',body:data}); const created=await window.inktimeDecodeJson(response); if(!response.ok)throw new Error(created.message||'測試 Release 建立失敗'); const body=await waitForJob(created); const preset=body.preset_saved===false?` Preset 未儲存（${body.preset_error||'RENDER-PRESET-WRITE'}）。`:body.preset_saved?' Preset 已儲存。':''; setStatus(`測試 Release ${body.release_id} 已指派；正式排程未覆寫。${preset}`,'success'); } catch(error){setStatus(error.message||'測試傳送失敗','error');} finally{button.disabled=!lastResult||lastResultRevision!==compareRevision;}
+    try { const data=formData(); data.set('device_id',select.value); data.set('transport','custom'); data.set('delivery',document.getElementById('test-delivery').value); data.set('one_time',document.getElementById('one-time').checked); data.set('restore_formal',document.getElementById('restore-formal').checked); data.set('save_preset',document.getElementById('save-and-send').checked); data.set('preset_label','測試後儲存'); const response=await window.inktimeFetch('/api/v1/rendering/test-release',{method:'POST',body:data}); const created=await window.inktimeDecodeJson(response); if(!response.ok)throw new Error(created.message||'測試 Release 建立失敗'); const body=await waitForJob(created); if(submittedRevision!==compareRevision)return; const preset=body.preset_saved===false?` Preset 未儲存（${body.preset_error||'RENDER-PRESET-WRITE'}）。`:body.preset_saved?' Preset 已儲存。':''; setStatus(`測試 Release ${body.release_id} 已指派；正式排程未覆寫。${preset}`,'success'); } catch(error){if(submittedRevision===compareRevision)setStatus(error.message||'測試傳送失敗','error');} finally{button.disabled=!lastResult||lastResultRevision!==compareRevision;}
   }
   const firmwareMode=document.getElementById('test-firmware-mode'),firmwareNote=document.getElementById('test-firmware-note');
   function updateFirmwareNote(){const stock=firmwareMode?.value==='stock',select=document.getElementById('test-device');if(select){for(const option of select.options){if(option.value)option.hidden=option.dataset.deliveryMode!==(stock?'stock_compat':'legacy_online');}if(select.selectedOptions[0]?.hidden)select.value='';}if(firmwareNote)firmwareNote.textContent=stock?'瀏覽器只呼叫 InkTime 後端的既有 Stock 邊界；後端驗證 LAN Host、轉換 /dataUP Payload，HTTP 2xx 僅代表接受，不代表實體刷新完成。':'瀏覽器只送到 InkTime 後端；自訂韌體保留 queue／delivery／一次性／恢復正式排程與 ACK 流程。';if(document.getElementById('save-and-send'))document.getElementById('save-and-send').disabled=stock;}

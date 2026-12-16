@@ -441,6 +441,17 @@ class ResilienceRepository:
                         now,
                     ),
                 )
+            elif table == "caption_feedback":
+                connection.execute(
+                    "DELETE FROM caption_feedback WHERE user_id=? AND device_id IS ? AND decision_trace_id=? AND feedback_type=?",
+                    (user_id, device_id, linked_trace, kind),
+                )
+                connection.execute(
+                    """INSERT INTO caption_feedback(user_id,device_id,photo_id,decision_trace_id,feedback_type,
+                       value,expires_at,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (user_id, device_id, photo_id or None, linked_trace, kind, float(payload.get("value", 1)),
+                     expires_at, metadata, now, now),
+                )
             else:
                 connection.execute(
                     f"""INSERT INTO {table}(user_id,device_id,photo_id,secondary_photo_id,decision_trace_id,feedback_type,value,expires_at,metadata_json,created_at,updated_at)
@@ -475,7 +486,11 @@ class ResilienceRepository:
             ).fetchone()
             if row is None:
                 return False
-            if str(row["feedback_type"]) == "NEVER_SHOW":
+            if str(row["feedback_type"]) == "NEVER_SHOW" and not connection.execute(
+                "SELECT 1 FROM photo_feedback WHERE photo_id=? AND id<>? AND feedback_type='NEVER_SHOW' "
+                "AND (expires_at IS NULL OR julianday(expires_at)>julianday('now')) LIMIT 1",
+                (row["photo_id"], feedback_id),
+            ).fetchone():
                 from inktime.app.repositories.photos import PhotoRepository
                 photo = connection.execute("SELECT * FROM photos WHERE id=?", (row["photo_id"],)).fetchone()
                 if photo is not None and photo["exclusion_status"] == "manually_excluded" and photo["reject_reason"] == "USER_EXCLUDED":
@@ -514,14 +529,15 @@ class ResilienceRepository:
 
     def preference_adjustments(self, photo_ids: Iterable[str]) -> dict[str, float]:
         """以一個有索引的 bounded query 取得選片加權，不逐張開 SQLite 連線。"""
-        identifiers = list(dict.fromkeys(str(value) for value in photo_ids if str(value)))[:500]
+        identifiers = list(dict.fromkeys(str(value) for value in photo_ids if str(value)))
         if not identifiers:
             return {}
-        placeholders = ",".join("?" for _ in identifiers)
         with self.database.session() as connection:
             rows = connection.execute(
-                f"SELECT photo_id,feedback_type,value FROM photo_feedback WHERE photo_id IN ({placeholders}) AND (expires_at IS NULL OR expires_at>?)",  # noqa: S608
-                identifiers + [utc_now()],
+                "SELECT photo_id,feedback_type,value FROM photo_feedback "
+                "WHERE photo_id IN (SELECT value FROM json_each(?)) "
+                "AND (expires_at IS NULL OR julianday(expires_at)>julianday(?))",
+                (json.dumps(identifiers), utc_now()),
             ).fetchall()
         weights = {"LIKE": 8, "DISLIKE": -8, "SKIP_TEMPORARILY": -30, "NEVER_SHOW": -1000, "RESTORE": 0}
         result = {identifier: 0.0 for identifier in identifiers}

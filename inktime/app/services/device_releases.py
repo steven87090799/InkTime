@@ -274,6 +274,22 @@ class DeviceReleaseService:
                     return None
         return versions or None
 
+    def history_source_current(self, identifier: str, digest: str) -> bool:
+        from inktime.app.repositories.settings import SettingsRepository
+        from inktime.app.domain.photos.formats import assert_source_content
+
+        local = SettingsRepository(self.database).get("render.content_mode") == "photo_only"
+        row = RenderCandidateRepository(self.database).get_many([identifier], local=local).get(identifier)
+        if not row or row.get("sha256") != digest or len(str(digest or "")) != 64:
+            return False
+        try:
+            from inktime.app.core.paths import safe_join
+            path = safe_join(Path(row["root_path"]), row["relative_path"], decode_url=False)
+            assert_source_content(path, digest)
+        except (OSError, ValueError, UnsafePathError):
+            return False
+        return True
+
     def _formal_content_is_current(self, manifest: Mapping[str, Any]) -> bool:
         """A published binary is downloadable only while every source stays safe."""
         versions = self._formal_photo_versions(manifest)
@@ -408,6 +424,9 @@ class DeviceReleaseService:
         options = manifest.get("render_options")
         plans = options.get("render_plans") if isinstance(options, dict) else None
         explicit_test_upload = source == "test_assignment" and not plans
+        if explicit_test_upload and isinstance(options, dict) and options.get("history_photo_id"):
+            if not self.history_source_current(options["history_photo_id"], options.get("source_sha256")):
+                return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
         if not explicit_test_upload and not self._formal_content_is_current(manifest):
             return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
         return DeviceReleaseAuthorization(

@@ -487,7 +487,11 @@ def _quantize_ordered(
     lookup: bytes,
     algorithm: str,
     strength: float,
+    protected_mask: Image.Image | None = None,
 ) -> tuple[bytearray, Image.Image]:
+    if protected_mask is not None and protected_mask.size != rgb.size:
+        raise ValueError("RENDER-007 保護區域尺寸不符")
+    mask = cast(Any, protected_mask.convert("1", dither=Image.Dither.NONE).load()) if protected_mask is not None else None
     source = cast(Any, rgb.load())
     preview = Image.new("RGB", rgb.size)
     target = cast(Any, preview.load())
@@ -499,7 +503,7 @@ def _quantize_ordered(
         for x in range(rgb.width):
             red, green, blue = cast(tuple[int, int, int], source[x, y])
             threshold = (matrix[y % matrix_size][x % matrix_size] + 0.5) / (matrix_size**2) - 0.5
-            perturbation = threshold * amplitude
+            perturbation = 0.0 if mask is not None and mask[x, y] else threshold * amplitude
             palette_index = _nearest(lookup, red + perturbation, green + perturbation, blue + perturbation)
             indexes[y * rgb.width + x] = palette_index
             target[x, y] = profile.colors[palette_index].rgb
@@ -640,11 +644,7 @@ def encode_image(
             )
         else:
             indexes, preview = _quantize_ordered(
-                rgb,
-                working_profile,
-                lookup,
-                working_dither,
-                float(strength),
+                rgb, working_profile, lookup, working_dither, float(strength), protected_mask=protected_mask,
             )
 
     if profile.pixel_format == "2bpp":

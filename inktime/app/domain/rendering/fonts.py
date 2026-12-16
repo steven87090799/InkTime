@@ -78,6 +78,7 @@ class FontOption:
     active: bool
     missing_characters: tuple[str, ...] = ()
     error: str = ""
+    digest: str = ""
 
     @property
     def compatible(self) -> bool:
@@ -89,6 +90,12 @@ class FontManager:
         self.root = root.resolve()
         self.builtin_root = (builtin_root or DEFAULT_FONT_ASSET_ROOT).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def digest(path: Path) -> str:
+        import hashlib
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
 
     def scan(self) -> list[Path]:
         return sorted(
@@ -234,6 +241,7 @@ class FontManager:
                     license_url=builtin.license_url,
                     built_in=True,
                     active=current_path == path.resolve(),
+                    digest=self.digest(path) if not error else "",
                     missing_characters=missing,
                     error=error,
                 )
@@ -260,6 +268,7 @@ class FontManager:
                     license_url="",
                     built_in=False,
                     active=current_path == path.resolve(),
+                    digest=self.digest(path) if not error else "",
                     missing_characters=missing,
                     error=error,
                 )

@@ -981,7 +981,7 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "category": "渲染設定",
         "default": True,
         "type": "boolean",
-        "description": "照片含 GPS 時，在電子紙短文案下方顯示已保存的行政區或地區",
+        "description": "頁尾顯示 GPS 對應的行政區與辨識地標。無 GPS 仍可顯示地標，關閉後兩者均隱藏",
         "risk": "優先使用行政區；無區界資料時顯示粗略城市，無 GPS 時留白",
         "restart": False,
     },

@@ -20,6 +20,16 @@ from inktime.app.domain.photos.formats import (
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_atime_ns, stat.st_ctime_ns
+
+
+class _Inventory(list):
+    def __init__(self):
+        super().__init__()
+        self.identity = {}
+
+
 class ThumbnailCache:
     ALLOWED_SIZES = DERIVATIVE_SIZES
     LOCK_SHARDS = 256
@@ -127,7 +137,7 @@ class ThumbnailCache:
         temporary = Path(handle.name)
         handle.close()
         try:
-            with load_rgb(source, size) as image:
+            with load_rgb(source, size, expected_content_sha256=normalized_hash) as image:
                 image.save(temporary, format=DERIVATIVE_FORMAT, quality=AI_IMAGE_JPEG_QUALITY, optimize=True)
             if self._content_sha256(source) != normalized_hash:
                 raise ImageSourceError("THUMB-004", "原始照片內容已在縮圖建立期間改變", 409)
@@ -194,12 +204,16 @@ class ThumbnailCache:
 
     def inventory(self, *, limit: int | None = None) -> list[tuple[Path, int, float, int, str]]:
         """Read cache metadata once so callers can bound their DB lookup."""
-        entries: list[tuple[Path, int, float, int, str]] = []
+        entries = _Inventory()
         maximum = None if limit is None else max(1, int(limit))
         for path in self.root.glob("*.jpg"):
-            if not path.is_file():
+            try:
+                if not path.is_file() or path.is_symlink():
+                    continue
+                stat = path.stat()
+            except FileNotFoundError:
                 continue
-            stat = path.stat()
+            entries.identity[path] = _identity(stat)
             stem = path.stem.split("-", 1)[0].casefold()
             size_text = path.stem.rsplit("-", 1)[-1]
             size = int(size_text) if size_text.isdigit() else 0
@@ -209,86 +223,97 @@ class ThumbnailCache:
         return entries
 
     def estimate_cleanup(self, *, max_bytes: int, retention_days: int, active_hashes: set[str]) -> dict:
-        candidates = self._cleanup_candidates(max_bytes, retention_days, active_hashes)
-        return {
-            "files": len(candidates),
-            "bytes": sum(path.stat().st_size for path in candidates if path.exists()),
-        }
+        inventory = self.inventory()
+        candidates, checked = self._cleanup_candidates(
+            max_bytes, retention_days, active_hashes, inventory, 500, "estimate"
+        )
+        return {"files": len(candidates), "bytes": sum(row[1] for row in candidates),
+                "checked": checked, "inventory": len(inventory)}
 
     def cleanup(
-        self,
-        *,
-        max_bytes: int,
-        retention_days: int,
-        active_hashes: set[str],
-        max_files_per_run: int = 500,
-        max_bytes_per_run: int = 512 * 1024 * 1024,
+        self, *, max_bytes: int, retention_days: int, active_hashes: set[str],
+        max_files_per_run: int = 500, max_bytes_per_run: int = 512 * 1024 * 1024,
         inventory: list[tuple[Path, int, float, int, str]] | None = None,
+        retained_lookup=None,
     ) -> dict:
         with self._cleanup_lock() as acquired:
             if not acquired:
                 return {"files": 0, "bytes": 0, "skipped": "cleanup_locked"}
-            candidates = self._cleanup_candidates(
-                max_bytes, retention_days, active_hashes, inventory=inventory
-            )
-            removed = 0
-            released = 0
-            for path in candidates:
-                if removed >= max(1, int(max_files_per_run)) or released >= max(1, int(max_bytes_per_run)):
-                    break
+            entries = inventory if inventory is not None else self.inventory()
+            limit = max(1, int(max_files_per_run))
+            candidates, _ = self._cleanup_candidates(max_bytes, retention_days, active_hashes, entries, limit, "cleanup")
+            removed = released = 0
+            for path, length, _, size, stem, identity in candidates[:limit]:
+                if released + length > max(1, int(max_bytes_per_run)):
+                    continue
                 try:
-                    cache_key = path.stem
-                    with self._generation_lock(cache_key, blocking=False) as acquired:
-                        if not acquired:
+                    with self._generation_lock(path.stem, blocking=False) as acquired:
+                        if not acquired or path.is_symlink() or _identity(path.stat()) != identity:
                             continue
-                        released += path.stat().st_size
+                        retained = retained_lookup([stem]) if retained_lookup else active_hashes
+                        if stem in retained and size in self.ALLOWED_SIZES:
+                            if size == 512:
+                                if self._validate(path, size):
+                                    continue
+                            elif self._validate(path, size):
+                                _, basic = self._destination(stem, 512)
+                                if not self._validate(basic, 512):
+                                    continue
                         path.unlink()
+                        released += length
                         removed += 1
                 except FileNotFoundError:
                     continue
             return {"files": removed, "bytes": released}
 
-    def _cleanup_candidates(
-        self,
-        max_bytes: int,
-        retention_days: int,
-        active_hashes: set[str],
-        *,
-        inventory: list[tuple[Path, int, float, int, str]] | None = None,
-    ) -> list[Path]:
-        max_bytes = max(0, int(max_bytes))
+    def _cleanup_candidates(self, max_bytes, retention_days, active_hashes, inventory, limit, mode):
         retention_seconds = max(0, int(retention_days)) * 86400
         now = time.time()
-        entries: list[tuple[Path, int, float, int, bool]] = []
-        for path, bytes_used, accessed, size, stem in (
-            inventory if inventory is not None else self.inventory()
-        ):
-            orphan = (
-                not _SHA256.fullmatch(stem)
-                or stem not in active_hashes
-                or size not in self.ALLOWED_SIZES
-                or not self._validate(path, size)
-            )
-            entries.append((path, bytes_used, accessed, size, orphan))
-        selected: list[Path] = []
-        total = sum(bytes_used for _, bytes_used, _, _, _ in entries)
-        # Preserve the basic 512px preview for every retained photo record,
-        # including missing sources. Other derivatives remain an evictable
-        # cache; the configured capacity is a soft limit for retained previews.
-        for path, bytes_used, accessed, _size, orphan in entries:
-            if not orphan and _size == 512:
-                continue  # Keep a basic preview while its photo record exists.
-            if orphan or (retention_seconds and now - accessed > retention_seconds):
-                selected.append(path)
-                total -= bytes_used
-        for path, bytes_used, _accessed, _size, _orphan in sorted(
-            entries, key=lambda entry: (-entry[3], entry[2])
-        ):
-            if total <= max_bytes:
-                break
-            if not _orphan and _size == 512:
+        # Persist a separate cursor across worker restarts. A preview never
+        # advances the real cleanup pass. Concurrent estimates are advisory.
+        cursor = self.lock_root / (mode + ".cursor")
+        try:
+            previous = cursor.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            previous = ""
+        ordered = sorted(inventory, key=lambda row: row[0].name)
+        start = next((i for i, row in enumerate(ordered) if row[0].name > previous), 0)
+        window = (ordered[start:] + ordered[:start])[:limit]
+        validate = {row[0] for row in window}
+        if window:
+            cursor.write_text(window[-1][0].name, encoding="utf-8")
+        entries = []
+        total = sum(row[1] for row in inventory)
+        selected = {}
+        checked = 0
+        for row in inventory:
+            path, length, accessed, size, stem = row
+            try:
+                stat = path.stat()
+                identity = getattr(inventory, "identity", {}).get(path, _identity(stat))
+                if identity != _identity(stat) or length != stat.st_size or accessed != stat.st_atime:
+                    continue
+                orphan = not _SHA256.fullmatch(stem) or stem not in active_hashes or size not in self.ALLOWED_SIZES
+                if not orphan and path in validate:
+                    checked += 1
+                    orphan = not self._validate(path, size)
+                    after = _identity(path.stat())
+                    if identity[:4] != after[:4] or identity[-1] != after[-1]:
+                        continue
+                    identity = after
+                if not orphan and size == 512:
+                    continue
+                candidate = (*row, identity)
+                if orphan or (retention_seconds and now - accessed > retention_seconds):
+                    selected[path] = candidate
+                    total -= length
+                else:
+                    entries.append(candidate)
+            except FileNotFoundError:
                 continue
-            if path not in selected:
-                selected.append(path)
-                total -= bytes_used
-        return selected
+        for candidate in sorted(entries, key=lambda row: (-row[3], row[2])):
+            if total <= max(0, int(max_bytes)):
+                break
+            selected[candidate[0]] = candidate
+            total -= candidate[1]
+        return list(selected.values()), checked

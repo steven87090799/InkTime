@@ -401,7 +401,7 @@ class BatchAnalysisService:
             FROM photos p JOIN libraries l ON l.id=p.library_id
             LEFT JOIN photo_locations pl ON pl.photo_id=p.id AND pl.content_sha256=p.sha256
             LEFT JOIN photo_manual_dates md ON md.photo_id=p.id AND md.content_sha256=p.sha256
-            WHERE p.lifecycle_status='active' AND p.eligible=1
+            WHERE l.enabled=1 AND p.lifecycle_status='active' AND p.eligible=1
               AND NOT {reserved_analysis_sql()}
               AND COALESCE(p.never_upload,0)=0
               AND COALESCE(p.exclusion_status,'')!='manually_excluded'

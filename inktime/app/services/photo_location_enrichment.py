@@ -75,8 +75,8 @@ class PhotoLocationEnrichmentService:
         for row in rows:
             try:
                 if row['cached_sha'] == row['sha256'] and row['cached_gps'] == coordinate_key(row['gps_lat'], row['gps_lon']):
-                    cached = json.loads(row['cached_place'] or '{}')
-                    if cached.get('district') or cached.get('city') or cached.get('full_address') or cached.get('source') == 'offline-city-index':
+                    cached = self.repository.matching_place(row, row["cached_place"], row["cached_gps"])
+                    if cached and (cached.district or cached.city or cached.full_address or cached.source == "offline-city-index"):
                         continue
             except (ValueError, TypeError):
                 pass

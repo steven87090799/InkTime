@@ -258,19 +258,7 @@ class PhotoRepository:
             return
         now = datetime.now(timezone.utc).isoformat()
         with self.database.transaction() as connection:
-            photo_ids = list(dict.fromkeys(photo_id for photo_id, _metadata, _local in failures))
-            restored = 0
-            for chunk in _chunks(photo_ids):
-                placeholders = ",".join("?" for _ in chunk)
-                cursor = connection.execute(
-                    f"""
-                    UPDATE photos SET lifecycle_status='active',missing_since=NULL,
-                        missing_reason=NULL,updated_at=?
-                    WHERE lifecycle_status='missing' AND id IN ({placeholders})
-                    """,  # noqa: S608 -- placeholders are generated; values remain bound
-                    (now, *chunk),
-                )
-                restored += int(cursor.rowcount)
+            # Keep missing rows missing until their content is actually verified.
             connection.executemany(
                 """
                 UPDATE photos SET
@@ -288,7 +276,7 @@ class PhotoRepository:
             scan = connection.execute(
                 "SELECT library_id FROM scan_runs WHERE id=?", (scan_id,)
             ).fetchone()
-            if scan is not None and restored:
+            if scan is not None:
                 self._mark_library_ranking_dirty(connection, str(scan["library_id"]), now)
 
     @staticmethod
@@ -435,16 +423,9 @@ class PhotoRepository:
                                 photo_id,
                             )
                         )
-                        results.append(
-                            BatchPhotoResult(
-                                item.relative_path,
-                                photo_id,
-                                "moved",
-                                False,
-                                features.sha256,
-                            )
-                        )
-                        continue
+                        # Retain identity and history, but apply the same completed
+                        # feature, date and policy updates as an in-place scan.
+                        existing = source
 
                 content_changed = bool(existing and existing.get("sha256") != features.sha256)
                 eligible_exact = [row for row in exact if str(row["id"]) not in reserved_move_ids]
@@ -460,7 +441,8 @@ class PhotoRepository:
                 inherited = bool(eligible_exact)
                 if existing is not None:
                     photo_id = str(existing["id"])
-                    action = "restored" if str(existing["lifecycle_status"]) == "missing" else "changed"
+                    action = ("moved" if photo_id in reserved_move_ids else
+                              "restored" if str(existing["lifecycle_status"]) == "missing" else "changed")
                     duplicate_group = existing.get("duplicate_group_id") if not content_changed else None
                     analysis_source = str(existing.get("analysis_source") or "direct")
                     status = str(existing["status"])
@@ -481,7 +463,10 @@ class PhotoRepository:
 
                 if duplicate_source is not None:
                     duplicate_group = (
-                        duplicate_source.get("duplicate_group_id") or duplicate_group or str(uuid4())
+                        duplicate_source.get("duplicate_group_id")
+                        or group_updates.get(str(duplicate_source["id"]))
+                        or plans_by_id.get(str(duplicate_source["id"]), {}).get("duplicate_group_id")
+                        or duplicate_group or str(uuid4())
                     )
                     set_group(duplicate_source, str(duplicate_group))
 
@@ -559,6 +544,9 @@ class PhotoRepository:
                     previous["reviews"] = [dict(row) for row in connection.execute(
                         "SELECT * FROM photo_reviews WHERE photo_id=? ORDER BY id", (plan["id"],)
                     )]
+                    previous["review_events"] = [dict(row) for row in connection.execute(
+                        "SELECT * FROM photo_review_events WHERE photo_id=? ORDER BY id", (plan["id"],)
+                    )]
                     previous_analyses = [dict(row) for row in connection.execute(
                         "SELECT * FROM photo_analysis WHERE photo_id=? ORDER BY id", (plan["id"],)
                     )]
@@ -576,6 +564,10 @@ class PhotoRepository:
                         UPDATE photos SET
                             exif_json=NULL,captured_at=NULL,captured_date=NULL,captured_month_day=NULL,
                             capture_date_status='pending',gps_lat=NULL,gps_lon=NULL,
+                            local_candidate_score=NULL,feature_version='pending',
+                            manual_override=CASE WHEN exclusion_status='manually_restored' THEN 0 ELSE manual_override END,
+                            eligible=CASE WHEN exclusion_status='manually_restored' THEN 0 ELSE eligible END,
+                            exclusion_status=CASE WHEN exclusion_status='manually_restored' THEN 'eligible' ELSE exclusion_status END,
                             exif_orientation_original=NULL,visual_orientation_rotation_cw=NULL,
                             visual_orientation_confidence=NULL,visual_orientation_ambiguous=1,
                             visual_orientation_evidence_json=NULL,manual_orientation_rotation_cw=NULL,
@@ -595,7 +587,9 @@ class PhotoRepository:
                         chunk,
                     )
                     connection.execute(
-                        f"UPDATE photo_reviews SET caption_override=NULL,version=version+1,updated_at=? "  # noqa: S608
+                        f"UPDATE photo_reviews SET caption_override=NULL,accepted_at=NULL,candidate_pool=0, "
+                        "review_state=CASE WHEN review_state IN ('exclude','needs_review') THEN review_state ELSE 'unreviewed' END,"
+                        "understanding_incorrect=0,caption_bad=0,scores_unreasonable=0,version=version+1,updated_at=? "  # noqa: S608
                         f"WHERE analysis_id IS NULL AND photo_id IN ({placeholders})",
                         (now, *chunk),
                     )
@@ -840,7 +834,11 @@ class PhotoRepository:
                     continue
                 existing = plan["existing"]
                 # Preserve content exclusions and explicit manual decisions.
-                protected = _must_preserve_exclusion(existing) or (
+                if plan["content_changed"] and existing.get("exclusion_status") == "manually_restored":
+                    existing = None
+                recheck_local = bool(existing and existing.get("reject_rule") == LOCAL_QUALITY_RULE
+                                     and (plan["content_changed"] or plan["id"] in reserved_move_ids))
+                protected = _must_preserve_exclusion(existing, reapply_rules=recheck_local) or (
                     bool(existing)
                     and (
                         bool(existing.get("favorite"))
@@ -850,7 +848,7 @@ class PhotoRepository:
                     )
                 )
                 policy = evaluate_local_quality(
-                    {"relative_path": plan["item"].relative_path, **features.as_dict()},
+                    {**features.as_dict(), "relative_path": plan["item"].relative_path, "file_size": plan["item"].file_size},
                     settings=quality_policy_settings,
                 )
                 exclusion = (
@@ -891,7 +889,7 @@ class PhotoRepository:
                 quality_updates.append(
                     (
                         local_candidate_score(
-                            features.as_dict(),
+                            {**features.as_dict(), "file_size": plan["item"].file_size},
                             evaluation=policy,
                         ),
                         FEATURE_VERSION,
@@ -1293,7 +1291,7 @@ class PhotoRepository:
             if isinstance(evidence, dict) and evidence.get("landmark_source") == "vision":
                 PhotoLocationRepository(self.database).save_landmark(
                     photo_id, str(target_content["sha256"]), target_content["gps_lat"], target_content["gps_lon"],
-                    name=str(evidence.get("landmark") or ""), confidence=float(evidence.get("landmark_confidence") or 0),
+                    name=str(evidence.get("landmark") or ""), confidence=float(evidence.get("landmark_confidence") or 0), inherited=True,
                 )
         return result
 
@@ -1494,6 +1492,23 @@ class PhotoRepository:
                         """,
                         (now, photo_id),
                     )
+                    updated = connection.execute(
+                        """UPDATE photo_reviews SET review_state='needs_review',candidate_pool=1,
+                           accepted_at=NULL,version=version+1,updated_by=?,updated_at=?
+                           WHERE photo_id=? AND analysis_id IS NULL""",
+                        (changed_by, now, photo_id),
+                    )
+                    if not updated.rowcount:
+                        connection.execute(
+                            """INSERT INTO photo_reviews(photo_id,review_state,candidate_pool,version,updated_by,updated_at)
+                               VALUES (?,'needs_review',1,1,?,?)""", (photo_id, changed_by, now),
+                        )
+                    connection.execute(
+                        """INSERT INTO photo_review_events(photo_id,action,before_json,after_json,actor_id,created_at)
+                           VALUES (?,'candidate',?,?,?,?)""",
+                        (photo_id, json.dumps({"exclusion_status": photo["exclusion_status"]}),
+                         json.dumps({"candidate_pool": True, "review_state": "needs_review"}), changed_by, now),
+                    )
                     event = "added_to_candidate_pool"
                     changes = {"eligible": False, "candidate_pool": True}
                 elif action == "reanalyze":
@@ -1520,12 +1535,13 @@ class PhotoRepository:
                         or _must_preserve_exclusion(photo, reapply_rules=reapply_rules)
                         or ((bool(photo.get("manual_override")) or photo.get("exclusion_status") == "manually_restored") and not reapply_rules)
                     )
+                    policy = evaluate_local_quality(evaluation_photo, settings=self._local_quality_settings(connection))
+                    score = local_candidate_score(evaluation_photo, evaluation=policy)
                     if protected:
                         connection.execute(
-                            "UPDATE photos SET local_candidate_score=?,feature_version=?,updated_at=? WHERE id=?",
+                            "UPDATE photos SET local_candidate_score=?,updated_at=? WHERE id=?",
                             (
-                                local_candidate_score(photo),
-                                FEATURE_VERSION,
+                                score,
                                 now,
                                 photo_id,
                             ),
@@ -1535,9 +1551,9 @@ class PhotoRepository:
                             """
                             UPDATE photos SET eligible=1,exclusion_status='eligible',reject_reason=NULL,
                                 reject_rule=NULL,reject_rule_version=NULL,reject_details_json=NULL,
-                                rejected_at=NULL,manual_override=0,feature_version=?,updated_at=? WHERE id=?
+                                rejected_at=NULL,manual_override=0,updated_at=? WHERE id=?
                             """,
-                            (FEATURE_VERSION, now, photo_id),
+                            (now, photo_id),
                         )
                     else:
                         reason, evidence = exclusion
@@ -1549,7 +1565,7 @@ class PhotoRepository:
                             """
                             UPDATE photos SET eligible=0,exclusion_status='auto_excluded',reject_reason=?,
                                 reject_rule=?,reject_rule_version=?,reject_details_json=?,rejected_at=?,
-                                manual_override=0,feature_version=?,updated_at=? WHERE id=?
+                                manual_override=0,updated_at=? WHERE id=?
                             """,
                             (
                                 reason,
@@ -1557,11 +1573,12 @@ class PhotoRepository:
                                 evidence.get("rule_version", LOCAL_QUALITY_RULE_VERSION),
                                 details,
                                 now,
-                                FEATURE_VERSION,
                                 now,
                                 photo_id,
                             ),
                         )
+                    connection.execute("UPDATE photos SET local_candidate_score=? WHERE id=?",
+                                       (score if protected or exclusion is None else 0.0, photo_id))
                     event = "local_reanalysis"
                     changes = {
                         "reapply_rules": reapply_rules,
@@ -2211,6 +2228,7 @@ class PhotoRepository:
         side_caption: str | None,
         changed_by: str,
         update_capture_date: bool = True,
+        expected_analysis_id: int | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         normalized_captured_at = None
@@ -2240,10 +2258,13 @@ class PhotoRepository:
                 )
                 if cursor.rowcount != 1:
                     raise KeyError(photo_id)
+                from inktime.app.repositories.analysis_history import display_analysis_order_sql
                 latest = connection.execute(
-                    f"SELECT id FROM photo_analysis WHERE photo_id=? ORDER BY {preferred_analysis_order_sql()} LIMIT 1",
+                    f"SELECT a.id FROM photo_analysis a WHERE a.photo_id=? ORDER BY {display_analysis_order_sql()} LIMIT 1",
                     (photo_id,),
                 ).fetchone()
+                if expected_analysis_id is not None and (not latest or latest["id"] != expected_analysis_id):
+                    raise ValueError("IMG-004 分析版本已更新，請重新載入")
                 if latest is None and (types or (side_caption or "").strip()):
                     raise ValueError("IMG-004 此照片尚無分析紀錄，無法保存人工分類與短句；請先完成分析")
                 if update_capture_date:
@@ -2334,7 +2355,7 @@ class PhotoRepository:
                     "focus_y": manual_y if manual_y is not None else auto_y, "auto_x": auto_x, "auto_y": auto_y,
                     "manual": manual_x is not None}
 
-    def update_crop_analysis(self, photo_id: str, analysis) -> None:
+    def update_crop_analysis(self, photo_id: str, analysis, *, expected_sha=None) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self.database.session() as connection:
             cursor = connection.execute(
@@ -2342,7 +2363,7 @@ class PhotoRepository:
                 UPDATE photos SET crop_focus_x=?,crop_focus_y=?,crop_subject_left=?,
                     crop_subject_top=?,crop_subject_right=?,crop_subject_bottom=?,
                     crop_method=?,crop_face_count=?,updated_at=?
-                WHERE id=?
+                WHERE id=? AND (? IS NULL OR sha256=?)
                 """,
                 (
                     analysis.focus_x,
@@ -2354,20 +2375,20 @@ class PhotoRepository:
                     analysis.method,
                     analysis.face_count,
                     now,
-                    photo_id,
+                    photo_id, expected_sha, expected_sha,
                 ),
             )
-            if cursor.rowcount != 1:
+            if cursor.rowcount != 1 and expected_sha is None:
                 raise KeyError(photo_id)
 
-    def update_e6_suitability(self, photo_id: str, metrics) -> None:
+    def update_e6_suitability(self, photo_id: str, metrics, *, expected_sha=None) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self.database.session() as connection:
             cursor = connection.execute(
                 """
                 UPDATE photos SET e6_score=?,e6_contrast_score=?,e6_subject_score=?,
                     e6_skin_score=?,e6_text_score=?,e6_skin_pixels=?,updated_at=?
-                WHERE id=?
+                WHERE id=? AND (? IS NULL OR sha256=?)
                 """,
                 (
                     metrics.score,
@@ -2377,10 +2398,10 @@ class PhotoRepository:
                     metrics.text_score,
                     metrics.skin_pixels,
                     now,
-                    photo_id,
+                    photo_id, expected_sha, expected_sha,
                 ),
             )
-            if cursor.rowcount != 1:
+            if cursor.rowcount != 1 and expected_sha is None:
                 raise KeyError(photo_id)
 
     def search(
@@ -2515,10 +2536,12 @@ class PhotoRepository:
                      AND p.status='analyzed' AND p.local_features_status='complete' AND a.schema_version=6
                      AND NOT EXISTS(SELECT 1 FROM photo_reviews r WHERE r.photo_id=p.id
                                     AND r.analysis_id IS NULL AND r.updated_by IS NOT NULL)
-                   ORDER BY p.id LIMIT ?""",
+                   ORDER BY p.hold_checked_at,p.id LIMIT ?""",
                 (SEMANTIC_SCORE_KIND, max(1, min(int(limit), 500))),
             ).fetchall()
             quality_settings = self._local_quality_settings(connection)
+            connection.executemany("UPDATE photos SET hold_checked_at=? WHERE id=?",
+                                   [(now, row["id"]) for row in rows])
             for row in rows:
                 photo = dict(row)
                 try:

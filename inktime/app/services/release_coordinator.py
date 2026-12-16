@@ -224,7 +224,10 @@ class ReleaseCoordinator:
                         history_date = str(history.get("history_date") or now[:10])
                         method = str(history.get("selection_method") or "scheduled")
                         rows: list[tuple[str, str, str, str, str, str]] = []
+                        from inktime.app.domain.rendering.release_sources import release_source_photo_ids, release_source_content_hashes
                         for manifest in verified:
+                            sources = release_source_photo_ids(manifest) or list(dict.fromkeys(photo_ids))
+                            hashes = release_source_content_hashes(manifest)
                             rows.extend(
                                 (
                                     photo_id,
@@ -233,11 +236,11 @@ class ReleaseCoordinator:
                                     manifest["release_id"],
                                     now,
                                     json.dumps(
-                                        {"render_profile": manifest["render_profile"]},
+                                        {"render_profile": manifest["render_profile"], "content_sha256": hashes.get(photo_id)},
                                         ensure_ascii=False,
                                     ),
                                 )
-                                for photo_id in photo_ids
+                                for photo_id in sources
                             )
                         connection.executemany(
                             """

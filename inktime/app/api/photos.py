@@ -889,8 +889,10 @@ def update_photo(photo_id: str):
     captured_at = (str(raw_date).strip() or None) if raw_date is not None else None
     try:
         favorite = json_bool(payload, "favorite", default=False, error_prefix="IMG-004") if "favorite" in payload else None
+        if ("types" in payload or "side_caption" in payload) and type(payload.get("analysis_id")) is not int:
+            abort(409, description="IMG-004 請重新載入分析版本")
         _repository().update_manual(
-            photo_id,
+            photo_id, expected_analysis_id=payload.get("analysis_id"),
             favorite=favorite,
             captured_at=captured_at,
             types=types,
@@ -1005,5 +1007,9 @@ def photo_preview(photo_id: str):
 @bp.post("/api/v1/cache/clear")
 @administrator_required
 def clear_cache():
-    removed = current_app.extensions["inktime_thumbnail_cache"].clear()
-    return {"removed": removed}
+    cache = current_app.extensions["inktime_thumbnail_cache"]
+    lookup = current_app.extensions["inktime_photo_repository"].active_hashes_for
+    inventory = cache.inventory()
+    result = cache.cleanup(max_bytes=0, retention_days=0, inventory=inventory,
+                           active_hashes=lookup([row[4] for row in inventory]), retained_lookup=lookup)
+    return {**result, "removed": result["files"]}

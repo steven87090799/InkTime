@@ -622,6 +622,7 @@ def cleanup_cache():
     except JsonScalarError as exc:
         abort(400, description=str(exc))
     return cache.cleanup(
+        retained_lookup=current_app.extensions["inktime_photo_repository"].active_hashes_for,
         max_bytes=max_bytes, retention_days=retention_days, active_hashes=_active_thumbnail_hashes()
     )
 

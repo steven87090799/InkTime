@@ -120,18 +120,26 @@ def _blur_variance(image: Image.Image) -> float:
     return squared_delta / count if count else 0.0
 
 
-def _rational(value: Any) -> float:
+def _gps_coordinate(values, reference, *, latitude: bool) -> float | None:
+    import math
+
     try:
-        return float(value)
-    except (TypeError, ValueError, ZeroDivisionError):
-        return 0.0
-
-
-def _gps_coordinate(values, reference: str | None) -> float | None:
-    if not values or len(values) != 3:
+        if isinstance(reference, bytes):
+            reference = reference.decode("ascii")
+        axes = ("N", "S") if latitude else ("E", "W")
+        if reference not in axes or not isinstance(values, (tuple, list)) or len(values) != 3:
+            return None
+        degrees, minutes, seconds = (float(value) for value in values)
+        if not all(math.isfinite(value) for value in (degrees, minutes, seconds)):
+            return None
+        if degrees < 0 or not 0 <= minutes < 60 or not 0 <= seconds < 60:
+            return None
+        result = degrees + minutes / 60 + seconds / 3600
+        if result > (90 if latitude else 180):
+            return None
+        return -result if reference == axes[1] else result
+    except (ValueError, TypeError, OverflowError, ZeroDivisionError):
         return None
-    result = _rational(values[0]) + _rational(values[1]) / 60 + _rational(values[2]) / 3600
-    return -result if reference in {"S", "W"} else result
 
 
 def _safe_exif_json(values: dict[str, Any]) -> str:
@@ -183,18 +191,20 @@ class PhotoPreprocessor:
             gps_raw = exif.get_ifd(34853) if include_metadata and exif and 34853 in exif else {}
             gps = {ExifTags.GPSTAGS.get(key, str(key)): value for key, value in gps_raw.items()}
             lat = (
-                _gps_coordinate(gps.get("GPSLatitude"), gps.get("GPSLatitudeRef"))
+                _gps_coordinate(gps.get("GPSLatitude"), gps.get("GPSLatitudeRef"), latitude=True)
                 if include_metadata
                 else None
             )
             lon = (
-                _gps_coordinate(gps.get("GPSLongitude"), gps.get("GPSLongitudeRef"))
+                _gps_coordinate(gps.get("GPSLongitude"), gps.get("GPSLongitudeRef"), latitude=False)
                 if include_metadata
                 else None
             )
             captured = (
                 exif_named.get("DateTimeOriginal") or exif_named.get("DateTime") if include_metadata else None
             )
+            if lat is None or lon is None:
+                lat = lon = None
             captured_at = None
             capture_date_status = "missing"
             if captured:

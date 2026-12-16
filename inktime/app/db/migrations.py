@@ -2840,7 +2840,52 @@ MIGRATIONS = (
         "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
         (
             "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
+            "ALTER TABLE photos ADD COLUMN hold_checked_at TEXT",
+            """CREATE TABLE landmark_versions(content_sha256 TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL, evidence_json TEXT NOT NULL, updated_at TEXT NOT NULL)""",
+            """UPDATE photos SET review_taken_at=COALESCE(captured_at,created_at),
+                review_date_source=CASE WHEN captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END
+                WHERE review_taken_at IS NOT COALESCE(captured_at,created_at)
+                OR review_date_source IS NOT CASE WHEN captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END""",
+            """CREATE TRIGGER review_capture_change AFTER UPDATE OF captured_at ON photos BEGIN
+               UPDATE photos SET review_taken_at=COALESCE(NEW.captured_at,NEW.created_at),
+               review_date_source=CASE WHEN NEW.captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END
+               WHERE id=NEW.id;
+               END""",
+            """CREATE TRIGGER review_capture_insert AFTER INSERT ON photos BEGIN
+               UPDATE photos SET review_taken_at=COALESCE(NEW.captured_at,NEW.created_at),
+               review_date_source=CASE WHEN NEW.captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END
+               WHERE id=NEW.id;
+               END""",
             "ALTER TABLE device_content_queue_items ADD COLUMN request_depth INTEGER",
+            """WITH identities AS (
+                SELECT r.id release_id, json_extract(plan.value,'$.primary_photo_id') photo_id,
+                       json_extract(plan.value,'$.primary_sha256') digest
+                FROM releases r, json_each(CASE WHEN json_valid(r.manifest_json) THEN r.manifest_json ELSE '{}' END,
+                    '$.render_options.render_plans') plan WHERE plan.type='object'
+                UNION ALL
+                SELECT r.id,json_extract(plan.value,'$.secondary_photo_id'),json_extract(plan.value,'$.secondary_sha256')
+                FROM releases r, json_each(CASE WHEN json_valid(r.manifest_json) THEN r.manifest_json ELSE '{}' END,
+                    '$.render_options.render_plans') plan WHERE plan.type='object'
+            ), frozen AS (
+                SELECT release_id,photo_id,MIN(digest) digest FROM identities
+                WHERE length(digest)=64 AND digest NOT GLOB '*[^0-9a-f]*'
+                GROUP BY release_id,photo_id HAVING COUNT(DISTINCT digest)=1
+            )
+            UPDATE display_history AS h SET metadata_json=json_set(h.metadata_json,'$.content_sha256',f.digest)
+            FROM frozen f WHERE h.release_id=f.release_id AND h.photo_id=f.photo_id AND h.selection_method='device_queue_ack'
+            AND json_extract(CASE WHEN json_valid(h.metadata_json) THEN h.metadata_json ELSE '{}' END,'$.content_sha256') IS NULL
+            AND json_valid(h.metadata_json)""",
+            """UPDATE display_history SET metadata_json=json_set(metadata_json,'$.identity_pending',1)
+                WHERE selection_method='device_queue_ack' AND json_valid(metadata_json)
+                AND COALESCE(length(json_extract(metadata_json,'$.content_sha256')),0)<>64""",
+            """WITH counts AS (
+              SELECT p.id,COUNT(h.id) n,MAX(h.displayed_at) latest FROM photos p LEFT JOIN display_history h
+              ON p.id=h.photo_id AND h.selection_method='device_queue_ack' AND length(p.sha256)=64
+              AND p.sha256=json_extract(CASE WHEN json_valid(h.metadata_json) THEN h.metadata_json ELSE '{}' END,'$.content_sha256')
+              GROUP BY p.id
+            ) UPDATE photos SET display_count=counts.n,last_displayed_at=counts.latest FROM counts
+              WHERE photos.id=counts.id AND (photos.display_count<>counts.n OR photos.last_displayed_at IS NOT counts.latest)""",
             """CREATE TABLE test_assignment_commits(
                sequence INTEGER PRIMARY KEY, item_id TEXT UNIQUE NOT NULL REFERENCES job_items(id) ON DELETE CASCADE,
                device_id TEXT NOT NULL, release_id TEXT NOT NULL, operation_id TEXT NOT NULL, result_json TEXT)""",

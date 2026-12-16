@@ -198,12 +198,14 @@ def _simulator_preview_options() -> dict[str, str]:
     ).strip()
     manager = current_app.extensions["inktime_font_manager"]
     try:
-        manager.validate_reference(font_reference, f"{FONT_COMPATIBILITY_TEXT}{caption}")
+        font_path = manager.validate_reference(font_reference, f"{FONT_COMPATIBILITY_TEXT}{caption}")
+        version = manager.digest(font_path)
     except (OSError, ValueError) as exc:
         abort(422, description=f"IMG-002 模擬器字型無法顯示短文案：{exc}")
     return {
         "caption": caption,
         "font_reference": font_reference,
+        "font_version": version,
         "font_root": str(manager.root),
         "font_builtin_root": str(manager.builtin_root),
     }
@@ -286,7 +288,7 @@ def _queue_upload_workload(operation: str, settings: dict) -> tuple[dict, int]:
         "caption": settings.get("caption", ""),
         "font_reference": settings.get("font_reference", ""),
         "renderer_version": RENDERER_VERSION,
-        "font_version": None,
+        "font_version": settings.get("font_version"),
         "output_dimensions": [480, 800],
     }
     names = {
@@ -769,8 +771,10 @@ def preview(photo_id: str):
         "quantized": quantized,
     }
     try:
+        from inktime.app.services.rendering import PreviewNeedsDecode
+        from inktime.app.domain.photos.formats import ImageSourceError
         fingerprint = render_service.preview_fingerprint(
-            photo_id,
+            photo_id, metadata_only=True,
             layout=layout,
             crop_x=crop_x,
             crop_y=crop_y,
@@ -780,6 +784,12 @@ def preview(photo_id: str):
             profile=profile_key if quantized else None,
             dither=requested_dither if quantized else None,
         )
+    except PreviewNeedsDecode:
+        return _start_preview_job("Renderer 背景 Preview", {
+            "operation": "library_preview", "arguments": arguments, "fingerprint": {}, "resolve_preview": True,
+        })
+    except ImageSourceError as exc:
+        return {"message": str(exc), "error_code": exc.code, "retryable": exc.retryable}, exc.status
     except KeyError:
         abort(404)
     except ValueError as exc:
@@ -963,6 +973,11 @@ def publish_history_test_release():
     photo = current_app.extensions["inktime_photo_repository"].get_with_path(photo_id)
     if photo is None:
         abort(404, description="HISTORY-001 找不到照片")
+    expected = payload.get("source_sha256")
+    if not isinstance(expected, str) or len(expected) != 64 or photo["sha256"] != expected:
+        abort(409, description="HISTORY-002 照片已變更，請重新預覽")
+    if device["delivery_mode"] != "legacy_online":
+        abort(409, description="DEVICE-008 歷史測試需要線上自訂韌體")
     try:
         source = safe_join(Path(photo["root_path"]), str(photo["relative_path"]), decode_url=False)
     except UnsafePathError:
@@ -972,6 +987,9 @@ def publish_history_test_release():
         token, photo_sha, suffix = workload.save_file(source, max_bytes=MAX_SIMULATOR_PHOTO_BYTES)
     except ValueError as exc:
         abort(413, description=str(exc))
+    if photo_sha != expected:
+        workload.delete_input(token, suffix=suffix)
+        abort(409, description="HISTORY-002 來源內容已變更，請重新掃描並預覽")
     job_settings = {
         "operation": "history_test_release",
         "input_token": token,

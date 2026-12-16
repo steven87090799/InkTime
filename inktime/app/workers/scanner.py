@@ -415,7 +415,8 @@ class PhotoScanner:
             for relative_path in safety_skipped:
                 stored = signatures.get(relative_path)
                 if stored is not None:
-                    seen_without_write.append(stored.id)
+                    # Path presence cannot prove the bytes behind the old identity.
+                    processing_failures.append((stored.id, True, True))
 
             for entry in disk_entries:
                 if cancel_requested():

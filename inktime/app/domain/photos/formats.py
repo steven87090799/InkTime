@@ -231,7 +231,7 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
         raise ImageSourceError("IMG-CORRUPT", "圖片無法解碼或內容已損壞") from exc
 
 
-def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int]) -> Image.Image:
+def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_exif: bool = True) -> Image.Image:
     """Consume a source inside safe_image_open; return an independent small RGB.
 
     libheif applies container transforms and clears EXIF Orientation itself.
@@ -247,7 +247,7 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int]) -> Image.I
     # Reduce BEFORE any full-size transpose, RGBA/RGB conversion, or copy.
     opened.thumbnail(bounds, Image.Resampling.LANCZOS)
     validate_dimensions(*opened.size)
-    oriented = ImageOps.exif_transpose(opened)
+    oriented = ImageOps.exif_transpose(opened) if apply_exif else opened.copy()
     try:
         oriented.thumbnail(bounds, Image.Resampling.LANCZOS)
         if oriented.mode in {"RGBA", "LA", "P", "PA"}:
