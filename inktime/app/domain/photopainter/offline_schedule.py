@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -390,6 +390,7 @@ def next_sync_epoch(
     sync_time: str | None = None,
     minimum_gap_minutes: int = MINIMUM_SCHEDULE_GAP_MINUTES,
     maximum_slots: int = MAX_OFFLINE_SLOTS,
+    schedule_for_day: Callable[[date], list[str]] | None = None,
 ) -> int:
     """Return the next configured network-sync epoch in the device timezone."""
     if type(lead_minutes) is not int or not 0 <= lead_minutes <= 120:
@@ -412,7 +413,8 @@ def next_sync_epoch(
             if candidate > current_utc:
                 candidates.append(candidate)
             continue
-        for candidate in resolved_slot_datetimes(target_date, slots, zone,
+        clocks = schedule_for_day(target_date) if schedule_for_day else slots
+        for candidate in resolved_slot_datetimes(target_date, clocks, zone,
                                                 minimum_gap_minutes=minimum_gap_minutes, maximum_slots=maximum_slots):
             sync_at = candidate - timedelta(minutes=int(lead_minutes))
             if sync_at > current_utc:

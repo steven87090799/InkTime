@@ -570,6 +570,67 @@ class DeviceReleaseService:
             ).fetchone()
         return referenced is not None
 
+    @staticmethod
+    def _stock_inventory(fd: int) -> dict[str, list[int]]:
+        files = {}
+        for name in os.listdir(fd):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or len(files) >= 128:
+                raise UnsafePathError("Stock 回收目錄包含未預期的項目")
+            files[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        return files
+
+    def _resume_stock_cleanup(self, references: frozenset[str], limit: int) -> int:
+        removed = 0
+        with self._open_directory(self.release_root) as (root, _), os.scandir(root) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.startswith(".stock-consumed-"):
+                    continue
+                if not name.endswith(".intent"):
+                    if not (self.release_root / (name + ".intent")).is_file():
+                        _LOGGER.warning("Retained unjournaled Stock directory %s", name)
+                    continue
+                if removed >= limit:
+                    break
+                try:
+                    with self._open_file_at(root, name) as handle:
+                        record = json.loads(handle.read(65537))
+                    rid = record["release_id"]
+                    tomb = name[:-7]
+                    if (record["phase"] != "remove_stock_test" or not _RELEASE_ID.fullmatch(rid)
+                            or not re.fullmatch(r"\.stock-consumed-" + re.escape(rid) + r"-[0-9a-f]{8}", tomb)
+                            or not _RELEASE_ID.fullmatch(record["profile"])
+                            or not isinstance(record["files"], dict) or not record["files"]):
+                        raise ValueError("invalid intent")
+                    if self._stock_release_has_managed_reference(
+                        device_id=record["device"], profile_key=record["profile"], release_id=rid,
+                        custom_reference_ids=references,
+                    ):
+                        _LOGGER.warning("Retained referenced Stock cleanup %s", rid)
+                        continue
+                    if os.path.lexists(self.release_root / rid):
+                        if not os.path.lexists(self.release_root / tomb):
+                            os.unlink(name, dir_fd=root)  # stopped before rename
+                        continue
+                    if os.path.lexists(self.release_root / tomb):
+                        with self._open_directory(self.release_root / tomb) as (fd, identity):
+                            if list(identity) != record["identity"] or any(
+                                record["files"].get(k) != v for k, v in self._stock_inventory(fd).items()
+                            ):
+                                raise UnsafePathError("Stock 回收身分改變")
+                            for item in os.listdir(fd):
+                                if item not in record["files"]:
+                                    raise UnsafePathError("Stock 回收內容改變")
+                                os.unlink(item, dir_fd=fd)
+                        os.rmdir(tomb, dir_fd=root)
+                    self._finish_stock_cleanup(rid, record["key"])
+                    os.unlink(name, dir_fd=root)
+                    removed += 1
+                except (ValueError, KeyError, TypeError, OSError, UnsafePathError):
+                    _LOGGER.warning("Retained incomplete Stock cleanup %s", name, exc_info=True)
+        return removed
+
     def _remove_stock_release(
         self,
         authorization: DeviceReleaseAuthorization,
@@ -613,12 +674,26 @@ class DeviceReleaseService:
             return False
         tombstone_name = f".stock-consumed-{release_id}-{secrets.token_hex(4)}"
         tombstone = self.release_root / tombstone_name
+        options = manifest.get("render_options") or {}
+        idempotency_key = str(options.get("idempotency_key") or "") if isinstance(options, dict) else ""
+        intent = tombstone_name + ".intent"
         try:
             with self._open_directory(self.release_root) as (root_fd, _root_identity):
                 metadata = os.stat(release_id, dir_fd=root_fd, follow_symlinks=False)
                 identity = (int(metadata.st_dev), int(metadata.st_ino))
                 if not stat.S_ISDIR(metadata.st_mode) or identity != authorization.release_dir_identity:
                     raise UnsafePathError("Release 目錄在清理前已被替換")
+                with self._open_release_directory(release_id) as (fd, opened):
+                    if opened != identity:
+                        return False
+                    record = {"phase": "remove_stock_test", "identity": identity, "release_id": release_id,
+                              "profile": profile_key, "device": device_id, "key": idempotency_key,
+                              "files": self._stock_inventory(fd)}
+                with os.fdopen(os.open(intent, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root_fd), "w") as handle:
+                    json.dump(record, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.fsync(root_fd)
                 os.rename(
                     release_id,
                     tombstone_name,
@@ -630,31 +705,13 @@ class DeviceReleaseService:
         try:
             shutil.rmtree(tombstone)
         except OSError:
-            restored = False
-            try:
-                with self._open_directory(self.release_root) as (root_fd, _root_identity):
-                    metadata = os.stat(tombstone_name, dir_fd=root_fd, follow_symlinks=False)
-                    tombstone_identity = (int(metadata.st_dev), int(metadata.st_ino))
-                    if stat.S_ISDIR(metadata.st_mode) and tombstone_identity == identity:
-                        try:
-                            os.stat(release_id, dir_fd=root_fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            os.rename(
-                                tombstone_name,
-                                release_id,
-                                src_dir_fd=root_fd,
-                                dst_dir_fd=root_fd,
-                            )
-                            restored = True
-            except (FileNotFoundError, OSError, UnsafePathError):
-                pass
-            _LOGGER.exception(
-                "Stock release tombstone deletion failed; release restored=%s",
-                restored,
-            )
+            _LOGGER.exception("Stock cleanup deferred to next sweep for %s", release_id)
             return False
-        options = manifest.get("render_options") or {}
-        idempotency_key = str(options.get("idempotency_key") or "") if isinstance(options, dict) else ""
+        self._finish_stock_cleanup(release_id, idempotency_key)
+        (self.release_root / intent).unlink()
+        return True
+
+    def _finish_stock_cleanup(self, release_id: str, idempotency_key: str) -> None:
         if idempotency_key:
             digest = sha256(idempotency_key.encode("utf-8")).hexdigest()
             self._unlink_managed_file(
@@ -664,7 +721,6 @@ class DeviceReleaseService:
             )
         for directory_name in _STOCK_MARKER_DIRECTORIES:
             self._unlink_managed_file(directory_name, f"{release_id}.json")
-        return True
 
     def consume_stock_test_release(
         self,
@@ -718,6 +774,7 @@ class DeviceReleaseService:
         ):
             if not assignment_snapshot_complete:
                 return {"examined": 0, "removed": 0}
+            removed = examined = self._resume_stock_cleanup(custom_references, limit)
             active = self._read_cleanup_active()
             for _pass_index in range(2):
                 inactive = (

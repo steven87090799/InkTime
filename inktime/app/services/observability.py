@@ -417,9 +417,17 @@ class ObservabilityService:
             return now >= assigned + timedelta(hours=30)
 
     def _check_devices(self, now: datetime) -> None:
+        cursor = ""
+        while True:
+            cursor = self._check_device_page(now, cursor)
+            if not cursor:
+                break
+
+    def _check_device_page(self, now: datetime, cursor: str) -> str:
         with self.database.session() as c:
             rows = c.execute(
-                "SELECT d.id,d.enabled,d.schedule,d.timezone,d.last_download_at,d.last_seen_at,d.last_release_id,d.download_failure_count,d.config_version,d.acked_config_version,d.delivery_mode,r.release_id,r.assigned_at FROM device_render_releases r JOIN devices d ON d.id=r.device_id WHERE d.enabled=1 LIMIT 200"
+                "SELECT d.id,d.enabled,d.schedule,d.timezone,d.last_download_at,d.last_seen_at,d.last_release_id,d.download_failure_count,d.config_version,d.acked_config_version,d.delivery_mode,r.release_id,r.assigned_at FROM device_render_releases r JOIN devices d ON d.id=r.device_id WHERE d.enabled=1 AND d.id>? ORDER BY d.id LIMIT 200",
+                (cursor,),
             ).fetchall()
             due_rows = [
                 row
@@ -545,6 +553,8 @@ class ObservabilityService:
                 )
             elif downloaded:
                 self.recover("device", "DEVICE-DISPLAY-FAILED", "裝置下載已恢復", subject=device)
+
+        return str(rows[-1]["id"]) if len(rows) == 200 else ""
 
     def alert(self, component, code, message, *, job_id=None, severity="WARNING", subject="", details=None):
         severity = str(severity).upper()

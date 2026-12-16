@@ -529,7 +529,10 @@ def update_device(device_id: str):
         abort(404)
     applied = int(updated["acked_config_version"]) >= int(updated["config_version"])
     recommended_action = None
-    if str(updated["delivery_mode"] or "legacy_online") != "stock_compat" and not applied:
+    if updated["offline_schedule_capability_state"] == "legacy_ambiguous" and updated["delivery_mode"] == "inktime_offline_schedule":
+        recommended_action = "confirm_capability_by_repairing"
+        applied = False
+    elif str(updated["delivery_mode"] or "legacy_online") != "stock_compat" and not applied:
         recommended_action = "hold_key1_for_sync"
     return {
         "status": "ok",
@@ -769,16 +772,24 @@ def stock_photopainter_display(device_id: str):
         )
         abort(409, description=str(exc))
     except StockTransportError as exc:
-        _repository().record_stock_upload_event(
-            device_id,
-            release_id=release_id,
-            file_name=file_name,
-            payload_bytes=0,
-            status_code=None,
-            upload_accepted=False,
-            error_code=exc.code,
-        )
-        abort(502, description=str(exc))
+        sent = exc.code not in {"connect_failed", "connect_timeout"}
+        accepted = (200 <= exc.status < 300) if exc.status else (None if sent else False)
+        message = ("傳送結果未知，請先查看裝置，勿直接重送。" if accepted is None else
+                   "裝置已接受，回應內容不完整，請查看裝置。" if accepted else
+                   f"裝置回拒 HTTP {exc.status}" if exc.status else "無法連線，尚未送出。")
+        try:
+            _repository().record_stock_upload_event(
+                device_id, release_id=release_id, file_name=file_name,
+                payload_bytes=0, status_code=exc.status, upload_accepted=accepted, error_code=exc.code,
+            )
+        except Exception:
+            current_app.logger.exception("Stock event missing device=%s release=%s status=%s code=%s",
+                                         device_id, release_id, exc.status, exc.code)
+        return {"message": message, "error_code": exc.code, "http_status": exc.status,
+                "upload_accepted": accepted, "display_completed": False, "release_id": release_id,
+                "warning": message}, 202 if accepted else 502
+    if not result["upload_accepted"]:
+        result = dict(result, message=f"裝置回拒 HTTP {result['http_status']}，請核對裝置。")
     receipt = dict(release_id=release_id, file_name=file_name, payload_bytes=int(result["size"]),
                    status_code=int(result["http_status"]), upload_accepted=bool(result["upload_accepted"]))
     try:
