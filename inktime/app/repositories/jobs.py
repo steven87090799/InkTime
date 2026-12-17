@@ -1874,8 +1874,7 @@ class JobRepository:
         now = utc_now()
         context = self.database.transaction() if connection is None else nullcontext(connection)
         with context as active_connection:
-            connection = active_connection
-            cursor = connection.execute(
+            cursor = active_connection.execute(
                 """
                 UPDATE jobs SET status='running',completed_at=NULL,heartbeat_at=?
                 WHERE id=? AND status IN ('pending','running','retrying','failed','completed_with_errors')
@@ -1883,7 +1882,7 @@ class JobRepository:
                 (now, job_id),
             )
             if cursor.rowcount:
-                connection.execute(
+                active_connection.execute(
                     """
                     UPDATE job_items SET status='pending',completed_at=NULL,error_code=NULL,lease_until=NULL
                     WHERE job_id=? AND status IN ('failed','retrying')
@@ -1891,7 +1890,7 @@ class JobRepository:
                     """,
                     (job_id, batch_id),
                 )
-                connection.execute(
+                active_connection.execute(
                     """
                     UPDATE jobs SET completed_items=(
                         SELECT COUNT(*) FROM job_items WHERE job_id=? AND status='completed'
@@ -1902,6 +1901,8 @@ class JobRepository:
                     """,
                     (job_id, job_id, job_id),
                 )
-        if cursor.rowcount and connection is not None and not getattr(connection, "in_transaction", False):
-            self.add_event(job_id, "batch_reopened", "人工 Recovery 後重新開啟 Batch 工作")
-        return bool(cursor.rowcount)
+                active_connection.execute(
+                    "INSERT INTO job_events(job_id,event,message,details_json,created_at) VALUES (?,?,?,?,?)",
+                    (job_id, "batch_reopened", "人工 Recovery 後重新開啟 Batch 工作", json.dumps({"batch_id": batch_id}), now),
+                )
+            return bool(cursor.rowcount)

@@ -2113,6 +2113,8 @@ def test_recovery_binding_and_job_reopen_roll_back_as_one_transaction(app, tmp_p
     batch_id = service.submit(scope="sample", sample_count=100, created_by="tester")["prepared_batch_ids"][0]
     before = dict(repository.get(batch_id))
 
+    reopen = service.jobs.reopen_batch_job
+
     def fail_reopen(_job_id, *, batch_id, connection=None):
         raise RuntimeError("injected reopen failure")
 
@@ -2122,6 +2124,15 @@ def test_recovery_binding_and_job_reopen_roll_back_as_one_transaction(app, tmp_p
     assert dict(repository.get(batch_id)) == before
     assert all(item["status"] == "submission_unknown" for item in repository.items(batch_id))
     assert fake.deleted == []
+    # The standalone path must commit its event before it closes its connection.
+    with service.database.transaction() as connection:
+        connection.execute("UPDATE jobs SET status='failed' WHERE id=?", (before["job_id"],))
+    assert reopen(before["job_id"], batch_id=batch_id)
+    with service.database.session() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM job_events WHERE job_id=? AND event='batch_reopened'", (before["job_id"],)
+        ).fetchone()[0] == 1
+
 
 
 def test_retry_cleanup_completed_is_idempotent_without_enqueue(app, tmp_path, monkeypatch):
