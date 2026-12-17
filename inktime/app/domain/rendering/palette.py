@@ -207,7 +207,8 @@ def _lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
         return value ** (1 / 3) if value > 0.008856 else 7.787 * value + 16 / 116
 
     fx, fy, fz = pivot(x), pivot(y), pivot(z)
-    return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+    # The rounded Y coefficients sum to 1.0000001 for white. Keep exported L* in range.
+    return (min(100.0, 116 * fy - 16), 500 * (fx - fy), 200 * (fy - fz))
 
 
 def _lab_to_rgb(lab: tuple[float, float, float]) -> tuple[int, int, int]:
