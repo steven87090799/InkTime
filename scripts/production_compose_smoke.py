@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
 from http.cookiejar import CookieJar
 import json
 import os
@@ -9,6 +12,9 @@ import time
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
+from scheduler_heartbeat import fresh_scheduler
 
 BASE_URL = os.environ.get("INKTIME_SMOKE_URL", "http://127.0.0.1:8765").rstrip("/")
 USERNAME = "compose-admin"
@@ -113,11 +119,13 @@ def main() -> int:
     if job_status != "completed":
         raise RuntimeError("worker did not complete background scan before timeout")
 
+    heartbeat_start = datetime.now(timezone.utc)
+    deadline = time.monotonic() + 120
     scheduler_seen = False
     while time.monotonic() < deadline:
         with request("/health/detail") as response:
             detail = json.load(response)
-        if detail.get("service_heartbeats", {}).get("scheduler"):
+        if fresh_scheduler(detail, heartbeat_start):
             scheduler_seen = True
             break
         time.sleep(1)

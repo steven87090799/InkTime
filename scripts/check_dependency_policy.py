@@ -6,14 +6,25 @@ import re
 import tomllib
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.version import Version
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.version import InvalidVersion, Version
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXACT_REQUIREMENT = re.compile(r"^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==[^\s;]+(?:\s*;.+)?$")
 ACTION_SHA = re.compile(r"\buses:\s*([^\s#]+)")
 PINNED_PYTHON = re.compile(r"^FROM python:3\.12-slim@sha256:[0-9a-f]{64}(?:\s+AS\s+\w+)?$")
-PYTHON_312 = Version("3.12")
+
+
+def exact_requirement(line: str) -> Requirement | None:
+    try:
+        requirement = Requirement(line)
+        specs = list(requirement.specifier)
+        if requirement.url or len(specs) != 1 or specs[0].operator != "==":
+            return None
+        Version(specs[0].version)
+        return requirement
+    except (InvalidRequirement, InvalidVersion):
+        return None
 
 
 def requirement_errors(path: Path) -> list[str]:
@@ -22,7 +33,7 @@ def requirement_errors(path: Path) -> list[str]:
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("-r "):
             continue
-        if not EXACT_REQUIREMENT.fullmatch(line):
+        if exact_requirement(line) is None:
             errors.append(f"{path.name}:{number}: dependency 必須使用 exact == pin: {line}")
     return errors
 
@@ -36,11 +47,11 @@ def requires_python_accepts_312(value: object) -> bool:
         specifier = SpecifierSet(value)
     except InvalidSpecifier:
         return False
-    return (
-        specifier.contains(PYTHON_312, prereleases=True)
-        and not specifier.contains(Version("3.11"), prereleases=True)
-        and not specifier.contains(Version("3.13"), prereleases=True)
-    )
+    # Support every stable patch starting at 3.12.0. Deny exclusions,
+    # variable patch floors and wider minor ranges by construction.
+    return any(specifier == SpecifierSet(policy) for policy in (
+        ">=3.12,<3.13", "==3.12.*", "~=3.12.0",
+    ))
 
 
 def pyproject_errors(path: Path) -> list[str]:
@@ -101,7 +112,7 @@ def runtime_lock_errors(lock_path: Path, direct_path: Path) -> list[str]:
         if not line.strip() or line.startswith("#"):
             continue
         match = pattern.fullmatch(line)
-        if match is None:
+        if match is None or exact_requirement(line.split(" ", 1)[0]) is None:
             errors.append(f"{lock_path.name}: every dependency needs an exact version and wheel hash")
             continue
         name = re.sub(r"[-_.]+", "-", match[1]).lower()
@@ -111,7 +122,12 @@ def runtime_lock_errors(lock_path: Path, direct_path: Path) -> list[str]:
     for line in direct_path.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
             continue
-        name, version = line.split("==", 1)
+        requirement = exact_requirement(line)
+        if requirement is None:
+            errors.append(f"{direct_path.name}: invalid direct dependency: {line}")
+            continue
+        name = requirement.name
+        version = next(iter(requirement.specifier)).version
         if locked.get(re.sub(r"[-_.]+", "-", name).lower()) != version:
             errors.append(f"{lock_path.name}: direct dependency differs: {name}")
     return errors

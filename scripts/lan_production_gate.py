@@ -20,6 +20,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 ROOT_DIR = Path(__file__).resolve().parents[1]
 # CI-only fixture; the production application never imports this module.
 sys.path.insert(0, str(ROOT_DIR / "scripts" / "ci"))
+from scheduler_heartbeat import fresh_scheduler
 from persistence_fixture import (
     LAN_SOURCE_BYTES, LAN_SOURCE_ID, seed_lan_release_source,
     seed as seed_paid_state, verify as verify_paid_state,
@@ -277,9 +278,11 @@ def _initialize(state_path: Path) -> None:
         time.sleep(1)
     else:
         raise RuntimeError("LAN worker job timed out")
+    heartbeat_start = datetime.now(timezone.utc)
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         with browser.request("/health/detail") as response:
-            if json.load(response).get("service_heartbeats", {}).get("scheduler"):
+            if fresh_scheduler(json.load(response), heartbeat_start):
                 break
         time.sleep(1)
     else:
@@ -441,6 +444,10 @@ def _exercise(state_path: Path) -> None:
         ) as response:
             if response.status != 200:
                 raise RuntimeError("idempotent DISPLAY_COMPLETED failed")
+            result = json.load(response)
+            if result.get("idempotent", False) is not bool(_attempt):
+                raise RuntimeError("unexpected DISPLAY_COMPLETED replay status")
+    state["queue_item_id"] = item["queue_item_id"]
     with browser.request(
         "/api/device/v1/status",
         payload={
@@ -528,6 +535,18 @@ def _offline_verify(state_path: Path, data_dir: Path) -> None:
         ).fetchone()
         if queue is None or queue[0] != "DISPLAYED":
             raise RuntimeError("offline Queue verification failed")
+        events = connection.execute(
+            "SELECT idempotency_key FROM device_content_queue_events "
+            "WHERE queue_item_id=? AND device_id=? AND event_type='DISPLAY_COMPLETED'",
+            (state["queue_item_id"], state["device_id"]),
+        ).fetchall()
+        history = connection.execute(
+            "SELECT photo_id FROM display_history WHERE release_id=? "
+            "AND selection_method='device_queue_ack' AND json_extract(metadata_json,'$.queue_item_id')=?",
+            (RELEASE_ID, state["queue_item_id"]),
+        ).fetchall()
+        if [row[0] for row in events] != ["lan-gate-completed"] or [row[0] for row in history] != [LAN_SOURCE_ID]:
+            raise RuntimeError("DISPLAY_COMPLETED replay changed event or display counts")
     finally:
         connection.close()
     if sha256((data_dir / "session.key").read_bytes()).hexdigest() != state["session_key_sha256"]:

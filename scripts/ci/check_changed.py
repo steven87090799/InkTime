@@ -18,8 +18,8 @@ def git(*arguments: str) -> str:
 def changed_paths(base: str) -> list[str]:
     names = set()
     for arguments in (
-        ("diff", "--name-only", "-z", "--diff-filter=ACMR", f"{base}...HEAD"),
-        ("diff", "--name-only", "-z", "--diff-filter=ACMR", "HEAD"),
+        ("diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACDMR", f"{base}...HEAD"),
+        ("diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACDMR", "HEAD"),
         ("ls-files", "-z", "--others", "--exclude-standard"),
     ):
         names.update(name for name in git(*arguments).split("\0") if name)

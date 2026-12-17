@@ -745,6 +745,11 @@ IMPACT_TO_FULL_EXECUTION = {
     }.items()
 }
 
+def overlapping_executions(impact, full) -> list[str]:
+    equivalent = {IMPACT_TO_FULL_EXECUTION.get(task, task) for task in impact}
+    return sorted(equivalent.intersection(full))
+
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off", ""})
 
@@ -915,6 +920,7 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
     suites: set[str] = set()
     gates: set[str] = set()
     lower_path = path.casefold()
+    device_ack = bool(re.search(r"(?<![a-z0-9])acks?(?![a-z0-9])", lower_path))
 
     if path in {
         "docker-compose.nas.yml",
@@ -1093,7 +1099,7 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
             suites.add("tls_configuration_owner")
             gates.add("tls_smoke")
             return domains, suites, gates, False
-        if path in {"scripts/lan_production_gate.py", "scripts/production_compose_smoke.py"}:
+        if path in {"scripts/lan_production_gate.py", "scripts/production_compose_smoke.py", "scripts/ci/scheduler_heartbeat.py"}:
             domains.update({"docker", "persistence", "runtime"})
             suites.update(
                 {
@@ -1240,10 +1246,10 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
                 "inktime/app/services/device",
                 "inktime/app/repositories/devices",
             )
-        ) or any(token in lower_path for token in ("manifest", "ack", "device_delivery", "device_token")):
+        ) or device_ack or any(token in lower_path for token in ("manifest", "device_delivery", "device_token")):
             domains.add("device")
             suites.update({"device_api_contract_owner", "device_delivery_owner"})
-            if any(token in lower_path for token in ("manifest", "ack", "delivery")):
+            if device_ack or any(token in lower_path for token in ("manifest", "delivery")):
                 domains.add("queue_resilience")
                 suites.add("queue_resilience_owner")
             if (
@@ -1255,9 +1261,10 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
                         "inktime/app/repositories/devices",
                     )
                 )
+                or device_ack
                 or any(
                     token in lower_path
-                    for token in ("manifest", "ack", "device_delivery", "device_token", "pairing")
+                    for token in ("manifest", "device_delivery", "device_token", "pairing")
                 )
             ):
                 domains.add("firmware")
@@ -1560,9 +1567,7 @@ def build_test_plan(
         for execution_id in selected_execution_ids
         if execution_id.startswith("full:")
     ]
-    execution_overlap = sorted(
-        set(impact_execution_ids) & set(full_execution_ids)
-    )
+    execution_overlap = overlapping_executions(impact_execution_ids, full_execution_ids)
     suite_gate_name_collisions = sorted(
         set(selected_suites) & set(selected_gates_with_tier_zero)
     )

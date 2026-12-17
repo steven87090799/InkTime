@@ -26,6 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 from inktime.app.core.runtime_config import RuntimeConfig
 from inktime.app.factory import create_app
 from inktime.app.repositories.auth import AuthRepository
+from inktime.app.repositories.jobs import ACTIVE_STATUSES
 from inktime.app.workers.runner import WorkerRunner
 from inktime.app.workers.scheduler import SchedulerRunner
 
@@ -77,20 +78,18 @@ def _snapshot(app, process: psutil.Process) -> dict[str, Any]:
     database = app.extensions["inktime_database"]
     now = datetime.now(timezone.utc).isoformat()
     with database.session() as connection:
-        pending_jobs = int(
-            connection.execute(
-                "SELECT COUNT(*) FROM jobs WHERE status IN ('pending','running','retrying','pausing')"
-            ).fetchone()[0]
-        )
+        statuses = sorted(ACTIVE_STATUSES | {"pending"})
+        placeholders = ",".join("?" for _ in statuses)
+        pending_jobs, oldest_pending = connection.execute(
+            f"SELECT COUNT(*),MIN(created_at) FROM jobs WHERE status IN ({placeholders})",  # noqa: S608
+            statuses,
+        ).fetchone()
         stuck_leases = int(
             connection.execute(
                 "SELECT COUNT(*) FROM job_items WHERE status='running' AND (lease_until IS NULL OR lease_until<?)",
                 (now,),
             ).fetchone()[0]
         )
-        oldest_pending = connection.execute(
-            "SELECT MIN(created_at) FROM jobs WHERE status IN ('pending','running','retrying','pausing')"
-        ).fetchone()[0]
         scheduler_heartbeat = connection.execute(
             "SELECT updated_at FROM observability_state WHERE key='heartbeat:scheduler'"
         ).fetchone()
@@ -333,13 +332,17 @@ def main() -> int:
         initial = _snapshot(app, process)
         peak = dict(initial)
 
+        work_started = time.monotonic()
+        end_reason = "iterations"
         completed_iterations = 0
         for index in range(iterations):
-            elapsed = time.monotonic() - started
-            if stop.is_set() or elapsed > args.timeout_seconds:
-                failures.append("timeout")
+            now = time.monotonic()
+            if stop.is_set() or now - started >= args.timeout_seconds:
+                end_reason = "stopped" if stop.is_set() else "timeout"
+                failures.append(end_reason)
                 break
-            if args.duration_seconds is not None and elapsed >= args.duration_seconds:
+            if args.duration_seconds is not None and now - work_started >= args.duration_seconds:
+                end_reason = "duration"
                 break
             dashboard = client.get("/dashboard")
             if dashboard.status_code != 200:
@@ -421,7 +424,10 @@ def main() -> int:
             for field in ("rss_bytes", "heap_peak_bytes", "threads", "file_descriptors", "wal_bytes"):
                 peak[field] = max(int(peak[field]), int(current[field]))
 
-        deadline = time.monotonic() + 15
+        work_finished = time.monotonic()
+        if not completed_iterations:
+            failures.append("zero-iterations")
+        deadline = min(started + args.timeout_seconds, work_finished + 15)
         while time.monotonic() < deadline:
             final_pending = _snapshot(app, process)["pending_jobs"]
             if final_pending == 0:
@@ -455,7 +461,13 @@ def main() -> int:
         if int(final["threads"]) > int(initial["threads"]) + 4:
             failures.append("thread-growth")
 
+        if time.monotonic() - started >= args.timeout_seconds and "timeout" not in failures:
+            end_reason = "timeout"
+            failures.append(end_reason)
         summary = {
+            "setup_seconds": round(work_started - started, 3),
+            "work_seconds": round(work_finished - work_started, 3),
+            "end_reason": end_reason,
             "status": "PASS" if not failures else "FAIL",
             "iterations_requested": iterations,
             "iterations_completed": completed_iterations,
