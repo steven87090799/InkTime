@@ -193,9 +193,10 @@ def test_singleflight_atomic_heif_and_jpeg(tmp_path, monkeypatch, suffix):
     real = thumbnails.load_rgb
     calls = []
 
-    def counted(*args):
+    def counted(*args, **kwargs):
+        assert kwargs["expected_content_sha256"] == digest
         calls.append(1)
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(thumbnails, "load_rgb", counted)
     with ThreadPoolExecutor(max_workers=8) as pool:

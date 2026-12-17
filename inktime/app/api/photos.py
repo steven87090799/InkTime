@@ -492,41 +492,38 @@ def queue_ai_mode_run():
         offset = payload.get("offset", 0)
         if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
             abort(400, description="IMG-004 接續位置不合法")
-        batches = _repository().eligible_photo_batches(
-            group_by=group_by, limit=limit, identities=identities, skipped=skipped, scope_info=scope_info, offset=offset,
-        )
-        signature = request_fingerprint({
-            "actor": actor, "plan": analysis_plan, "prices": prices, "batch_by": group_by,
-            "offset": offset, "identities": identities, "groups": batches, "strategy": strategy,
-        })
-        requested = payload.get("confirmation_id")
-        request_key = (request.headers.get("Idempotency-Key") or "").strip() or (
-            requested if isinstance(requested, str) and len(requested) == 64 else signature
-        )
-        request_scope = scoped_idempotency_key("ai-mode-run/full-library-request", actor, request_key)
-        job_repository = current_app.extensions["inktime_job_repository"]
-        request_fp = request_fingerprint({"confirmation_id": requested, "batch_by": group_by})
-        prior = None
-        if confirmed and requested:
-            try:
-                prior = job_repository.get_idempotent_request(request_scope, request_fp)
-            except ValueError as exc:
-                return _ai_job_error(exc), 409
-            if prior and prior["status"] == "completed":
-                return json.loads(prior["response_json"]), 201
         pricing_fp = request_fingerprint({"plan": analysis_plan, "prices": prices})
-        previous = json.loads(prior["request_snapshot_json"] or "{}") if prior else {}
-        if not confirmed or (requested != signature and previous.get("pricing_fp") != pricing_fp):
-            queued_now = len(identities)
+
+        def enumerate_scope():
+            groups = _repository().eligible_photo_batches(
+                group_by=group_by, limit=limit, identities=identities, skipped=skipped,
+                scope_info=scope_info, offset=offset,
+            )
+            signature = request_fingerprint({
+                "actor": actor, "pricing_fp": pricing_fp, "batch_by": group_by,
+                "offset": offset, "identities": identities, "groups": groups, "strategy": strategy,
+            })
+            return groups, signature
+
+        def confirmation(signature):
             return {
                 "error_code": "VLM-009", "confirmation_id": signature, "skipped": skipped,
                 "message": "請核對目前範圍、模型及費率，確認時一併送回 confirmation_id",
-                "photos": queued_now, **scope_info,
-                "estimate": current_app.extensions["inktime_job_service"].estimate(queued_now, strategy),
+                "photos": len(identities), **scope_info,
+                "estimate": current_app.extensions["inktime_job_service"].estimate(len(identities), strategy),
                 "confirmation_required": True,
             }, 409
-        if not identities and not previous:
-            return {"error_code": "VLM-009", "message": "沒有可排入的照片或張數額度", "skipped": skipped}, 409
+
+        requested = payload.get("confirmation_id")
+        if not confirmed or not isinstance(requested, str) or len(requested) != 64:
+            return confirmation(enumerate_scope()[1])
+        request_key = (request.headers.get("Idempotency-Key") or "").strip() or requested
+        request_scope = scoped_idempotency_key("ai-mode-run/full-library-request", actor, request_key)
+        job_repository = current_app.extensions["inktime_job_repository"]
+        request_fp = request_fingerprint({
+            "confirmation_id": requested, "batch_by": group_by, "pricing_fp": pricing_fp,
+            "offset": offset, "strategy": strategy,
+        })
         if request_key:
             try:
                 # Reserve the request before touching the potentially expensive
@@ -584,6 +581,12 @@ def queue_ai_mode_run():
                 )
                 heartbeat.start()
                 try:
+                    batches, signature = enumerate_scope()
+                    if requested != signature or not identities:
+                        job_repository.discard_unfrozen_request(request_scope, request_fp, reservation_token)
+                        if requested != signature:
+                            return confirmation(signature)
+                        return {"error_code": "VLM-009", "message": "沒有可排入的照片或張數額度", "skipped": skipped}, 409
                     snapshot = {
                         "pricing_fp": pricing_fp,
                         "scope_info": scope_info,
@@ -894,7 +897,7 @@ def update_photo(photo_id: str):
     try:
         favorite = json_bool(payload, "favorite", default=False, error_prefix="IMG-004") if "favorite" in payload else None
         if ("types" in payload or "side_caption" in payload) and type(payload.get("analysis_id")) is not int:
-            abort(409, description="IMG-004 請重新載入分析版本")
+            abort(400, description="IMG-004 缺少有效分析版本，請重新載入")
         _repository().update_manual(
             photo_id, expected_analysis_id=payload.get("analysis_id"),
             favorite=favorite,

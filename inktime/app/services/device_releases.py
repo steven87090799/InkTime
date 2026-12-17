@@ -425,7 +425,7 @@ class DeviceReleaseService:
         plans = options.get("render_plans") if isinstance(options, dict) else None
         explicit_test_upload = source == "test_assignment" and not plans
         if explicit_test_upload and isinstance(options, dict) and options.get("history_photo_id"):
-            if not self.history_source_current(options["history_photo_id"], options.get("source_sha256")):
+            if not self.history_source_current(options["history_photo_id"], str(options.get("source_sha256") or "")):
                 return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
         if not explicit_test_upload and not self._formal_content_is_current(manifest):
             return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
@@ -572,7 +572,7 @@ class DeviceReleaseService:
 
     @staticmethod
     def _stock_inventory(fd: int) -> dict[str, list[int]]:
-        files = {}
+        files: dict[str, list[int]] = {}
         for name in os.listdir(fd):
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or len(files) >= 128:

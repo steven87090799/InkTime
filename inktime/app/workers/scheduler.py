@@ -722,16 +722,16 @@ class SchedulerRunner:
             self.app.extensions["inktime_schedule_repository"].record_failure(
                 task, "目前不在允許執行時段，已延後", now
             )
-            return
+            return None
         scheduled_at = datetime.fromisoformat(str(task["next_run"])) if task.get("next_run") else now
         if not force and not config.get("catch_up", True) and (now - scheduled_at).total_seconds() > 300:
             self.app.extensions["inktime_schedule_repository"].mark_enqueued(task, now)
-            return
+            return None
         if not force and config.get("delay_high_load") and self._high_load():
             self.app.extensions["inktime_schedule_repository"].record_failure(
                 task, "NAS 目前負載偏高，已延後執行", now
             )
-            return
+            return None
         repository = self.app.extensions["inktime_job_repository"]
         dedupe_key = f"scheduled:{task['key']}" if is_scheduled else request_key
         if request_key and (existing := repository.get_by_dedupe_key(request_key)):
@@ -783,7 +783,7 @@ class SchedulerRunner:
         elif task["kind"] == "analysis":
             if config.get("mode") == "disabled" and not force:
                 self.app.extensions["inktime_schedule_repository"].mark_enqueued(task, now)
-                return
+                return None
             strategy = normalize_analysis_strategy(str(config.get("strategy", "single")))
             settings = self.app.extensions["inktime_settings_repository"]
             if execution_mode(settings) == "seasonal_ai" and strategy != "local":

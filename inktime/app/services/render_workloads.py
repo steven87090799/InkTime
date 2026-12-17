@@ -229,10 +229,6 @@ def _prepare_compare_child(
         "model": "disabled",
         "cache_hit": False,
         "stage": "preview_completed",
-        "layout": layout_key,
-        "orientation": orientation_key,
-        "geometry": plan.get("geometry"),
-        "auto_pair_spacing": plan.get("auto_pair_spacing"),
     }
 
 
@@ -407,6 +403,10 @@ def _prepare_library_preview_child(
     _atomic_png_file(prepared / "preview.png", image)
     return {
         "stage": "preview_completed",
+        "layout": layout_key,
+        "orientation": orientation_key,
+        "geometry": plan.get("geometry"),
+        "auto_pair_spacing": plan.get("auto_pair_spacing"),
         "width": image.width,
         "height": image.height,
         "quantized": quantized,

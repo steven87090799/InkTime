@@ -834,12 +834,12 @@ class PhotoRepository:
                     continue
                 existing = plan["existing"]
                 # Preserve content exclusions and explicit manual decisions.
-                if plan["content_changed"] and existing.get("exclusion_status") == "manually_restored":
+                if existing is not None and plan["content_changed"] and existing.get("exclusion_status") == "manually_restored":
                     existing = None
                 recheck_local = bool(existing and existing.get("reject_rule") == LOCAL_QUALITY_RULE
                                      and (plan["content_changed"] or plan["id"] in reserved_move_ids))
                 protected = _must_preserve_exclusion(existing, reapply_rules=recheck_local) or (
-                    bool(existing)
+                    existing is not None
                     and (
                         bool(existing.get("favorite"))
                         or bool(existing.get("manual_override"))
@@ -856,7 +856,7 @@ class PhotoRepository:
                     if protected or policy["decision"] != "auto_excluded"
                     else (str(policy["primary_reason"]), policy)
                 )
-                if protected:
+                if protected and existing is not None:
                     eligible = int(existing.get("eligible", 1))
                     exclusion_status = str(existing.get("exclusion_status") or "eligible")
                     reason = existing.get("reject_reason")

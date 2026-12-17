@@ -1017,6 +1017,15 @@ def test_full_library_splits_large_year_without_omitting_any_photo(app):
     assert {photo for _, ids in batches for photo in ids} == set(photo_ids)
 
 
+def _full_library_preview(app, client, group_by):
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=lower(hex(randomblob(32))) WHERE sha256 IS NULL")
+    result = client.post("/api/v1/photos/ai/run", json={"batch_by": group_by},
+                         headers={"X-CSRF-Token": csrf(client)})
+    assert result.status_code == 409 and result.json["confirmation_required"]
+    return result.json
+
+
 def test_full_library_confirmation_and_queue_count_only_active_eligible_photos(client, app):
     create_admin(app)
     login(client)
@@ -1045,12 +1054,12 @@ def test_full_library_confirmation_and_queue_count_only_active_eligible_photos(c
     _setting(app, "analysis.ai_mode", "full_library")
     _setting(app, "analysis.ai_daily_photo_limit", 2)
     headers = {"X-CSRF-Token": csrf(client)}
-    confirmation = client.post("/api/v1/photos/ai/run", json={}, headers=headers)
-    assert confirmation.status_code == 409
-    assert confirmation.json["photos"] == 2
-    assert confirmation.json["eligible_total"] == 3
+    confirmation = _full_library_preview(app, client, "year")
+    signature = confirmation["confirmation_id"]
+    assert confirmation["photos"] == 2
+    assert confirmation["eligible_total"] == 3
 
-    queued = client.post("/api/v1/photos/ai/run", json={"confirm": True, "batch_by": "year"}, headers=headers)
+    queued = client.post("/api/v1/photos/ai/run", json={"confirm": True, "confirmation_id": signature, "batch_by": "year"}, headers=headers)
     assert queued.status_code == 201
     assert queued.json["queued"] == 2
     with app.extensions["inktime_database"].session() as connection:
@@ -1064,7 +1073,7 @@ def test_full_library_confirmation_and_queue_count_only_active_eligible_photos(c
         ]
     assert photo_ids <= set(eligible_ids)
     assert excluded_id not in photo_ids
-    assert job_settings and all(settings["force_ai"] is True for settings in job_settings)
+    assert job_settings and all(settings == {"force_ai": False, "source": "ai-mode"} for settings in job_settings)
 
 
 def test_manual_vision_job_marks_every_selected_item_for_provider_call(client, app):
@@ -1121,6 +1130,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
         "X-CSRF-Token": csrf(client),
         "Idempotency-Key": client_key,
     }
+    signature = _full_library_preview(app, client, "folder")["confirmation_id"]
     reservation_events = []
     job_repository = app.extensions["inktime_job_repository"]
     photo_repository = app.extensions["inktime_photo_repository"]
@@ -1140,7 +1150,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
 
     first = client.post(
         "/api/v1/photos/ai/run",
-        json={"confirm": True, "batch_by": "folder"},
+        json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"},
         headers=headers,
     )
     assert first.status_code == 201
@@ -1156,7 +1166,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
 
     replay = client.post(
         "/api/v1/photos/ai/run",
-        json={"confirm": True, "batch_by": "folder"},
+        json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"},
         headers={**headers, "Idempotency-Key": f"  {client_key}  "},
     )
     assert replay.status_code == 201
@@ -1164,7 +1174,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
 
     long_key_replay = client.post(
         "/api/v1/photos/ai/run",
-        json={"confirm": True, "batch_by": "folder"},
+        json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"},
         headers={**headers, "Idempotency-Key": f"{client_key}tail"},
     )
     assert long_key_replay.status_code == 201
@@ -1183,7 +1193,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
 
     same_request_after_library_change = client.post(
         "/api/v1/photos/ai/run",
-        json={"confirm": True, "batch_by": "folder"},
+        json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"},
         headers=headers,
     )
     assert same_request_after_library_change.status_code == 201
@@ -1193,7 +1203,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
 
     changed_batch = client.post(
         "/api/v1/photos/ai/run",
-        json={"confirm": True, "batch_by": "year"},
+        json={"confirm": True, "confirmation_id": signature, "batch_by": "year"},
         headers=headers,
     )
     assert changed_batch.status_code == 409
@@ -1204,7 +1214,7 @@ def test_full_library_group_idempotency_is_bounded_replayable_and_conflict_safe(
     _setting(app, "analysis.strategy", "local")
     changed_plan = client.post(
         "/api/v1/photos/ai/run",
-        json={"confirm": True, "batch_by": "folder"},
+        json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"},
         headers=headers,
     )
     assert changed_plan.status_code == 409
@@ -1234,6 +1244,9 @@ def test_full_library_concurrent_request_has_single_enumeration_owner(app, tmp_p
         )
     _setting(app, "analysis.ai_mode", "full_library")
     _setting(app, "analysis.ai_daily_photo_limit", 10)
+    preview_client = app.test_client()
+    login(preview_client)
+    signature = _full_library_preview(app, preview_client, "folder")["confirmation_id"]
     monkeypatch.setattr(photos_api, "IDEMPOTENCY_RESERVATION_LEASE_SECONDS", 1)
     monkeypatch.setattr(photos_api, "IDEMPOTENCY_RESERVATION_HEARTBEAT_SECONDS", 0.05)
     photo_repository = app.extensions["inktime_photo_repository"]
@@ -1258,7 +1271,7 @@ def test_full_library_concurrent_request_has_single_enumeration_owner(app, tmp_p
             login(concurrent_client)
             return concurrent_client.post(
                 "/api/v1/photos/ai/run",
-                json={"confirm": True, "batch_by": "folder"},
+                json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"},
                 headers={
                     "X-CSRF-Token": csrf(concurrent_client),
                     "Idempotency-Key": "concurrent-full-library-key",
@@ -1305,6 +1318,7 @@ def test_full_library_in_progress_ledger_resumes_partial_group_creation(client, 
     _setting(app, "analysis.ai_mode", "full_library")
     _setting(app, "analysis.ai_daily_photo_limit", 10)
     headers = {"X-CSRF-Token": csrf(client), "Idempotency-Key": "partial-resume-key"}
+    signature = _full_library_preview(app, client, "folder")["confirmation_id"]
     original_queue_ai = photos_api._queue_ai
     calls = 0
 
@@ -1317,12 +1331,22 @@ def test_full_library_in_progress_ledger_resumes_partial_group_creation(client, 
 
     monkeypatch.setattr(photos_api, "_queue_ai", fail_after_first)
     interrupted = client.post(
-        "/api/v1/photos/ai/run", json={"confirm": True, "batch_by": "folder"}, headers=headers
+        "/api/v1/photos/ai/run", json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"}, headers=headers
     )
     assert interrupted.status_code == 409
     monkeypatch.setattr(photos_api, "_queue_ai", original_queue_ai)
+    with app.extensions["inktime_database"].transaction() as connection:
+        digest = connection.execute("SELECT sha256 FROM photos WHERE id=?", (photo_ids[1],)).fetchone()[0]
+        connection.execute("UPDATE photos SET sha256=? WHERE id=?", ("b" * 64, photo_ids[1]))
+    stale = client.post(
+        "/api/v1/photos/ai/run", json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"}, headers=headers
+    )
+    assert stale.status_code == 409 and len(stale.json["failed"]) == 1
+    with app.extensions["inktime_database"].transaction() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs WHERE kind='analysis'").fetchone()[0] == 1
+        connection.execute("UPDATE photos SET sha256=? WHERE id=?", (digest, photo_ids[1]))
     resumed = client.post(
-        "/api/v1/photos/ai/run", json={"confirm": True, "batch_by": "folder"}, headers=headers
+        "/api/v1/photos/ai/run", json={"confirm": True, "confirmation_id": signature, "batch_by": "folder"}, headers=headers
     )
     assert resumed.status_code == 201
     assert len(resumed.json["jobs"]) == 2

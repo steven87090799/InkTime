@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import json
 
 from inktime.app.domain.analysis.plan import DEFAULT_ANALYSIS_TOKEN_CAP, fingerprint, normalize_analysis_strategy, stored_analysis_fingerprint
@@ -55,6 +57,7 @@ class JobService:
             if analysis_spec and analysis_fingerprint == stored_analysis_fingerprint(analysis_spec)
             else None
         )
+        selected: Iterable[str]
         if photo_ids is None:
             preview = self.repository.selection_preview(
                 analysis_fingerprint=analysis_fingerprint, selection_mode=selection_mode, limit=limit,

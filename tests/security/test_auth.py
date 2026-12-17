@@ -253,7 +253,6 @@ def test_session_logout(client, app):
     assert response.status_code == 302
     assert client.get("/dashboard").status_code == 302
 
-
     client.set_cookie(cookie.key, cookie.value)
     assert client.get("/dashboard").status_code == 302
     assert other.get("/dashboard").status_code == 200

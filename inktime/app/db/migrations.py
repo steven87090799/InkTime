@@ -2839,6 +2839,18 @@ MIGRATIONS = (
         84,
         "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
         (
+            "DROP TRIGGER confirmed_photo_display_insert",
+            """CREATE TRIGGER confirmed_photo_display_insert AFTER INSERT ON display_history
+            WHEN NEW.selection_method='device_queue_ack' AND json_valid(NEW.metadata_json) BEGIN
+                UPDATE photos SET display_count=display_count+1,
+                last_displayed_at=CASE WHEN last_displayed_at IS NULL OR NEW.displayed_at>last_displayed_at
+                    THEN NEW.displayed_at ELSE last_displayed_at END
+                WHERE id=NEW.photo_id AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'
+                  AND sha256=json_extract(NEW.metadata_json,'$.content_sha256');
+                UPDATE display_history SET metadata_json=json_set(metadata_json,'$.identity_pending',1)
+                WHERE id=NEW.id AND (COALESCE(length(json_extract(NEW.metadata_json,'$.content_sha256')),0)<>64
+                   OR json_extract(NEW.metadata_json,'$.content_sha256') GLOB '*[^0-9a-f]*');
+            END""",
             """CREATE TABLE revoked_web_sessions(
                 session_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL)""",
             "ALTER TABLE device_notifications ADD COLUMN sending_owner TEXT",
@@ -2909,6 +2921,7 @@ MIGRATIONS = (
             """WITH counts AS (
               SELECT p.id,COUNT(h.id) n,MAX(h.displayed_at) latest FROM photos p LEFT JOIN display_history h
               ON p.id=h.photo_id AND h.selection_method='device_queue_ack' AND length(p.sha256)=64
+              AND p.sha256 NOT GLOB '*[^0-9a-f]*'
               AND p.sha256=json_extract(CASE WHEN json_valid(h.metadata_json) THEN h.metadata_json ELSE '{}' END,'$.content_sha256')
               GROUP BY p.id
             ) UPDATE photos SET display_count=counts.n,last_displayed_at=counts.latest FROM counts
@@ -2920,7 +2933,7 @@ MIGRATIONS = (
             """CREATE TABLE queue_depth_requests(
                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
                request_key TEXT NOT NULL, depth INTEGER, PRIMARY KEY(device_id,request_key))""",
-            "CREATE INDEX idx_api_usage_started_julian ON api_usage(julianday(started_at))",
+            "CREATE INDEX idx_api_usage_started_julian ON api_usage(julianday(started_at)) WHERE started_at GLOB '????-??-??*' ",
             """UPDATE api_usage AS u SET provider_id=r.provider_id
                FROM billable_operations o JOIN budget_reservations r ON r.id='vision:'||o.id
                JOIN providers p ON p.id=r.provider_id

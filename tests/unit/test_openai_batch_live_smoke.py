@@ -87,6 +87,7 @@ class FakeProvider:
 
     def delete_remote_file(self, identifier):
         self.deleted.append(identifier)
+        return {"id": identifier, "deleted": True}
 
     def close(self):
         pass
@@ -175,7 +176,10 @@ def test_exclusive_receipt_lock_blocks_concurrent_execution(setup_smoke, monkeyp
     provider = FakeProvider()
     monkeypatch.setattr(smoke, "OpenAICompatibleProvider", lambda **kwargs: provider)
     lock = Path(str(setup_smoke) + ".lock")
-    lock.write_text("owned by another process", encoding="utf-8")
-    assert smoke.main(["--receipt", str(setup_smoke)]) == 1
-    assert provider.uploaded == provider.created == 0
-    assert lock.exists()
+    with smoke._receipt_lock(setup_smoke):
+        assert smoke.main(["--receipt", str(setup_smoke)]) == 1
+        assert provider.uploaded == provider.created == 0
+        assert lock.exists()
+    # A file left by a terminated process no longer holds the kernel lock.
+    assert smoke.main(["--receipt", str(setup_smoke)]) == 0
+    assert provider.uploaded == provider.created == 1

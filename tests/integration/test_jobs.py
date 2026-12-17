@@ -491,7 +491,7 @@ def test_explicit_analysis_idempotency_key_reuses_terminal_job(app):
         settings={},
         created_by="other-user",
         budget_limit=None,
-        photo_ids=[],
+        photo_ids=add_photos(app, 1),
         dedupe_key=other_actor_key,
         request_fingerprint=request_fp,
     )

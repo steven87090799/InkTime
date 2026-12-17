@@ -612,7 +612,8 @@ class BatchAnalysisService:
                 else:
                     if apply_cached:
                         if self._current_content_sha(photo) != content_sha:
-                            paid_operation_held += 1
+                            if not held:
+                                paid_operation_held += 1
                             continue
                         self._finalize_cached_photo(
                             photo, cached, plan=plan, analysis_fingerprint=analysis_fingerprint,
@@ -1730,6 +1731,15 @@ class BatchAnalysisService:
             self.batches.fail_local_batch(batch_id, error_code, message)
             self._cleanup_local(batch, immediate=True)
             return False
+        if original_status in TERMINAL_BATCH_STATUSES:
+            if self.batches.cleanup_snapshot(batch_id) is not None:
+                self._hold_terminal_cleanup_for_invalid_plan(
+                    batch, error_code=error_code, error_message=message, cleanup_status="pending",
+                )
+                self._enqueue_import(batch_id, cleanup_only=True)
+                return True
+            self._hold_terminal_cleanup_for_invalid_plan(batch, error_code=error_code, error_message=message)
+            return False
         self.batches.update_batch(batch_id, last_error_code=error_code, last_error_message=message[:1000])
         return False
 
@@ -1900,13 +1910,13 @@ class BatchAnalysisService:
                     if plan_row and (not isinstance(plan, dict) or not plan.get("provider_route")):
                         raise ValueError("Frozen Analysis Plan JSON 缺少有效 provider route")
                 except (TypeError, ValueError, json.JSONDecodeError):
-                    if self._handle_frozen_plan_failure(
-                        batch_id,
-                        "BATCH-POLL-PLAN-001",
-                        "Frozen Analysis Plan JSON 無法解析或缺少有效 provider route",
-                    ):
-                        enqueued += 1
-                    continue
+                    # Only read the already-bound remote batch. Never use a
+                    # recovered route to submit work or apply model output.
+                    try:
+                        plan = self._cleanup_plan(dict(current))
+                    except BatchLifecycleError as exc:
+                        self._handle_frozen_plan_failure(batch_id, "BATCH-POLL-PLAN-001", str(exc))
+                        continue
                 try:
                     provider = self._result_download_provider(dict(current), plan)
                     remote = provider.retrieve_batch(remote_id)
@@ -3215,13 +3225,20 @@ class BatchAnalysisService:
         except (TypeError, ValueError, json.JSONDecodeError):
             plan = None
             plan_error = "Frozen Analysis Plan JSON 無法解析；不匯入不完整結果"
-        if not isinstance(plan, dict) or not plan.get("provider_route"):
+        if isinstance(plan, dict) and fingerprint(plan) != batch["analysis_fingerprint"]:
+            plan_error = "Frozen Analysis Plan 指紋與送出時不符"
+        if plan_error or not isinstance(plan, dict) or not plan.get("provider_route"):
             plan_error = plan_error or "Frozen Analysis Plan JSON 缺少有效 provider route"
             self.batches.update_batch(batch_id, last_error_code="BATCH-IMPORT-PLAN-001",
                                       last_error_message=plan_error)
             try:
                 plan = self._cleanup_plan(dict(batch))
             except BatchLifecycleError as exc:
+                if terminal_mode == "cleanup_only":
+                    self._hold_terminal_cleanup_for_invalid_plan(
+                        dict(batch), error_code=exc.code, error_message=str(exc),
+                    )
+                    return {"batch_id": batch_id, "cleanup_only": True}
                 raise BatchLifecycleError(plan_error, "BATCH-IMPORT-DEFERRED") from exc
         if cleanup_only or str(batch["status"]) == "cleanup_pending":
             if isinstance(plan, dict):
@@ -3241,7 +3258,11 @@ class BatchAnalysisService:
             if terminal_mode == "cleanup_only" or str(batch["status"]) == "cleanup_pending":
                 self._cleanup_remote(dict(batch), plan)
                 return {"batch_id": batch_id, "cleanup_only": True}
-            if batch["status"] not in {"import_pending", "importing"}:
+            if batch["status"] == "finalizing" and batch["remote_status"] in {
+                "completed", "cancelled", "expired", "failed",
+            }:
+                self.batches.update_batch(batch_id, status="import_pending")
+            elif batch["status"] not in {"import_pending", "importing"}:
                 raise BatchLifecycleError("遠端批次尚未完成", "BATCH-IMPORT-DEFERRED")
             if not plan_error:
                 self.batches.update_batch(batch_id, status="importing")

@@ -46,7 +46,11 @@ def test_web_template_changes_route_web_ui_only():
 
 def test_management_ui_test_and_ordinary_backend_keep_distinct_ownership():
     management = classify_paths(["tests/integration/test_management_ui.py"])
-    backend = classify_paths(["inktime/app/api/photos.py"])
+    backend = classify_paths(["inktime/app/services/analysis.py"])
+    photos = classify_paths(["inktime/app/api/photos.py"])
+    assert photos["python"] and photos["web_ui"]
+    assert not classify_paths(["inktime/app/services/analysis_backfill.py"])["firmware"]
+    assert classify_paths(["inktime/app/services/device_ack.py"])["firmware"]
 
     assert management["python"] is False
     assert management["web_ui"] is True

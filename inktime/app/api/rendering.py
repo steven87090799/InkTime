@@ -746,6 +746,8 @@ def preview(photo_id: str):
     crop_x = request.args.get("crop_x", type=float)
     crop_y = request.args.get("crop_y", type=float)
     secondary_photo_id = str(request.args.get("secondary_id", "")).strip() or None
+    if secondary_photo_id == photo_id:
+        abort(400, description="RENDER-005 雙圖不可選取同一張照片")
     orientation = str(request.args.get("orientation", "")).strip() or None
     fit_mode = str(request.args.get("fit_mode", "")).strip() or None
     if orientation is not None and orientation not in FRAME_ORIENTATIONS:

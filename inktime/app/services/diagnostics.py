@@ -53,7 +53,7 @@ class DiagnosticsService:
         self._database_integrity_at = 0.0
         self._backup_inventory_value: str | None = None
         self._backup_inventory_at = 0.0
-        self._backup_checked_at = None
+        self._backup_checked_at: str | None = None
         self._font_inventory_value = 0
         self._font_inventory_at = 0.0
         self._resolved_git_revision: str | None = None

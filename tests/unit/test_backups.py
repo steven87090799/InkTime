@@ -261,7 +261,7 @@ def test_post_replace_validation_failure_automatically_recovers_current_database
     def fail_after_replace(path, manifest=None, *, require_platform_tables=True):
         nonlocal calls
         calls += 1
-        if path == database.path and calls >= 2:
+        if path == database.path and manifest is not None and calls >= 2:
             raise ValueError("forced post-restore failure")
         return original_validate(path, manifest, require_platform_tables=require_platform_tables)
 
@@ -559,3 +559,21 @@ def test_automatic_retention_preserves_manual_and_legacy_archives(tmp_path):
     assert (service.backup_dir / "inktime-backup-auto-new.zip").exists()
     assert (service.backup_dir / "inktime-backup-legacy.zip").exists()
     assert (service.backup_dir / "inktime-backup-manual.zip").exists()
+
+
+def test_same_version_restore_stops_before_replacement_on_orphan(tmp_path):
+    import sqlite3
+
+    database, service = make_service(tmp_path)
+    seed(database)
+    orphan = tmp_path / "untrusted.sqlite3"
+    with database.session() as source, sqlite3.connect(orphan) as target:
+        source.backup(target)
+        target.execute("PRAGMA foreign_keys=OFF")
+        target.execute("UPDATE photos SET library_id='missing' WHERE id='photo'")
+        target.commit()
+    target.close()
+    with pytest.raises(ValueError, match="外鍵"):
+        service._validate_restore_database(orphan)
+    with database.session() as connection:
+        assert connection.execute("SELECT library_id FROM photos WHERE id='photo'").fetchone()[0] == "lib"

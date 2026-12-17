@@ -935,6 +935,23 @@ def test_test_release_parent_commit_is_idempotent_for_same_item(client, app):
     assert list(workload.prepared_root.iterdir()) == []
 
 
+def test_concurrent_render_preset_merges_keep_both_successful_writes(app):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    settings = app.extensions["inktime_settings_repository"]
+    ready = Barrier(2)
+
+    def save(key):
+        ready.wait(timeout=10)
+        return settings.merge_render_preset({"id": key, "label": key}, changed_by="tester", source_ip="local")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saved = list(pool.map(save, ("one", "two")))
+    stored = json.loads(settings.get("render.custom_photo_presets"))
+    assert all(stored[value["id"]] == value for value in saved)
+
+
 def test_preset_write_failure_does_not_fail_assigned_test_release(client, app, monkeypatch):
     create_admin(app)
     login(client)
@@ -942,7 +959,7 @@ def test_preset_write_failure_does_not_fail_assigned_test_release(client, app, m
     workload = app.extensions["inktime_render_workload_service"]
     monkeypatch.setattr(
         workload.settings,
-        "update",
+        "merge_render_preset",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("private settings failure")),
     )
 
@@ -984,7 +1001,7 @@ def test_oversized_preset_does_not_block_test_release(client, app, monkeypatch):
     updates = []
     monkeypatch.setattr(
         workload.settings,
-        "update",
+        "merge_render_preset",
         lambda *_args, **_kwargs: updates.append((_args, _kwargs)),
     )
 

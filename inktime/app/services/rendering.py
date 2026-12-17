@@ -322,6 +322,17 @@ class RenderService:
         elif layout_key not in {"photo_pair", "photo_pair_caption", "adaptive_memory", "auto_photo"}:
             secondary_id = None
         if auto_photo_requested:
+            if secondary_id and metadata_only:
+                other = self.photos.get_with_path(secondary_id)
+                if other is None:
+                    raise KeyError(secondary_id)
+                if all(int(row[key] or 0) > 0 for row in (primary, other) for key in ("width", "height")):
+                    def planned_size(row):
+                        size = (int(row["width"]), int(row["height"]))
+                        return size[::-1] if self._orientation_for(dict(row)).rotation_degrees in (90, 270) else size
+                    if (auto_photo_layout(planned_size(primary), effective_orientation) != "full"
+                            and photo_orientation(planned_size(other)) != pair_orientation(effective_orientation)):
+                        raise ValueError("RENDER-005 第二張照片方向不符")
             primary_source_size = self._plan_dimensions(primary, metadata_only=metadata_only)
             resolved_layout = auto_photo_layout(primary_source_size, effective_orientation)
             if device.get("_auto_photo") and layout_key != resolved_layout:
@@ -699,8 +710,8 @@ class RenderService:
         metadata_only: bool = False,
     ) -> dict[str, Any]:
         plan = self.resolve_render_plan(
-            metadata_only=metadata_only,
             photo_id,
+            metadata_only=metadata_only,
             layout=layout,
             crop_x=crop_x,
             crop_y=crop_y,

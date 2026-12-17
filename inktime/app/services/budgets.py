@@ -122,11 +122,11 @@ class BudgetService:
                 return float(result[0]), int(result[1])
 
             daily_known, daily_unknown = totals(
-                "julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
+                "started_at GLOB '????-??-??*' AND julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
                 (periods["day_start"], periods["day_end"]),
             )
             monthly_known, monthly_unknown = totals(
-                "julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
+                "started_at GLOB '????-??-??*' AND julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
                 (periods["month_start"], periods["month_end"]),
             )
             photo_known, photo_unknown = totals("photo_id=?", (photo_id,))

@@ -1666,7 +1666,7 @@ def test_legacy_ai_schedule_respects_morning_delivery_and_tomorrow(app, monkeypa
     task = dict(app.extensions["inktime_schedule_repository"].get("ai_schedule"))
     task["config"] = dict(task["config"], mode="enabled", strategy="single")
     seasonal = app.extensions["inktime_seasonal_analysis_service"]
-    gate, ensure = Mock(return_value=target), Mock()
+    gate, ensure = Mock(return_value=target), Mock(return_value={"job_id": "seasonal-job"})
     monkeypatch.setattr(seasonal, "preparation_target", gate)
     monkeypatch.setattr(seasonal, "ensure", ensure)
     now = datetime(2026, 10, 26, 0, 1, tzinfo=timezone.utc)

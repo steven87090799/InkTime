@@ -315,7 +315,7 @@ class BackupService:
             reverse=True,
         )
 
-    def validate(self, archive: Path) -> dict:
+    def validate(self, archive: Path | IO[bytes]) -> dict:
         """檢查格式、固定成員、大小與每個檔案的 SHA-256。"""
 
         try:

@@ -14,12 +14,14 @@ from inktime.app.domain.rendering import release as release_module
 from inktime.app.domain.analysis.scoring import SEMANTIC_SCORE_KIND
 from tests.conftest import create_admin, csrf, login
 from tests.unit.test_analysis_schema import valid_result
+from tests.security.test_device_release_authorization import certified_release_metadata
 
 
-def _stage(publisher, profile: str):
+def _stage(publisher, profile: str, metadata=None):
     return publisher.publish(
         [("photo", Image.new("RGB", (480, 800), "white"))],
         profile_key=profile,
+        metadata=metadata,
         activate=False,
     )
 
@@ -27,9 +29,9 @@ def _stage(publisher, profile: str):
 def _rollback_pair(app):
     publisher = app.extensions["inktime_release_publisher"]
     coordinator = app.extensions["inktime_release_coordinator"]
-    first = _stage(publisher, "safe_4c")
+    first = _stage(publisher, "safe_4c", certified_release_metadata(app))
     coordinator.publish([first], created_by="test", photo_ids=[])
-    second = _stage(publisher, "safe_4c")
+    second = _stage(publisher, "safe_4c", certified_release_metadata(app))
     coordinator.publish([second], created_by="test", photo_ids=[])
     return publisher, coordinator, first, second
 
@@ -55,6 +57,17 @@ def test_rollback_rejects_invalid_target_before_changing_pointers_or_database(ap
     assert not (publisher.root / ".rollback-intent.json").exists()
     with coordinator.database.session() as connection:
         assert connection.execute("SELECT status FROM releases WHERE id=?", (second["release_id"],)).fetchone()[0] == "published"
+
+
+def test_rollback_rejects_replaced_source_before_activation(app):
+    publisher, coordinator, first, _ = _rollback_pair(app)
+    before = publisher.pointer_snapshot(["safe_4c"])
+    with coordinator.database.transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=?", ("a" * 64,))
+    with pytest.raises(ValueError, match="RENDER-012"):
+        coordinator.rollback(first["release_id"])
+    assert publisher.pointer_snapshot(["safe_4c"]) == before
+    assert not (publisher.root / ".rollback-intent.json").exists()
 
 
 @pytest.mark.parametrize("failure", ["database", "pointer"])

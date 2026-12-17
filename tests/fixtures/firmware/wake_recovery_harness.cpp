@@ -77,11 +77,14 @@ static uint8_t storedAttempt;
 bool loadOfflineRetryState(uint8_t& attempt, int64_t& epoch, int64_t& bound) {
   epoch = retry; bound = storedBound; attempt = storedAttempt; return retry != 0;
 }
-void saveOfflineRetryState(uint8_t attempt, int64_t epoch, int64_t bound) {
+static bool offlineRetryStored;
+bool saveOfflineRetryState(uint8_t attempt, int64_t epoch, int64_t bound) {
   storedAttempt = attempt; retry = epoch; storedBound = bound;
+  return true;
 }
 static bool offlineScheduleTxnBlocked, offlineDeliveryModeMismatchDetected, offlineScheduleTransientFailure;
 static bool currentPrefetchOnly, currentDisplaySkipped;
+static String lastDeviceWarningCode, lastDeviceWarningMessage;
 static String lastDeviceErrorCode, lastDeviceErrorMessage;
 static int downloads;
 bool downloadOfflineScheduleAndFrames(Config&) { ++downloads; return true; }
@@ -89,10 +92,10 @@ bool downloadLatestPhotoBin(Config&) { assert(false); return false; }
 bool shouldSkipCurrentDisplay(Config&) { return false; }
 bool loadOfflineScheduledLocalFrame(Config&, time_t, bool) { return true; }
 static bool active = true, fixed = true;
-bool activeOfflineEpochs(time_t, time_t& display, time_t& end, time_t& prefetch) {
+bool activeOfflineEpochs(const Config&, time_t, time_t& display, time_t& end, time_t& prefetch) {
   display = monday + 7200; end = monday + 86400; prefetch = 0; return active;
 }
-bool runtimeSyncFields(const Config&, String& strategy, String&) {
+bool runtimeSyncFields(const Config&, time_t, String& strategy, String&) {
   strategy = fixed ? "fixed_daily" : "first_display_lead"; return true;
 }
 time_t fixedDailySyncEpoch(const String&, time_t) { return monday + 86400; }

@@ -142,7 +142,9 @@ def repair_source_object(raw: str) -> dict[str, Any] | None:
         tree = ast.parse(text, mode="eval")
         for node in ast.walk(tree):
             if isinstance(node, ast.Dict):
-                names = [ast.literal_eval(key) for key in node.keys]
+                if None in node.keys:
+                    return None
+                names = [ast.literal_eval(key) for key in node.keys if key is not None]
                 if any(type(name) is not str for name in names) or len(names) != len(set(names)):
                     return None
             if isinstance(node, (ast.Set, ast.Tuple)):

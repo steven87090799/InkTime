@@ -414,6 +414,14 @@ class JobRepository:
                     connection.execute("ROLLBACK")
                 raise
 
+    def discard_unfrozen_request(self, scope_key, fingerprint, owner):
+        with self.database.transaction() as connection:
+            connection.execute(
+                "DELETE FROM idempotency_requests WHERE scope_key=? AND request_fingerprint=? "
+                "AND reservation_token=? AND status='in_progress' AND request_snapshot_json='{}'",
+                (scope_key, fingerprint, owner),
+            )
+
     def freeze_idempotent_request(
         self,
         scope_key: str,

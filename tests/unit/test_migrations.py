@@ -112,9 +112,13 @@ def test_display_counter_upgrade_preserves_unconfirmed_history_and_webhook_state
     assert migrate(database) == list(range(72, CURRENT_SCHEMA_VERSION + 1))
     with database.session() as connection:
         photo = connection.execute("SELECT * FROM photos WHERE id='p'").fetchone()
-        assert photo["display_count"] == 1
+        assert photo["display_count"] == 0
         assert photo["selection_count"] == 2
-        assert photo["last_displayed_at"] == "2026-10-22T01:00:00+00:00"
+        assert photo["last_displayed_at"] is None
+        assert connection.execute(
+            "SELECT json_extract(metadata_json,'$.identity_pending') FROM display_history "
+            "WHERE selection_method='device_queue_ack'"
+        ).fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM display_history").fetchone()[0] == 2
         notification = connection.execute("SELECT * FROM device_notifications WHERE id=9").fetchone()
         assert notification["webhook_status"] == "retrying"
@@ -172,7 +176,7 @@ def test_shadow_upgrade_clears_old_preview_default_and_keeps_configuration(tmp_p
         connection.execute("UPDATE shadow_config SET enabled=1,sample_percent=25 WHERE id=1")
         assert connection.execute("SELECT generate_preview FROM shadow_config WHERE id=1").fetchone()[0] == 1
     monkeypatch.setattr(migrations_module, "MIGRATIONS", MIGRATIONS)
-    assert migrate(database) == [83]
+    assert migrate(database) == [83, 84]
     with database.session() as connection:
         assert tuple(connection.execute(
             "SELECT enabled,sample_percent,generate_preview FROM shadow_config WHERE id=1"
@@ -180,7 +184,7 @@ def test_shadow_upgrade_clears_old_preview_default_and_keeps_configuration(tmp_p
 
 
 def test_fresh_database_is_migrated(tmp_path):
-    assert CURRENT_SCHEMA_VERSION == 83
+    assert CURRENT_SCHEMA_VERSION == 84
     database = Database(tmp_path / "inktime.db")
     assert migrate(database) == list(range(1, CURRENT_SCHEMA_VERSION + 1))
     assert database.integrity_check() == "ok"
@@ -287,6 +291,9 @@ def test_fresh_database_is_migrated(tmp_path):
     # Paid model evidence is permanent by default; Shadow remains observation-only.
     assert tuple(ai_trace_policy) == (0, 1)
     assert retention_dry_run_defaults == {
+        "maintenance_job": 1,
+        "scan_history": 1,
+        "idempotency_snapshot": 1,
         "ai_trace": 1,
         "api_usage": 0,
         "decision_candidate": 0,
@@ -650,6 +657,14 @@ def test_migration_48_makes_unknown_cost_nullable_and_preserves_api_usage_contra
     assert migrate(database) == []
 
 
+def _with_review_date_backfill(rows):
+    return [
+        dict(row, review_taken_at=row["captured_at"] or row["created_at"],
+             review_date_source="captured_at" if row["captured_at"] else "created_at")
+        for row in rows
+    ]
+
+
 def test_deployed_main_schema54_upgrades_without_rewriting_history(monkeypatch, tmp_path):
     # Frozen SQL from deployed main, not a schema54 assembled from the new branch.
     frozen = json.loads((Path(__file__).parents[1] / "fixtures/main_schema54_migration.json").read_text())
@@ -729,7 +744,7 @@ def test_deployed_main_schema54_upgrades_without_rewriting_history(monkeypatch, 
         assert profile["is_active"] == 0 and profile["ranking_contract_version"] == 3
         assert profile["visual_weight"] is None and profile["local_weight"] is None
         assert [{key: row[key] for key in protected_before[0]}
-                for row in connection.execute("SELECT * FROM photos WHERE id<>'e6' ORDER BY id")] == protected_before
+                for row in connection.execute("SELECT * FROM photos WHERE id<>'e6' ORDER BY id")] == _with_review_date_backfill(protected_before)
         e6 = connection.execute("SELECT * FROM photos WHERE id='e6'").fetchone()
         assert e6["eligible"] == 1 and e6["exclusion_status"] == "eligible"
         assert e6["reject_reason"] is None and e6["manual_override"] == 0
@@ -1441,38 +1456,28 @@ def test_failed_migration_rolls_back(monkeypatch, tmp_path):
     assert history["migration_completed_at"]
 
 
-def test_history_completion_failure_keeps_running_marker_and_stops_restart(monkeypatch, tmp_path):
+def test_history_completion_failure_rolls_back_schema_and_allows_restart(monkeypatch, tmp_path):
     database = Database(tmp_path / "inktime.db")
     migrate(database)
     committed = Migration(999, "收尾失敗", ("CREATE TABLE committed_schema(id INTEGER)",))
-    monkeypatch.setattr("inktime.app.db.migrations.MIGRATIONS", MIGRATIONS + (committed,))
-    original_finish = migrations_module._finish_history
-
-    def fail_completed_history(*args, status, **kwargs):
-        if status == "completed" and args[1].version == 999:
-            raise OSError("forced history completion failure")
-        return original_finish(*args, status=status, **kwargs)
-
-    monkeypatch.setattr(migrations_module, "_finish_history", fail_completed_history)
-    with pytest.raises(MigrationError, match="MIGRATION-004"):
-        migrate(database, tmp_path / "backups")
-
-    with database.session() as connection:
-        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='committed_schema'").fetchone()
-        assert connection.execute("SELECT 1 FROM schema_migrations WHERE version=999").fetchone()
-        assert (
-            connection.execute(
-                "SELECT migration_status FROM migration_history WHERE schema_version=999"
-            ).fetchone()[0]
-            == "running"
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", MIGRATIONS + (committed,))
+    with database.transaction() as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_completed BEFORE INSERT ON migration_history "
+            "WHEN NEW.schema_version=999 AND NEW.migration_status='completed' "
+            "BEGIN SELECT RAISE(ABORT,'forced history completion failure'); END"
         )
+    with pytest.raises(MigrationError, match="999"):
+        migrate(database, tmp_path / "backups")
+    with database.transaction() as connection:
+        assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name='committed_schema'").fetchone()
+        assert not connection.execute("SELECT 1 FROM schema_migrations WHERE version=999").fetchone()
+        assert connection.execute(
+            "SELECT migration_status FROM migration_history WHERE schema_version=999"
+        ).fetchone()[0] == "rolled_back"
+        connection.execute("DROP TRIGGER fail_completed")
+    assert migrate(database, tmp_path / "backups") == [999]
     assert migrate(database, tmp_path / "backups") == []
-    with database.session() as connection:
-        recovered = connection.execute(
-            "SELECT migration_status,migration_completed_at FROM migration_history WHERE schema_version=999"
-        ).fetchone()
-    assert recovered["migration_status"] == "completed"
-    assert recovered["migration_completed_at"]
 
 
 def test_known_unfinished_migration_name_mismatch_stays_fail_closed(tmp_path):
@@ -2164,7 +2169,7 @@ def test_migration_58_recomposes_ai_scores_without_rewriting_evidence(monkeypatc
     assert migrate(database) == []
     with database.session() as connection:
         assert [{key: row[key] for key in photos_before[0]}
-                for row in connection.execute("SELECT * FROM photos ORDER BY id")] == photos_before
+                for row in connection.execute("SELECT * FROM photos ORDER BY id")] == _with_review_date_backfill(photos_before)
         # Later migrations may add columns, but every pre-upgrade evidence
         # field must retain its exact value, just as for the photos above.
         assert [{key: row[key] for key in non_semantic_before[0]} for row in connection.execute(

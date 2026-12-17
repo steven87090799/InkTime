@@ -790,7 +790,7 @@ def stock_photopainter_display(device_id: str):
                 "warning": message}, 202 if accepted else 502
     if not result["upload_accepted"]:
         result = dict(result, message=f"裝置回拒 HTTP {result['http_status']}，請核對裝置。")
-    receipt = dict(release_id=release_id, file_name=file_name, payload_bytes=int(result["size"]),
+    receipt: dict = dict(release_id=release_id, file_name=file_name, payload_bytes=int(result["size"]),
                    status_code=int(result["http_status"]), upload_accepted=bool(result["upload_accepted"]))
     try:
         _repository().record_stock_upload_event(device_id, **receipt)

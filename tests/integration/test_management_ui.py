@@ -403,7 +403,7 @@ def test_job_detail_paginates_all_photo_items_without_polling_back_to_page_one(c
 
     body = page.get_data(as_text=True)
     assert page.status_code == 200
-    assert "目前顯示 101–101／總共 101 張" in body
+    assert "目前顯示 101–101／總共 101 項" in body
     assert "第 2 / 2 頁" in body
     assert f"/api/v1/jobs/{job_id}?page=2" in body
     assert api.status_code == 200
@@ -487,6 +487,8 @@ def test_current_model_retry_creates_only_failed_photo_rescue_job(client, app):
     )
     repository = app.extensions["inktime_job_repository"]
     photo_ids = add_photos(app, 3)
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=lower(hex(randomblob(32)))")
     original_id = repository.create(
         name="old frozen route",
         strategy="single",
@@ -526,6 +528,13 @@ def test_current_model_retry_creates_only_failed_photo_rescue_job(client, app):
     assert rejected.status_code == 400
     assert rejected.json["error_code"] == "VLM-RECOMPUTE-CONFIRM"
 
+    with app.extensions["inktime_database"].transaction() as connection:
+        digest = connection.execute("SELECT sha256 FROM photos WHERE id=?", (failed_photo_id,)).fetchone()[0]
+        connection.execute("UPDATE photos SET sha256=? WHERE id=?", ("a" * 64, failed_photo_id))
+    assert client.post(endpoint, json={"accept_additional_cost": True}, headers=headers).status_code == 409
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=? WHERE id=?", (digest, failed_photo_id))
+        assert connection.execute("SELECT count(*) FROM jobs WHERE kind='analysis'").fetchone()[0] == 1
     response = client.post(endpoint, json={"accept_additional_cost": True}, headers=headers)
     assert response.status_code == 201
     assert response.json["affected"] == 1
@@ -775,7 +784,7 @@ def test_device_management_shows_offline_capability_without_secret_or_viewer_con
     assert "尚未回報離線排程能力（保守上限 12 個時段）" in body
     assert "已確認支援 24 個離線時段（目前上限 24）" in body
     assert "離線排程能力尚未確認（保守上限 12 個時段）" in body
-    assert "請重新連線，以確認裝置能力。" in body
+    assert "須重新配對確認裝置能力，一般同步無法解除。" in body
     assert ambiguous_token not in body
     assert malformed_token not in body
     assert 'data-offline-capability-state="legacy_ambiguous"' in body
@@ -866,8 +875,9 @@ def test_batch_management_api_dispatches_lifecycle_actions(client, app, monkeypa
         def submit(self, **kwargs):
             return {"batch_ids": ["batch-ui"], **kwargs}
 
-        def get_detail(self, _batch_id, *, item_page=1, include_raw=True):
-            return {**detail, "item_page": item_page, "has_more_items": False}
+        def get_detail(self, _batch_id, *, item_page=1, shard_page=1, include_raw=True):
+            return {**detail, "item_page": item_page, "has_more_items": False,
+                    "shard_page": shard_page, "has_more_shards": False, "shard_total": 1}
 
         def cancel(self, batch_id):
             return {"batch_id": batch_id, "status": "cancelled"}
@@ -1236,9 +1246,12 @@ def test_photo_manual_edit_is_audited(client, app):
     app.extensions["inktime_photo_repository"].save_analysis(
         photo_id, None, "single", "fixture", "fixture", result, json.dumps(result),
     )
+    with app.extensions["inktime_database"].session() as connection:
+        analysis_id = connection.execute("SELECT id FROM photo_analysis WHERE photo_id=?", (photo_id,)).fetchone()[0]
     response = client.patch(
         f"/api/v1/photos/{photo_id}",
         json={
+            "analysis_id": analysis_id,
             "favorite": True,
             "captured_at": "2026-07-17T10:00:00",
             "types": ["家庭"],
@@ -1457,7 +1470,7 @@ def test_photo_cards_never_present_excluded_screenshot_or_severe_blur_as_high_sc
     assert "本機品質分" in detail
     assert "模糊 44.54／對比 11.80" in detail
     assert "模糊 &lt; 60 且對比 &lt; 15" in detail
-    assert "明確截圖、解析度過低或嚴重品質問題會直接排除" in detail
+    assert "明確截圖即使是最愛、手動要求或停用預篩仍受限制" in detail
     assert "疑似缺陷保留供參考，不降低 AI 選片分" in detail
 
 
@@ -1693,6 +1706,8 @@ def test_photo_detail_backfills_local_e6_and_crop_without_model(client, app, tmp
             """,
             (library_id, "memory.jpg", now, now),
         )
+        connection.execute("UPDATE photos SET sha256=? WHERE id='legacy-photo'",
+                           (sha256((root / "memory.jpg").read_bytes()).hexdigest(),))
     repository.save_analysis("legacy-photo", None, "stage_one", "test", "vision", valid_result(), "{}")
 
     page = client.get("/photos/legacy-photo")

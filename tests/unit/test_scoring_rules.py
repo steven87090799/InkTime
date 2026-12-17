@@ -46,12 +46,13 @@ class FakeProviderRepository:
         self.database = database
 
     def list(self):
-        return [{"id": "provider-1", "enabled": True}]
+        return [self.get("provider-1", include_secret=True)]
 
     def get(self, _provider_id, *, include_secret=False):
         assert include_secret
         return {
             "id": "provider-1",
+            "enabled": True,
             "name": "測試 Provider",
             "base_url": "https://example.test/v1",
             "api_key": "",

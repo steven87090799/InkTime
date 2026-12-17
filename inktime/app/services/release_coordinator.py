@@ -384,7 +384,6 @@ class ReleaseCoordinator:
         expected_pointers = {"latest", *(f"latest.{profile}" for profile in valid)}
         expected_pointers.update(path.name for path in self.publisher.root.glob("latest*"))
         for pointer_name in sorted(expected_pointers):
-            pointer = self.publisher.root / pointer_name
             try:
                 release_id = self.publisher.read_pointer(pointer_name) or ""
             except ValueError:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from inktime.app.domain.analysis.execution_mode import execution_mode
+from tests.integration.test_jobs import add_photos
 from tests.conftest import create_admin, csrf, login
 
 
@@ -55,16 +56,17 @@ def test_model_job_requires_a_configured_usable_provider_but_local_job_does_not(
     app.extensions["inktime_settings_repository"].update(
         "analysis.execution_mode", "automatic_ai", changed_by="test", source_ip="test"
     )
+    selected = add_photos(app, 1)
     headers = {"X-CSRF-Token": csrf(client)}
 
     blocked = client.post(
         "/api/v1/jobs",
-        json={"strategy": "single", "photo_ids": []},
+        json={"strategy": "single", "photo_ids": selected},
         headers=headers,
     )
     local = client.post(
         "/api/v1/jobs",
-        json={"strategy": "local", "photo_ids": []},
+        json={"strategy": "local", "photo_ids": selected},
         headers=headers,
     )
 
@@ -80,15 +82,16 @@ def test_analysis_idempotency_conflict_has_stable_api_error_code(client, app):
     app.extensions["inktime_settings_repository"].update(
         "analysis.execution_mode", "automatic_ai", changed_by="test", source_ip="test"
     )
+    selected = add_photos(app, 1)
     headers = {"X-CSRF-Token": csrf(client), "Idempotency-Key": "analysis-conflict-key"}
     first = client.post(
         "/api/v1/jobs",
-        json={"name": "first", "strategy": "local", "photo_ids": []},
+        json={"name": "first", "strategy": "local", "photo_ids": selected},
         headers=headers,
     )
     second = client.post(
         "/api/v1/jobs",
-        json={"name": "different", "strategy": "local", "photo_ids": []},
+        json={"name": "different", "strategy": "local", "photo_ids": selected},
         headers=headers,
     )
 

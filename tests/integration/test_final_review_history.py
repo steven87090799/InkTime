@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import time
@@ -69,7 +70,7 @@ def test_history_selection_filters_unavailable_excluded_and_same_day_reroll(app,
     root = tmp_path / "photos"
     root.mkdir()
     for photo_id in ("good-a", "good-b", "excluded"):
-        (root / f"{photo_id}.jpg").write_bytes(b"not-decoded")
+        (root / f"{photo_id}.jpg").write_bytes(photo_id.encode())
     _insert_photo(app, root, "good-a", "2019-07-22T10:00:00", score=80)
     _insert_photo(app, root, "good-b", "2020-07-22T10:00:00", score=90)
     _insert_photo(app, root, "excluded", "2021-07-22T10:00:00", eligible=0, score=99)
@@ -85,6 +86,15 @@ def test_history_selection_filters_unavailable_excluded_and_same_day_reroll(app,
     )
     assert rerolled["candidates"][0]["id"] == "good-a"
     service.record_display(["good-a"], history_date="2019-07-22", selection_method="test")
+    with app.extensions["inktime_database"].transaction() as connection:
+        assert connection.execute("SELECT display_count FROM photos WHERE id='good-a'").fetchone()[0] == 0
+        digest = sha256((root / "good-a.jpg").read_bytes()).hexdigest()
+        connection.execute("UPDATE photos SET sha256=? WHERE id='good-a'", (digest,))
+        connection.execute(
+            "INSERT INTO display_history(photo_id,history_date,selection_method,displayed_at,metadata_json) "
+            "VALUES ('good-a','2019-07-22','device_queue_ack',datetime('now'),json_object('content_sha256',?))",
+            (digest,),
+        )
     unseen = service.select_random_history_day({"unseen_only": True}, rng=FirstChoice())
     assert [candidate["id"] for candidate in unseen["candidates"]] == ["good-b"]
 

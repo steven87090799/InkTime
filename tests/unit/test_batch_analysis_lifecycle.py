@@ -457,6 +457,15 @@ def test_batch_repricing_settles_terminal_reserve_only_after_complete_evidence(a
     assert service.batches.get(batch_id)["status"] == "completed"
 
 
+def _archive_cleanup_results(app, batch_id):
+    from inktime.app.repositories.batch_result_staging import BatchResultStore
+
+    with BatchResultStore(app.extensions["inktime_database"], batch_id) as records:
+        for name in ("file-output", "file-error"):
+            records.save_raw(b'{"custom_id":"cleanup-fixture"}', source_file=name, line_number=1)
+            records.mark_file_complete(name, 1)
+
+
 def _prepare_terminal_import_case(app, tmp_path, status: str, cleanup_status: str, *, remote_files: bool):
     photo_id = _prepare_photos(app, tmp_path, count=1)[0]
     fake = FakeBatchProvider()
@@ -480,6 +489,7 @@ def _prepare_terminal_import_case(app, tmp_path, status: str, cleanup_status: st
         "cleanup_final_action": "none",
     }
     if remote_files:
+        _archive_cleanup_results(app, batch_id)
         changes.update(
             {
                 "input_file_id": "file-input",
@@ -589,7 +599,7 @@ def test_scheduler_poll_excludes_unknown_holds_from_bounded_oldest_first_queue(a
         "status": "in_progress",
         "request_counts": {"total": 0, "completed": 0, "failed": 0},
     }
-    monkeypatch.setattr(service, "_provider", lambda _provider_id, _plan: fake)
+    monkeypatch.setattr(service, "_result_download_provider", lambda _provider_id, _plan: fake)
     enqueued: list[tuple[str, bool]] = []
     monkeypatch.setattr(
         service,
@@ -632,7 +642,7 @@ def test_concurrent_schedulers_claim_one_poll_side_effect(app, monkeypatch):
         }
 
     fake.retrieve_batch = retrieve
-    monkeypatch.setattr(service, "_provider", lambda _provider_id, _plan: fake)
+    monkeypatch.setattr(service, "_result_download_provider", lambda _provider_id, _plan: fake)
     original_claim = service.batches.claim_poll
     claims = []
     claim_barrier = threading.Barrier(2)
@@ -675,7 +685,7 @@ def test_poll_due_isolates_provider_creation_failure_per_iteration(app, monkeypa
             raise BatchLifecycleError("injected poll provider failure", "BATCH-POLL-PROVIDER-001")
         return fake
 
-    monkeypatch.setattr(service, "_provider", build_provider)
+    monkeypatch.setattr(service, "_result_download_provider", build_provider)
     result = service.poll_due(limit=2)
     assert result == {"polled": 1, "enqueued": 0}
     assert attempts["count"] == 2
@@ -902,7 +912,8 @@ def test_upload_unknown_abandon_requires_delete_evidence_and_releases_reservatio
     current = dict(repository.get(batch_id))
     assert current["status"] == "failed"
     assert current["cleanup_status"] == "completed"
-    assert current["input_file_id"] is None
+    assert current["input_file_id"] == fake.file_id
+    assert current["input_file_deleted"] == 1
     assert all(item["status"] == "failed" for item in repository.items(batch_id))
 
     def successful_upload(path: Path, *, remote_filename: str | None = None) -> str:
@@ -1064,11 +1075,53 @@ def test_batch_landmarks_survive_import_duplicates_and_cache_without_resend(app,
     assert_places()
 
 
+def test_batch_shard_rejects_photo_already_at_its_cap_before_upload(app, tmp_path):
+    photo_id = _prepare_photos(app, tmp_path, count=1)[0]
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+    service.settings.update("budget.photo_max", 0.1, changed_by="test", source_ip="local")
+    service.budgets.reserve("preexisting", .1, photo_id=photo_id)
+    result = service.submit(scope="manual_selection", photo_ids=[photo_id], created_by="tester")
+    assert not result["batch_ids"]
+    assert fake.upload_calls == fake.create_calls == 0
+    assert service.batches.get(result["prepared_batch_ids"][0])["last_error_code"] == "BUDGET-002"
+    assert service.budgets.snapshot(photo_id=photo_id)["photo_effective"] == pytest.approx(.1)
+
+
+@pytest.mark.parametrize("factor", [0.5, 1.0, 2.0, 10000.0])
+def test_batch_requotes_between_upload_and_create(app, tmp_path, monkeypatch, factor):
+    _prepare_photos(app, tmp_path, count=1)
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+    service.settings.update("budget.photo_max", 0.1, changed_by="test", source_ip="local")
+    upload = fake.upload_batch_file
+    reserved = []
+
+    def change_price(path, **kwargs):
+        with service.database.transaction() as connection:
+            reserved.append(connection.execute("SELECT amount FROM budget_reservations WHERE state='active'").fetchone()[0])
+            connection.execute("UPDATE model_pricing SET input_per_million=input_per_million*?,"
+                               "output_per_million=output_per_million*? WHERE provider_id='fake-batch'", (factor, factor))
+        return upload(path, **kwargs)
+
+    monkeypatch.setattr(fake, "upload_batch_file", change_price)
+    result = service.submit(scope="sample", sample_count=1, created_by="tester")
+    assert fake.upload_calls == 1 and reserved[0] > 0
+    with service.database.session() as connection:
+        active = connection.execute("SELECT amount FROM budget_reservations WHERE state='active'").fetchall()
+    if factor == 10000.0:
+        assert not result["batch_ids"] and fake.create_calls == 0 and not active
+        assert service.batches.get(result["prepared_batch_ids"][0])["last_error_code"] == "BUDGET-002"
+    else:
+        assert len(result["batch_ids"]) == fake.create_calls == len(active) == 1
+        assert active[0][0] == pytest.approx(reserved[0] * factor)
+
+
 def test_batch_submission_obeys_global_daily_reservations(app, tmp_path):
     _prepare_photos(app, tmp_path, count=1)
     fake = FakeBatchProvider()
     service = _wire_fake(app, fake)
-    service.settings.update_many({"budget.daily_stop": 0.01}, changed_by="test", source_ip="127.0.0.1")
+    service.settings.update_many({"budget.daily_stop": 0.001}, changed_by="test", source_ip="127.0.0.1")
     result = service.submit(scope="sample", sample_count=1, created_by="tester")
     assert result["batch_ids"] == []
     assert fake.batch_counter == 0
@@ -1723,22 +1776,43 @@ def test_cleanup_retry_only_retries_the_file_that_failed(app, tmp_path):
     assert dict(repository.get(batch_id))["cleanup_status"] == "completed"
 
 
-def test_poll_plan_parse_failure_enters_cleanup_instead_of_staying_validating(app, tmp_path):
+@pytest.mark.parametrize("damaged", ["{", '{"provider_route": []}'])
+def test_poll_plan_parse_failure_preserves_uncertain_remote_work(app, tmp_path, damaged):
     _prepare_photos(app, tmp_path, count=1)
     fake = FakeBatchProvider()
     service = _wire_fake(app, fake)
     batch_id = service.submit(scope="sample", sample_count=100, created_by="tester")["batch_ids"][0]
     repository = AnalysisBatchRepository(app.extensions["inktime_database"])
     batch = dict(repository.get(batch_id))
+    original_plan = service.jobs.get(batch["job_id"])["analysis_spec_json"]
     with app.extensions["inktime_database"].session() as connection:
-        connection.execute("UPDATE jobs SET analysis_spec_json=? WHERE id=?", ("{", batch["job_id"]))
+        connection.execute("UPDATE jobs SET analysis_spec_json=? WHERE id=?", (damaged, batch["job_id"]))
     result = service.poll_due(limit=10)
     assert result["enqueued"] == 1
     current = dict(repository.get(batch_id))
-    assert current["status"] == "cleanup_pending"
-    assert current["reconciliation_error_code"] == "BATCH-POLL-PLAN-001"
-    service.import_batch(batch_id, cleanup_only=True)
-    assert dict(repository.get(batch_id))["cleanup_status"] == "completed"
+    assert current["status"] == "import_pending"
+    with pytest.raises(BatchLifecycleError) as deferred:
+        service.import_batch(batch_id)
+    assert deferred.value.code == "BATCH-IMPORT-DEFERRED"
+    assert fake.downloads == 1
+    assert dict(repository.get(batch_id))["status"] == "import_pending"
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute(
+            "SELECT line_count FROM batch_result_files WHERE batch_id=? AND source_file='file-output'",
+            (batch_id,),
+        ).fetchone()[0] == 1
+    with pytest.raises(BatchLifecycleError) as caught:
+        service.retry_cleanup(batch_id)
+    assert caught.value.code == "BATCH-CLEANUP-HELD"
+    assert not fake.deleted
+    with service.database.transaction() as connection:
+        connection.execute("UPDATE jobs SET analysis_spec_json=? WHERE id=?", (original_plan, batch["job_id"]))
+    assert service.import_batch(batch_id)["success"] == 1
+    service.import_batch(batch_id)
+    assert fake.downloads == fake.batch_counter == 1
+    with service.database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM api_usage").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM photo_analysis").fetchone()[0] == 1
 
 
 def test_restart_reconciliation_moves_each_external_phase_to_a_safe_exit(app, tmp_path):
@@ -1767,19 +1841,15 @@ def test_restart_reconciliation_moves_each_external_phase_to_a_safe_exit(app, tm
         elif phase in {"submitting", "validating"}:
             assert current["status"] == "submission_unknown"
         else:
-            # This fixture already has a persisted input File.  A stale
-            # preparing marker must therefore enter cleanup, never pretend
-            # that the remote side effect did not happen.
-            assert current["status"] == "cleanup_pending"
-            service.import_batch(batch_id, cleanup_only=True)
-            assert dict(repository.get(batch_id))["status"] == "failed"
-            with app.extensions["inktime_database"].session() as connection:
-                assert (
-                    connection.execute(
-                        "SELECT status FROM job_items WHERE job_id=?", (current["job_id"],)
-                    ).fetchone()[0]
-                    == "failed"
-                )
+            # Stale preparation with a remote side effect is held for
+            # reconciliation. Neither release the reservation nor delete.
+            assert current["status"] == "preparing"
+            assert current["input_file_id"]
+            assert current["last_error_code"] == "BATCH-RECOVERY-PREPARING-CLEANUP"
+            with pytest.raises(BatchLifecycleError) as held:
+                service.retry_cleanup(batch_id)
+            assert held.value.code == "BATCH-CLEANUP-HELD"
+            assert not fake.deleted
 
 
 def test_cancel_without_remote_batch_cleans_input_and_abandon_releases_unknown(app, tmp_path):
@@ -1867,10 +1937,10 @@ def test_cleanup_not_required_rejects_remote_file_id(app, tmp_path):
             remote_status="failed",
             cleanup_status="not_required",
         )
-    result = service.retry_cleanup(batch_id)
-    assert result["status"] == "cleanup_pending"
-    assert result["job_id"]
-    assert dict(repository.get(batch_id))["cleanup_status"] == "pending"
+    with pytest.raises(BatchLifecycleError) as held:
+        service.retry_cleanup(batch_id)
+    assert held.value.code == "BATCH-CLEANUP-HELD"
+    assert dict(repository.get(batch_id))["status"] == "validating"
 
 
 def test_control_plane_fake_batch_100_sample_end_to_end(app, tmp_path):
@@ -2043,7 +2113,7 @@ def test_recovery_binding_and_job_reopen_roll_back_as_one_transaction(app, tmp_p
     batch_id = service.submit(scope="sample", sample_count=100, created_by="tester")["prepared_batch_ids"][0]
     before = dict(repository.get(batch_id))
 
-    def fail_reopen(_job_id, *, connection=None):
+    def fail_reopen(_job_id, *, batch_id, connection=None):
         raise RuntimeError("injected reopen failure")
 
     monkeypatch.setattr(service.jobs, "reopen_batch_job", fail_reopen)
@@ -2121,6 +2191,7 @@ def test_concurrent_cleanup_workers_do_not_duplicate_delete_or_regress_success(a
     ][0]
     item_id = str(repository.items(batch_id)[0]["id"])
     repository.update_item(item_id, status="failed")
+    _archive_cleanup_results(app, batch_id)
     repository.update_batch(
         batch_id,
         status="cleanup_pending",
@@ -2206,6 +2277,7 @@ def test_cleanup_retry_preserves_existing_terminal_semantic(
     ][0]
     item_id = str(repository.items(batch_id)[0]["id"])
     repository.update_item(item_id, status=item_status)
+    _archive_cleanup_results(app, batch_id)
     repository.update_batch(
         batch_id,
         status=initial_status,
@@ -2251,6 +2323,7 @@ def test_cleanup_final_action_survives_partial_delete_retry_and_atomically_final
     batch_id = service.submit(scope="manual_selection", photo_ids=[photo_id], created_by="tester")[
         "batch_ids"
     ][0]
+    _archive_cleanup_results(app, batch_id)
     if intent == "cancel":
         repository.update_batch(batch_id, status="uploaded", remote_batch_id=None)
     else:
@@ -2298,13 +2371,14 @@ def test_upload_unknown_retry_cleanup_requires_operator_and_keeps_reservation(ap
     batch_id = service.submit(scope="manual_selection", photo_ids=[photo_id], created_by="tester")[
         "prepared_batch_ids"
     ][0]
+    before = dict(repository.get(batch_id))
     assert service.retry_cleanup(batch_id) == {"status": "operator_action_required", "batch_id": batch_id}
     assert service.retry_cleanup(batch_id) == {"status": "operator_action_required", "batch_id": batch_id}
     held = dict(repository.get(batch_id))
     assert held["status"] == "upload_unknown"
     assert held["cleanup_status"] == "pending"
     assert held["cleanup_completed_at"] is None
-    assert held["cleanup_error_code"] == "BATCH-CLEANUP-UPLOAD-UNKNOWN"
+    assert held == before
     assert fake.upload_calls == 1
     assert fake.deleted == []
     assert all(item["status"] == "upload_unknown" for item in repository.items(batch_id))
@@ -2414,11 +2488,12 @@ def test_malformed_frozen_plan_refuses_cleanup_when_provider_identity_changes(
         return identity
 
     monkeypatch.setattr(service.provider_service, "identity_snapshot", changed_identity)
-    result = service.import_batch(batch_id)
-    assert result == {"batch_id": batch_id, "cleanup_only": True}
+    with pytest.raises(BatchLifecycleError) as caught:
+        service.import_batch(batch_id)
+    assert caught.value.code == "BATCH-IMPORT-DEFERRED"
     held = dict(repository.get(batch_id))
-    assert held["status"] == "cleanup_pending"
-    assert held["cleanup_error_code"] == "BATCH-CLEANUP-PROVIDER-MISMATCH"
+    assert held["status"] == batch["status"]
+    assert held["last_error_code"] == "BATCH-IMPORT-PLAN-001"
     assert held["input_file_deleted"] == 0
     assert fake.deleted == []
 
@@ -2462,6 +2537,7 @@ def test_frozen_plan_failure_preserves_every_terminal_semantic(
     item = dict(repository.items(batch_id)[0])
     repository.update_item(str(item["id"]), status=item_status)
     completed_at = "2026-08-01T00:00:00+00:00"
+    _archive_cleanup_results(app, batch_id)
     repository.update_batch(
         batch_id,
         status=initial_status,
@@ -2568,6 +2644,7 @@ def test_terminal_frozen_plan_cleanup_converges_missing_or_expired_files(
     ][0]
     item_id = str(repository.items(batch_id)[0]["id"])
     repository.update_item(item_id, status="failed")
+    _archive_cleanup_results(app, batch_id)
     repository.update_batch(
         batch_id,
         status="completed_with_errors",
@@ -2615,6 +2692,7 @@ def test_terminal_frozen_plan_cleanup_is_safe_for_two_schedulers_and_retry_repla
     ][0]
     item = dict(repository.items(batch_id)[0])
     repository.update_item(str(item["id"]), status="failed")
+    _archive_cleanup_results(app, batch_id)
     repository.update_batch(
         batch_id,
         status="failed",
@@ -2684,13 +2762,13 @@ def test_non_terminal_malformed_frozen_plan_retains_fail_closed_behavior(app, tm
     with app.extensions["inktime_database"].session() as connection:
         connection.execute("UPDATE jobs SET analysis_spec_json='{' WHERE id=?", (batch["job_id"],))
 
-    service.import_batch(batch_id)
-    failed = dict(repository.get(batch_id))
-    assert failed["status"] == "failed"
-    assert failed["remote_status"] == "failed"
-    assert failed["cleanup_final_action"] == "fail"
-    assert failed["cleanup_status"] == "completed"
-    assert fake.deleted == ["file-output"]
+    with pytest.raises(BatchLifecycleError) as caught:
+        service.import_batch(batch_id)
+    assert caught.value.code == "BATCH-IMPORT-DEFERRED"
+    held = dict(repository.get(batch_id))
+    assert held["status"] == "uploaded"
+    assert held["output_file_deleted"] == 0
+    assert not fake.deleted
 
 
 def test_terminal_restart_reconciliation_only_records_cleanup_hold(app, tmp_path, monkeypatch):
@@ -3083,7 +3161,7 @@ def test_completed_single_checkpoint_can_still_be_reused_while_batch_owns_bytes(
     assert replayed_id == operation and replayed == response
 
 
-def _seed_candidate_metadata(app, tmp_path, count, *, exif_bytes=0):
+def _seed_candidate_metadata(app, tmp_path, count, *, exif_bytes=0, verified=False):
     """Candidate discovery uses metadata/stat only; no decoder or model call."""
     root = tmp_path / "candidate-library"
     root.mkdir()
@@ -3093,8 +3171,10 @@ def _seed_candidate_metadata(app, tmp_path, count, *, exif_bytes=0):
     records = []
     for index in range(count):
         relative = f"memory-{index:06d}.jpg"
-        (root / relative).write_bytes(b"candidate discovery fixture")
-        records.append((f"candidate-{index:06d}", library, relative, f"{index + 1:064x}",
+        payload = relative.encode() if verified else b"candidate discovery fixture"
+        (root / relative).write_bytes(payload)
+        digest = sha256(payload).hexdigest() if verified else f"{index + 1:064x}"
+        records.append((f"candidate-{index:06d}", library, relative, digest,
                         exif, float(index % 3), now, now))
     with app.extensions["inktime_database"].transaction() as connection:
         connection.executemany(
@@ -3126,12 +3206,31 @@ def test_large_exif_candidate_discovery_has_bounded_memory(app, tmp_path):
     assert peak < 48 * 1024 * 1024
 
 
+def test_batch_cache_does_not_apply_after_unscanned_replacement(app, tmp_path, monkeypatch):
+    _seed_candidate_metadata(app, tmp_path, 1, verified=True)
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+    plan, analysis_fp, model = service._plan()
+    (tmp_path / "candidate-library" / "memory-000000.jpg").write_bytes(b"replacement")
+    monkeypatch.setattr(service.photos, "batch_cache_page", lambda keys, **_kwargs: {
+        key: {"result": valid_result(), "raw_json": json.dumps(valid_result())} for key in keys
+    })
+    candidates, skipped, _ = service._candidate_rows(
+        scope="all_eligible_missing_analysis", analysis_fingerprint=analysis_fp,
+        provider_id="fake-batch", model=model, plan=plan, photo_ids=None, sample_count=100, apply_cached=True,
+    )
+    assert candidates == [] and skipped["cache_hits"] == 0 and skipped["paid_operation_held"] == 1
+    assert fake.create_calls == fake.upload_calls == 0
+    with service.database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM photo_analysis").fetchone()[0] == 0
+
+
 def test_paged_candidate_cache_application_cannot_skip_later_photos(app, tmp_path, monkeypatch):
-    photo_ids = _seed_candidate_metadata(app, tmp_path, 260)
+    photo_ids = _seed_candidate_metadata(app, tmp_path, 260, verified=True)
     service = _wire_fake(app, FakeBatchProvider())
     plan, analysis_fp, model = service._plan()
-    monkeypatch.setattr(service.photos, "get_ai_cache", lambda **_kwargs: {
-        "result": valid_result(), "raw_json": json.dumps(valid_result())
+    monkeypatch.setattr(service.photos, "batch_cache_page", lambda keys, **_kwargs: {
+        key: {"result": valid_result(), "raw_json": json.dumps(valid_result())} for key in keys
     })
     candidates, skipped, _ = service._candidate_rows(
         scope="all_eligible_missing_analysis", analysis_fingerprint=analysis_fp,
@@ -3209,6 +3308,23 @@ def _mark_paid_batch_application_failed(service, batch_id):
     service.batches.update_item(str(item["id"]), status="schema_invalid", error_code="schema_invalid")
     service.batches.update_batch(batch_id, status="completed_with_errors", remote_status="completed")
     return str(item["id"])
+
+
+def test_failed_retry_cannot_change_account(app, tmp_path, monkeypatch):
+    _prepare_photos(app, tmp_path, count=1)
+    fake = FakeBatchProvider()
+    service = _wire_fake(app, fake)
+    first = service.submit(scope="sample", sample_count=1, created_by="tester")["batch_ids"][0]
+    service.poll_due(limit=10)
+    service.import_batch(first)
+    _mark_paid_batch_application_failed(service, first)
+    identity = service.provider_service.identity_snapshot("fake-batch")
+    monkeypatch.setattr(service.provider_service, "identity_snapshot",
+                        lambda _: dict(identity, provider_account_fingerprint="different"))
+    with pytest.raises(BatchLifecycleError) as error:
+        service.retry_failed(first, created_by="tester")
+    assert error.value.code == "BATCH-RETRY-IDENTITY"
+    assert fake.batch_counter == 1
 
 
 def test_explicit_failed_item_retries_keep_a_persistent_exact_ancestor_chain(app, tmp_path):
@@ -3386,7 +3502,7 @@ def test_batch_estimate_counts_byte_bound_and_reports_sampling_limits(app):
     from unittest.mock import patch
     with patch.object(service, "_batch_limits", return_value=(500, 700000)):
         estimate = service._estimate_candidates(
-            candidates=[{}] * 5, skipped={"cache_hits": 0, "sha_duplicates": 0, "never_upload_excluded": 0},
+            candidates=[{}] * 5, skipped={"cache_hits": 0, "sha_duplicates": 0, "never_upload_excluded": 0, "confirmed_screenshot_excluded": 0},
             scope="sample", sample_seed="seed", model="model", analysis_fingerprint="fp", provider_id="missing")
     assert estimate["estimated_jsonl_bytes"] == 1750000
     assert estimate["estimated_shard_count"] == 3

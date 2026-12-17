@@ -541,17 +541,22 @@ class ScheduledTaskRepository:
             elif not (self._matches(day, date.day) and self._matches(month, date.month)
                       and self._matches(weekday, dow)):
                 continue
+            zone = after.tzinfo
             for h in hours:
                 for m in minutes:
                     local = date.replace(hour=h, minute=m)
+                    # Never replay a wall minute already reached. For a future
+                    # wall minute in a repeated hour, the first occurrence may
+                    # already be past, so consider both absolute instants.
                     if local <= wall:
                         continue
-                    if after.tzinfo is None:
+                    if zone is None:
                         return local
-                    candidate = local.replace(tzinfo=after.tzinfo, fold=0)
-                    instant = candidate.astimezone(timezone.utc)
-                    if instant <= after.astimezone(timezone.utc):
-                        continue
-                    if instant.astimezone(after.tzinfo).replace(tzinfo=None) == local:
-                        return candidate
+                    for fold in (0, 1):
+                        instant = local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                        if instant <= after.astimezone(timezone.utc):
+                            continue
+                        candidate = instant.astimezone(zone)
+                        if candidate.replace(tzinfo=None) == local:
+                            return candidate
         raise ValueError("Cron 在完整曆法週期內沒有可執行時間")
