@@ -9,7 +9,7 @@ InkTime 只在電子紙短文案渲染時載入目前選取的字型，不會把
 | `Iansui-Regular.ttf` | 手寫風格 | Iansui v1.020 | [ButTaiwan/iansui](https://github.com/ButTaiwan/iansui/tree/v1.020) | SIL Open Font License 1.1；見 `Iansui-OFL.txt` |
 | `LXGWWenKaiTC-Regular.ttf` | 文青風格 | LXGW WenKai TC v1.522 | [lxgw/LxgwWenKaiTC](https://github.com/lxgw/LxgwWenKaiTC/tree/v1.522) | SIL Open Font License 1.1；見 `LXGWWenKaiTC-OFL.txt` |
 
-[Iansui v1.020 發行頁](https://github.com/ButTaiwan/iansui/releases/tag/v1.020) 的標籤是來源版本。審查記錄中此檔案的 name ID 5 為 1.012。兩項分開顯示，載入時使用固定檔案摘要，發行檔對應關係待統一核對。
+[Iansui v1.020 發行頁](https://github.com/ButTaiwan/iansui/releases/tag/v1.020) 的標籤是來源版本。[發行壓縮檔](https://github.com/ButTaiwan/iansui/releases/download/v1.020/iansui.zip) 的 SHA-256 為 `28d58aef9b7a21c137945a4fd14138d6284a8573c0c1b123f6e5b708423348a6`。其中 Iansui-Regular.ttf 與本目錄檔案的 SHA-256 相同。字型內嵌 name ID 5 為 1.012，與發行標籤分開記錄。
 
 固定檔案 SHA-256：
 
