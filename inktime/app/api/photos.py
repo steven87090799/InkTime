@@ -676,6 +676,9 @@ def photo_detail(photo_id: str):
     history_page = request.args.get("history_page", 1, type=int)
     if history_page is None or not 1 <= history_page <= 100_000:
         abort(400, description="IMG-004 歷史頁碼不合法")
+    event_page = request.args.get("event_page", type=int) if "event_page" in request.args else 1
+    if event_page is None or not 1 <= event_page <= 100_000:
+        abort(400, description="IMG-004 處理歷史頁碼不合法")
     history_offset = (history_page - 1) * 100
     photo = _repository().get_with_path(photo_id)
     if photo is None:
@@ -736,8 +739,12 @@ def photo_detail(photo_id: str):
             "SELECT * FROM job_errors WHERE photo_id=? ORDER BY last_seen_at DESC,id DESC LIMIT 101 OFFSET ?",
             (photo_id, history_offset),
         ).fetchall()
+        event_total = connection.execute(
+            "SELECT COUNT(*) FROM photo_events WHERE photo_id=?", (photo_id,)
+        ).fetchone()[0]
         events = connection.execute(
-            "SELECT * FROM photo_events WHERE photo_id=? ORDER BY created_at DESC,id DESC LIMIT 100", (photo_id,)
+            "SELECT * FROM photo_events WHERE photo_id=? ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET ?",
+            (photo_id, (event_page - 1) * 100),
         ).fetchall()
     analysis_rows = []
     if preferred_analysis is not None:
@@ -867,6 +874,8 @@ def photo_detail(photo_id: str):
         history_page=history_page,
         history_has_more=len(usage) > 100 or len(errors) > 100,
         events=events,
+        event_page=event_page,
+        event_total=event_total,
         allowed_types=sorted(ALLOWED_TYPES),
         location_name=location_name,
         photo_place=photo_place,
