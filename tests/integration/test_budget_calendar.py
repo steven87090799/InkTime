@@ -71,8 +71,8 @@ def test_failed_paid_usage_counts_toward_job_budget_before_completion(app):
         budget.assert_request_allowed(job_id, None)
     with database.session() as connection:
         item_id = connection.execute("SELECT id FROM job_items WHERE job_id=?", (job_id,)).fetchone()[0]
-        connection.execute("UPDATE job_items SET status='running' WHERE id=?", (item_id,))
-    repository.complete_item(job_id, item_id, {"stage": "completed"}, actual_cost=0.12)
+        connection.execute("UPDATE job_items SET status='running',worker_id='budget-fixture' WHERE id=?", (item_id,))
+    repository.complete_item(job_id, item_id, {"stage": "completed"}, actual_cost=0.12, worker_id="budget-fixture")
     assert repository.get(job_id)["spent"] == pytest.approx(0.12)
 
 

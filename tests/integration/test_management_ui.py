@@ -370,12 +370,12 @@ def test_scan_detail_distinguishes_files_from_single_worker_item(client, app):
     repository = app.extensions["inktime_job_repository"]
     job_id = repository.create_maintenance(kind="scan", name="掃描檔案統計", settings={}, created_by=administrator_id)
     with app.extensions["inktime_database"].transaction() as connection:
-        connection.execute("UPDATE job_items SET status='running' WHERE job_id=?", (job_id,))
+        connection.execute("UPDATE job_items SET status='running',worker_id='ui-fixture' WHERE job_id=?", (job_id,))
     item_id = str(repository.list_items(job_id)[0]["id"])
     assert repository.complete_item(job_id, item_id, {
         "scan_id": "scan-fixture", "processed": 205, "new": 205, "skipped": 2,
         "failed": 1, "excluded_videos": 1, "unsupported_raw": 0, "unsupported_images": 0,
-    })
+    }, worker_id="ui-fixture")
     page = client.get(f"/jobs/{job_id}")
     assert page.status_code == 200
     body = page.get_data(as_text=True)

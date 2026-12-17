@@ -218,9 +218,7 @@ GxEPD2_7C<
 static constexpr uint8_t kQueueAckBatchMaxEvents = 8U;
 static constexpr size_t kQueueAckBatchMaxBodyBytes = 12U * 1024U;
 
-// Transport defaults are centralized in device_http_transport.h: PhotoPainter
-// accepts only literal RFC1918 HTTP targets, while other profiles stay
-// HTTPS-only unless an explicit build override is supplied.
+// All boards default to HTTPS. A trusted LAN build can opt into private IPv4 HTTP.
 
 // =======================
 //  配置存储 / WiFi / WebServer
@@ -6727,12 +6725,13 @@ void reportDeviceStatus(Config &cfg, bool displayUpdated) {
   payload["warning_message"] = lastDeviceWarningMessage;
 #if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
   payload["transport_profile"] = "trusted-lan-http";
-  payload["transport_security_state"] = "degraded";
-  payload["transport_warning"] = "no_tls";
 #else
   payload["transport_profile"] = "https-only";
-  payload["transport_security_state"] = "secure-required";
 #endif
+  const bool usingTls = base.startsWith("https://");
+  payload["transport_scheme"] = usingTls ? "https" : "http";
+  payload["transport_security_state"] = usingTls ? "secure" : "degraded";
+  if (!usingTls) payload["transport_warning"] = "no_tls";
 #if INKTIME_PHOTOPAINTER_ENABLED
   payload["flash_bytes"] = ESP.getFlashChipSize();
   payload["psram_bytes"] = ESP.getPsramSize();
@@ -7360,7 +7359,7 @@ void setup() {
   DBG_PRINTLN();
   DBG_PRINTLN("===== ESP32-S3 InkTime Daily Photo boot =====");
 #if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
-  DBG_PRINTLN("[SECURITY] trusted-LAN HTTP build：僅限可信任 LAN／IoT VLAN，沒有 TLS");
+  DBG_PRINTLN("[SECURITY] trusted-LAN HTTP allowed on private IPs; HTTPS remains available");
 #endif
 #endif
 

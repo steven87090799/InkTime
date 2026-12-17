@@ -229,6 +229,11 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Linux/amd64. On each scanner upgrade refresh tag and platform digest
+      # together from Docker Hub, including the conversion step.
+      SYFT_IMAGE: anchore/syft:v1.18.1@sha256:d7bc74b2c01ad058d80f65b46fd4012277153cf70926e82163c7fd44c87dded6
+      TRIVY_IMAGE: aquasec/trivy:0.60.0@sha256:fea0d6b47bdf422f7b6ffea05db2f34e4eb2be5eca20c9fd461db9c1abd49cc7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node 24)
         with: {fetch-depth: 0}
@@ -245,7 +250,7 @@ jobs:
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "${PWD}/artifacts:/artifacts" \
-            anchore/syft:v1.18.1 inktime:ci \
+            "$SYFT_IMAGE" inktime:ci \
             -o "cyclonedx-json=/artifacts/inktime-sbom-${GITHUB_SHA}.json"
       - name: Validate machine-readable Trivy exception expirations
         run: python scripts/ci/validate_trivy_exceptions.py
@@ -263,7 +268,7 @@ jobs:
             -v "${PWD}/artifacts:/artifacts" \
             -v "${PWD}/.cache/trivy:/root/.cache/trivy" \
             -v "${PWD}/.trivyignore:/trivyignore:ro" \
-            aquasec/trivy:0.60.0 image \
+            "$TRIVY_IMAGE" image \
             --db-repository ghcr.io/aquasecurity/trivy-db:2,public.ecr.aws/aquasecurity/trivy-db:2 \
             --format json \
             --output "/artifacts/inktime-trivy-raw-${GITHUB_SHA}.json" \
@@ -295,7 +300,7 @@ jobs:
               -v "${PWD}/artifacts:/artifacts" \
               -v "${PWD}/.cache/trivy:/root/.cache/trivy" \
               -v "${PWD}/.trivyignore:/trivyignore:ro" \
-              aquasec/trivy:0.60.0 image \
+              "$TRIVY_IMAGE" image \
               --skip-db-update --skip-java-db-update \
               --format json --list-all-pkgs --show-suppressed \
               --output "/artifacts/inktime-trivy-${GITHUB_SHA}.json" \
@@ -314,7 +319,7 @@ jobs:
           # second time just to create the human-readable artifact.
           docker run --rm \
             -v "${PWD}/artifacts:/artifacts" \
-            aquasec/trivy:0.60.0 convert \
+            "$TRIVY_IMAGE" convert \
             --format table \
             --output "/artifacts/inktime-trivy-${GITHUB_SHA}.txt" \
             "/artifacts/inktime-trivy-${GITHUB_SHA}.json"

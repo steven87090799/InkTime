@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import calendar
 import json
 from pathlib import Path
 from typing import Any
@@ -262,7 +263,7 @@ class LocalSelectionPolicy:
     @staticmethod
     def _effective_month_day(target: date, target_month_day: str | None) -> tuple[str, str | None]:
         requested = str(target_month_day or target.strftime("%m-%d"))
-        if requested == "02-29" and target.year % 4 != 0:
+        if requested == "02-29" and not calendar.isleap(target.year):
             return "02-28", "non_leap_year_fallback"
         return requested, None
 

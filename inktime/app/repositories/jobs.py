@@ -1281,28 +1281,29 @@ class JobRepository:
         item_id: str,
         result: dict,
         actual_cost: float = 0,
-        worker_id: str | None = None,
+        *,
+        worker_id: str,
     ) -> bool:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         now = utc_now()
         with self.database.session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 status = connection.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
-                ownership = " AND worker_id=?" if worker_id is not None else ""
-                ownership_params = (worker_id,) if worker_id is not None else ()
                 if status is None or status["status"] == "cancelled":
                     cursor = connection.execute(
-                        f"UPDATE job_items SET status='cancelled', completed_at=?, lease_until=NULL, worker_id=NULL "
-                        f"WHERE id=? AND job_id=? AND status='running'{ownership}",  # noqa: S608
-                        (now, item_id, job_id, *ownership_params),
+                        "UPDATE job_items SET status='cancelled', completed_at=?, lease_until=NULL, worker_id=NULL "
+                        "WHERE id=? AND job_id=? AND status='running' AND worker_id=?",  # noqa: S608
+                        (now, item_id, job_id, worker_id),
                     )
                 else:
                     stage = str(result.get("stage") or "completed")[:64]
                     cursor = connection.execute(
-                        f"""
+                        """
                         UPDATE job_items SET status='completed', completed_at=?, result_json=?,
                                              lease_until=NULL, worker_id=NULL, estimated_cost=?, stage=?, error_code=?
-                        WHERE id=? AND job_id=? AND status='running'{ownership}
+                        WHERE id=? AND job_id=? AND status='running' AND worker_id=?
                         """,  # noqa: S608
                         (
                             now,
@@ -1317,7 +1318,7 @@ class JobRepository:
                             ),
                             item_id,
                             job_id,
-                            *ownership_params,
+                            worker_id,
                         ),
                     )
                     if cursor.rowcount:
@@ -1337,22 +1338,23 @@ class JobRepository:
         item_id: str,
         result: dict,
         actual_cost: float = 0,
-        worker_id: str | None = None,
+        *,
+        worker_id: str,
     ) -> bool:
         """Timeout 後底層 Thread 才結束：只記錄一次診斷，不可轉成正式成功。"""
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         now = utc_now()
         with self.database.transaction() as connection:
-            ownership = " AND worker_id=?" if worker_id is not None else ""
-            ownership_params = (worker_id,) if worker_id is not None else ()
             cursor = connection.execute(
-                f"""
+                """
                 UPDATE job_items
                 SET status='failed',completed_at=?,result_json=?,error_code='JOB-004',
                     lease_until=NULL,worker_id=NULL,completion_state='timed_out_completed',dead_lettered_at=?
                 WHERE id=? AND job_id=? AND status='running'
-                {ownership}
+                AND worker_id=?
                 """,  # noqa: S608
-                (now, json.dumps(result, ensure_ascii=False), now, item_id, job_id, *ownership_params),
+                (now, json.dumps(result, ensure_ascii=False), now, item_id, job_id, worker_id),
             )
             if cursor.rowcount:
                 connection.execute(
@@ -1372,25 +1374,25 @@ class JobRepository:
         return bool(cursor.rowcount)
 
     def defer_item(
-        self, item_id: str, worker_id: str | None = None, *,
+        self, item_id: str, worker_id: str, *,
         retry_after_seconds: float = 0, defer_pending: bool = False, error_code: str | None = None,
     ) -> bool:
         """歸還未送出項目；Provider 等待期間不再領取同工作的其他照片。"""
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         available_at = (datetime.now(timezone.utc) + timedelta(seconds=retry_after_seconds)).isoformat()
         with self.database.transaction(operation="defer_job_item") as connection:
-            ownership = " AND worker_id=?" if worker_id is not None else ""
-            ownership_params = (worker_id,) if worker_id is not None else ()
             cursor = connection.execute(
-                f"""
+                """
                 UPDATE job_items
                 SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=job_items.job_id AND status='cancelled')
                                 THEN 'cancelled' ELSE 'pending' END,
                     completed_at=(SELECT completed_at FROM jobs WHERE id=job_items.job_id AND status='cancelled'),
                     worker_id=NULL,lease_until=NULL,available_at=?,attempts=MAX(0,attempts-1),
                     error_code=COALESCE(?,error_code)
-                WHERE id=? AND status='running'{ownership}
+                WHERE id=? AND status='running' AND worker_id=?
                 """,  # noqa: S608
-                (available_at, error_code, item_id, *ownership_params),
+                (available_at, error_code, item_id, worker_id),
             )
             if cursor.rowcount and defer_pending:
                 connection.execute(
@@ -1409,8 +1411,10 @@ class JobRepository:
         *,
         max_attempts: int = 3,
         retry_interval_seconds: int | None = None,
-        worker_id: str | None = None,
+        worker_id: str,
     ) -> bool:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         with self.database.session() as connection:
@@ -1418,8 +1422,8 @@ class JobRepository:
             try:
                 item = connection.execute(
                     "SELECT attempts, photo_id FROM job_items WHERE id=? AND job_id=? AND status='running'"
-                    + (" AND worker_id=?" if worker_id is not None else ""),
-                    (item_id, job_id, *((worker_id,) if worker_id is not None else ())),
+                    " AND worker_id=?",
+                    (item_id, job_id, worker_id),
                 ).fetchone()
                 if item is None:
                     connection.execute("COMMIT")

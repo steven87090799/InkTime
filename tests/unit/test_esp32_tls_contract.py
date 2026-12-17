@@ -20,8 +20,9 @@ def test_device_ca_contract_is_bounded_and_shared_with_portal():
     assert "ca.length() > inktime::kMaxDeviceCaPemBytes" in transport
     assert "mbedtls_x509_crt_parse" in transport
     assert "DEVICE-TLS-CA-INVALID" in transport
-    assert "DEVICE_PROFILE == DEVICE_PROFILE_WAVESHARE_PHOTOPAINTER" in header
-    assert "#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 1" in header
+    assert "#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 1" not in header
+    assert 'usingTls = base.startsWith("https://")' in firmware
+    assert 'if (!usingTls) payload["transport_warning"]' in firmware
     assert "#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 0" in header
     assert "maxlength='\");" in firmware
     assert "String(inktime::kMaxDeviceCaPemBytes)" in firmware

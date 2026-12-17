@@ -7,15 +7,13 @@
 
 #include "hardware_profile.h"
 
-// PhotoPainter is designed for direct use with an InkTime host on a trusted
-// home LAN.  Other board profiles retain the HTTPS-only default.  Every HTTP
-// request still passes the strict RFC1918 literal-IP check in the transport.
+// HTTPS by default for all boards. Opt in at build time for a trusted LAN.
+// The transport still restricts cleartext targets to RFC1918 literal IPs.
 #ifndef INKTIME_ALLOW_INSECURE_DEVICE_HTTP
-#if DEVICE_PROFILE == DEVICE_PROFILE_WAVESHARE_PHOTOPAINTER
-#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 1
-#else
 #define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 0
 #endif
+#if INKTIME_ALLOW_INSECURE_DEVICE_HTTP != 0 && INKTIME_ALLOW_INSECURE_DEVICE_HTTP != 1
+#error "INKTIME_ALLOW_INSECURE_DEVICE_HTTP must be 0 or 1"
 #endif
 
 namespace inktime {

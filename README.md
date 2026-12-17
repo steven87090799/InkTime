@@ -83,7 +83,7 @@ Provider 連線／合成圖片診斷有自己的操作入口，圖片測試、�
 - 繁體中文管理介面、動態 Log 層級、節流進度、錯誤中心、程序／cgroup／SQLite／Worker 診斷與已遮蔽診斷包。
 - Intel N100 低資源預設：單 Web worker、圖片特徵最大 512px 樣本、有界 Future、15 秒閒置輪詢與容器 CPU／RAM／PID 上限。
 
-正式部署採 loopback bind、Secure cookie、HTTPS public URL 與禁止 insecure HTTP；本機開發請明確使用 [`docker-compose.dev.yml`](docker-compose.dev.yml)。PhotoPainter 可用嚴格 RFC1918 IP 直連家用 InkTime，HTTPS 仍要求 trust anchor；8 位隨機數字配網密碼只顯示在 portal／裝置畫面。本次未重跑實體板、正式 NAS 或真實 OpenRouter／OpenAI API 驗證；既有局部實板結果保留於[Rev2.0 交接](docs/devices/PHOTOPAINTER_REV2_TG28_HARDWARE_HANDOFF_ZH_TW.md)，交接詳見 [歷史 Production readiness handoff](docs/archive/reports/PRODUCTION_READINESS_SECURITY_HANDOFF_ZH_TW.md)。
+正式部署採 loopback bind、Secure cookie、HTTPS public URL 與禁止 insecure HTTP；本機開發請明確使用 [`docker-compose.dev.yml`](docker-compose.dev.yml)。PhotoPainter 預設 HTTPS，明確啟用 LAN build 後可用嚴格 RFC1918 IP 直連家用 InkTime，HTTPS 仍要求 trust anchor；8 位隨機數字配網密碼只顯示在 portal／裝置畫面。本次未重跑實體板、正式 NAS 或真實 OpenRouter／OpenAI API 驗證；既有局部實板結果保留於[Rev2.0 交接](docs/devices/PHOTOPAINTER_REV2_TG28_HARDWARE_HANDOFF_ZH_TW.md)，交接詳見 [歷史 Production readiness handoff](docs/archive/reports/PRODUCTION_READINESS_SECURITY_HANDOFF_ZH_TW.md)。
 
 ## 架構
 

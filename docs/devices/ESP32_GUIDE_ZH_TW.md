@@ -95,7 +95,7 @@ arduino-cli compile \
   --build-property "compiler.cpp.extra_flags=-DINKTIME_PANEL_GDEP073E01=1" \
   esp32/ink-display-7C-photo
 
-# 其他 ESP32 profile 的可信任 LAN build；PhotoPainter 已預設啟用嚴格 RFC1918 HTTP
+# 包含 PhotoPainter 的可信任 LAN build，未指定時只允許 HTTPS
 arduino-cli compile \
   --fqbn 'esp32:esp32:esp32s3:FlashSize=4M' \
   --build-property 'upload.maximum_size=1441792' \
@@ -190,7 +190,7 @@ Web 裝置頁會顯示最後狀態、下載成功／失敗、韌體、訊號、H
 
 ## 10. 公網安全邊界
 
-PhotoPainter 可用 literal RFC1918 IP 的 HTTP 連接家用 Mac／NAS；公開 IP 與 hostname HTTP
+PhotoPainter 明確啟用 LAN build 後可用 literal RFC1918 IP 的 HTTP 連接家用 Mac／NAS；公開 IP 與 hostname HTTP
 會拒絕。HTTPS 可使用 compile-time CA，或在 Portal「進階設定」貼入 Root CA。跨網路請用
 有可驗證 CA 的 HTTPS、VPN／IoT VLAN；不要使用 `setInsecure()`，也不要重新啟用 URL key
 舊 API。

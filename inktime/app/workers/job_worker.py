@@ -318,7 +318,7 @@ class BoundedJobWorker:
                             if self.result_callback:
                                 self.result_callback(result)
                             self.repository.complete_item(
-                                job_id, str(completed_id), dict(result), float(cost), self.worker_id
+                                job_id, str(completed_id), dict(result), float(cost), worker_id=self.worker_id
                             )
                         else:
                             self._record_failure(job_id, item_id, JobChildError(str(message[1])))
@@ -407,12 +407,12 @@ class BoundedJobWorker:
                 self._provider_rejection_streak = 0
                 if future in timed_out:
                     self.repository.record_late_completion(
-                        job_id, completed_id, result, cost, self.worker_id
+                        job_id, completed_id, result, cost, worker_id=self.worker_id
                     )
                 else:
                     if self.result_callback:
                         self.result_callback(result)
-                    self.repository.complete_item(job_id, completed_id, result, cost, self.worker_id)
+                    self.repository.complete_item(job_id, completed_id, result, cost, worker_id=self.worker_id)
             self._record_processed()
 
         try:
