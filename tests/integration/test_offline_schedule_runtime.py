@@ -558,6 +558,9 @@ def test_offline_slot_replacement_rejects_historical_release_and_preserves_state
     )
     assert response.status_code == 409
 
+    # A damaged optional snapshot must not block a valid replacement.
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE device_offline_schedules SET snapshot_json='{' WHERE id=?", (schedule_id,))
     replaced = repository.replace_slot(
         device_id=device_id,
         schedule_id=schedule_id,

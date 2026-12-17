@@ -1503,7 +1503,7 @@ class OfflineScheduleRepository:
                 )
                 release_rows = connection.execute(
                     """
-                    SELECT release_id FROM device_offline_schedule_slots
+                    SELECT slot_index,release_id FROM device_offline_schedule_slots
                     WHERE schedule_id=? ORDER BY slot_index
                     """,
                     (schedule_id,),
@@ -1518,6 +1518,10 @@ class OfflineScheduleRepository:
                         schedule["minimum_schedule_gap_minutes"] or MINIMUM_SCHEDULE_GAP_MINUTES
                     ),
                 )
+                if len(release_rows) != len(configured_times) or any(
+                    row["slot_index"] != index or not row["release_id"] for index, row in enumerate(release_rows)
+                ):
+                    raise ValueError("QUEUE-005 離線排程時段不完整，拒絕替換")
                 playlist_version = self.playlist_version(
                     device_id=device_id,
                     target_date=str(schedule["target_date"]),
@@ -1525,11 +1529,13 @@ class OfflineScheduleRepository:
                     schedule_times=configured_times,
                     release_ids=[str(row["release_id"]) for row in release_rows],
                 )
-                snapshot = json.loads(str(schedule["snapshot_json"] or "{}"))
-                if not isinstance(snapshot, dict):
-                    snapshot = {}
+                # As on replay, rebuild from the validated slot rows even if the snapshot was damaged.
+                snapshot = self._snapshot_dict(schedule["snapshot_json"])
                 snapshot["playlist_version"] = playlist_version
-                snapshot["playlist_revision"] = int(snapshot.get("playlist_revision") or 0) + 1
+                revision = snapshot.get("playlist_revision", 0)
+                if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+                    revision = 0
+                snapshot["playlist_revision"] = revision + 1
                 connection.execute(
                     """
                     UPDATE device_offline_schedules SET snapshot_json=?,updated_at=? WHERE id=?
