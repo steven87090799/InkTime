@@ -142,6 +142,7 @@ def main() -> None:
 
     integrity = database.integrity_check()
     failures = [name for name, passed in (
+        ("lease_recovery", len(claimed) == min(8, PHOTO_COUNT) and recovered == len(claimed)),
         ("no_new_after_cancel", no_new_after_cancel),
         ("item_count", item_count == PHOTO_COUNT),
         ("sqlite_integrity", integrity == "ok"),
@@ -163,7 +164,7 @@ def main() -> None:
 | Job Item 建立速度 | {PHOTO_COUNT / job_create_seconds:,.0f} 筆／秒（{PHOTO_COUNT / job_create_seconds * 60:,.0f} 筆／分鐘） |
 | Job Item 數 | {item_count:,} |
 | Worker 單次 claim | {len(claimed)}（有界上限 8） |
-| 重啟租約回收 | {recovery_ms:.2f} ms／{recovered} 筆 |
+| 重啟租約回收 | {recovery_ms:.2f} ms／回收 {recovered} 筆，預期 {len(claimed)} 筆 |
 | 取消後停止 claim | {"通過" if no_new_after_cancel else "失敗"} |
 | 量測期間最大 RSS | {rss_peak / 1024 / 1024:.2f} MiB |
 | 最大 RSS 相對基線增量 | {(rss_peak - rss_before) / 1024 / 1024:.2f} MiB |
