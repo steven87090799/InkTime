@@ -125,6 +125,34 @@ def _signature(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _stream_digest(stream) -> str:
+    # Bypass Pillow's buffered reads on a recheck and leave its offset intact.
+    digest = sha256()
+    offset = 0
+    while chunk := os.pread(stream.fileno(), 1024 * 1024, offset):
+        digest.update(chunk)
+        offset += len(chunk)
+        if offset > MAX_FILE_BYTES:
+            raise ImageSourceError("IMG-FILE-LIMIT", "原始照片檔案超過圖片安全上限", 413)
+    return digest.hexdigest()
+
+
+def _check_source(path, stream, initial, digest):
+    """Accept a ctime-only change only after a stable, byte-identical reread."""
+    current = _signature(validate_source_file(path))
+    if current == initial:
+        return current
+    # chmod or extended attributes can advance ctime without changing pixels.
+    # Inode replacement, size/mtime drift and unverified reads still fail closed.
+    if (digest is not None and current[:4] == initial[:4]
+            and _signature(os.fstat(stream.fileno())) == current
+            and _stream_digest(stream) == digest
+            and _signature(os.fstat(stream.fileno())) == current
+            and _signature(validate_source_file(path)) == current):
+        return current
+    raise ImageSourceError("THUMB-004", "原始照片內容已在圖片建立期間改變", 409)
+
+
 @dataclass(frozen=True)
 class SourceVerification:
     path: Path
@@ -145,17 +173,16 @@ def assert_source_content(path: Path, expected_sha256: str | None) -> SourceVeri
     expected = str(expected_sha256 or "").casefold()
     if len(expected) != 64 or any(character not in "0123456789abcdef" for character in expected):
         return None
-    before = validate_source_file(path)
+    initial = _signature(validate_source_file(path))
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(descriptor, "rb") as stream:
-        if _signature(os.fstat(stream.fileno())) != _signature(before):
+        if _signature(os.fstat(stream.fileno()))[:4] != initial[:4]:
             raise ImageSourceError("THUMB-004", "原始照片內容已變更；請重新掃描", 409)
-        digest = sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != expected or _signature(path.stat()) != _signature(before):
-        raise ImageSourceError("THUMB-004", "原始照片內容與分析紀錄不符；請重新掃描，不會重新送出模型", 409)
-    return SourceVerification(path, expected, _signature(before))
+        digest = _stream_digest(stream)
+        if digest != expected:
+            raise ImageSourceError("THUMB-004", "原始照片內容與分析紀錄不符；請重新掃描，不會重新送出模型", 409)
+        verified = _check_source(path, stream, initial, digest)
+    return SourceVerification(path, expected, verified)
 
 
 @contextmanager
@@ -166,7 +193,7 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
     temporary lock. Never create locks or derivatives in the source library.
     """
     try:
-        before = validate_source_file(path)
+        initial = _signature(validate_source_file(path))
         available = ensure_image_codecs_registered()
         if path.suffix.casefold() in HEIF_EXTENSIONS and not available:
             raise ImageSourceError("IMG-HEIF-UNAVAILABLE", "HEIF 解碼器未安裝或不可用", 503)
@@ -186,24 +213,19 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
         with FcntlLockProvider().exclusive(lock_path, timeout_seconds=30):
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(descriptor, "rb") as stream:
-                if _signature(os.fstat(stream.fileno())) != _signature(before):
+                actual = _signature(os.fstat(stream.fileno()))
+                if actual != initial and (not hash_source or actual[:4] != initial[:4]):
                     raise ImageSourceError("THUMB-004", "原始照片內容已在圖片建立期間改變", 409)
+                # Anchor the digest before parsing any headers. Keep it private
+                # so consumers changing opened.info cannot affect revalidation.
+                digest = _stream_digest(stream) if hash_source else None
                 formats = [fmt for fmt in SUPPORTED_PIL_FORMATS if fmt != "HEIF" or available]
                 with Image.open(stream, formats=formats) as opened:
                     validate_dimensions(*opened.size, max_pixels=max_pixels, max_edge=max_edge)
-                    if hash_source:
-                        # Hash the same read-only descriptor as metadata/decode,
-                        # not a second path open that could race a replacement.
-                        position = stream.tell()
-                        stream.seek(0)
-                        digest = sha256()
-                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                            digest.update(chunk)
-                        stream.seek(position)
-                        opened.info["inktime_source_sha256"] = digest.hexdigest()
+                    if digest is not None:
+                        opened.info["inktime_source_sha256"] = digest
                     yield opened
-                if _signature(path.stat()) != _signature(before):
-                    raise ImageSourceError("THUMB-004", "原始照片內容已在圖片建立期間改變", 409)
+                _check_source(path, stream, initial, digest)
     except ImageSourceError:
         raise
     except FileNotFoundError as exc:

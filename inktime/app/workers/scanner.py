@@ -188,8 +188,13 @@ class PhotoScanner:
         return metadata, local
 
     def _analyze(self, entry: DiskPhoto, *, metadata: bool, local: bool):
-        # Reject bombs from metadata before the full feature pipeline decodes
-        # pixels.  MemoryError/RecursionError remain fatal by design.
+        # The built-in preprocessor checks header limits before decoding on
+        # the same descriptor it hashes. Keep the preflight for custom overrides.
+        if type(self.preprocessor) is PhotoPreprocessor:
+            return self.preprocessor.analyze(
+                entry.path, include_metadata=metadata, include_local_features=local,
+                max_pixels=self.max_pixels, max_edge=self.max_edge_px,
+            )
         if isinstance(self.preprocessor, PhotoPreprocessor):
             with safe_image_open(entry.path, max_pixels=self.max_pixels, max_edge=self.max_edge_px):
                 pass

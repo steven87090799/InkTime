@@ -275,6 +275,87 @@ def test_source_decode_slot_is_shared_by_spawned_processes(tmp_path, monkeypatch
             channel.close()
 
 
+@pytest.mark.parametrize("change", ["ctime", "rewrite", "replace", "unstable"])
+def test_decode_rechecks_ctime_against_the_original_bytes(tmp_path, monkeypatch, change):
+    source = tmp_path / "source.jpg"
+    expected = make_image(source)
+    before = source.stat()
+    original = formats._signature
+    real_digest = formats._stream_digest
+    reads = []
+    clock = [1]
+
+    def signature(info):
+        # Deterministic ctime ticks, independent of filesystem timestamp precision.
+        return (*original(info)[:4], clock[0])
+
+    def digest(stream):
+        reads.append(stream.fileno())
+        result = real_digest(stream)
+        if len(reads) == 2 and change == "unstable":
+            clock[0] += 1
+        return result
+
+    monkeypatch.setattr(formats, "_signature", signature)
+    monkeypatch.setattr(formats, "_stream_digest", digest)
+
+    def decode():
+        with formats.safe_image_open(source, hash_source=True) as image:
+            assert image.info["inktime_source_sha256"] == expected
+            image.load()
+            if change == "replace":
+                replacement = tmp_path / "replacement.jpg"
+                replacement.write_bytes(source.read_bytes())
+                replacement.replace(source)
+            elif change == "rewrite":
+                data = bytearray(source.read_bytes())
+                data[-3] ^= 1
+                source.write_bytes(data)
+                image.info["inktime_source_sha256"] = sha256(data).hexdigest()
+            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            clock[0] += 1
+
+    if change == "ctime":
+        decode()
+    else:
+        with pytest.raises(formats.ImageSourceError, match="THUMB-004"):
+            decode()
+    assert len(reads) == (1 if change == "replace" else 2)
+    assert len(set(reads)) == 1
+
+
+def test_scan_checks_dimensions_and_hashes_on_one_verified_open(tmp_path, monkeypatch):
+    from inktime.app.workers.scanner import DiskPhoto, PhotoScanner
+
+    source = tmp_path / "scan.jpg"
+    expected = make_image(source)
+    entry = DiskPhoto(source, source.name, source.stat().st_size, source.stat().st_mtime)
+    scanner = PhotoScanner(None, PhotoPreprocessor(), None)
+    scanner.max_edge_px, scanner.max_pixels = 100, 100_000
+    with pytest.raises(formats.ImageSourceError, match="THUMB-005"):
+        scanner._analyze(entry, metadata=True, local=False)
+    scanner.max_edge_px = 200
+    real_digest = formats._stream_digest
+    real_signature = formats._signature
+    reads = []
+
+    def count(stream):
+        reads.append(stream.fileno())
+        return real_digest(stream)
+
+    def signature(info):
+        return (*real_signature(info)[:4], int(bool(reads)))
+
+    monkeypatch.setattr(formats, "_signature", signature)
+    monkeypatch.setattr(formats, "_stream_digest", count)
+    assert scanner._analyze(entry, metadata=True, local=False).sha256 == expected
+    assert len(reads) == 2
+    reads.clear()
+    verification = formats.assert_source_content(source, expected)
+    assert verification.matches(source, expected)
+    assert len(reads) == 2
+
+
 def test_source_change_permission_and_symlink_are_safe(tmp_path, monkeypatch):
     source = tmp_path / "source.jpg"
     make_image(source)

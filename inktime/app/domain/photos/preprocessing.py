@@ -14,7 +14,7 @@ from inktime.app.domain.rendering.composition import (
 from inktime.app.domain.rendering.composition import evaluate_e6_suitability
 from inktime.app.domain.photos.dates import materialized_capture_fields, parse_photo_datetime
 
-from inktime.app.domain.photos.formats import bounded_rgb, safe_image_open
+from inktime.app.domain.photos.formats import MAX_SOURCE_EDGE, MAX_SOURCE_PIXELS, bounded_rgb, safe_image_open
 
 
 _DCT_COS = tuple(
@@ -168,13 +168,15 @@ class PhotoPreprocessor:
         *,
         include_metadata: bool = True,
         include_local_features: bool = True,
+        max_pixels: int = MAX_SOURCE_PIXELS,
+        max_edge: int = MAX_SOURCE_EDGE,
     ) -> LocalPhotoFeatures:
         """一次讀檔，可依掃描模式只做 Metadata 或本地影像特徵。
 
         SHA-256、格式與尺寸永遠取得，因為它們是搬移／重複辨識與內容變更
         失效判斷的最低安全資料。
         """
-        with safe_image_open(path, hash_source=True) as opened:
+        with safe_image_open(path, hash_source=True, max_pixels=max_pixels, max_edge=max_edge) as opened:
             content_hash = str(opened.info["inktime_source_sha256"])
             original_format = opened.format or path.suffix.lstrip(".").upper()
             original_width, original_height = opened.size
