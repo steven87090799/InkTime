@@ -34,6 +34,9 @@ class ProviderRepository:
     def list(self, *, routing_only: bool = False):
         with self.database.session() as connection:
             rows = connection.execute("SELECT * FROM providers ORDER BY priority,name").fetchall()
+        configured = self.secrets.configured_keys(
+            row["api_key_secret"] for row in rows if row["api_key_secret"]
+        ) if routing_only else set()
         values = []
         for row in rows:
             item = dict(row)
@@ -44,11 +47,11 @@ class ProviderRepository:
                 str(item.get("stored_kind") or "").casefold() == "openai_compatible"
                 and is_openrouter_base_url(str(item.get("base_url") or ""))
             )
-            secret = self.secrets.get(row["api_key_secret"]) if row["api_key_secret"] else None
-            item["api_key_configured"] = bool(secret)
             if routing_only:
-                item.pop("api_key_secret", None)
+                item["api_key_configured"] = item.pop("api_key_secret", None) in configured
             else:
+                secret = self.secrets.get(row["api_key_secret"]) if row["api_key_secret"] else None
+                item["api_key_configured"] = bool(secret)
                 item["api_key_masked"] = mask_secret(secret or "")
                 item["pricing"] = self.pricing(str(row["id"]))
             values.append(item)

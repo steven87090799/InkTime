@@ -1145,16 +1145,23 @@ class AtomicReleasePublisher:
                 return False
             if release_id in references:
                 return False
-            if not quarantine.exists():
-                return True
-            if not quarantine.is_dir():
-                return False
-            try:
-                shutil.rmtree(quarantine)
-                fsync_directory(self.root)
-            except OSError:
-                return False
+            return self._purge_verified_quarantine(quarantine)
+
+    def _purge_verified_quarantine(self, quarantine: Path) -> bool:
+        """Caller holds the pointer guard continuously from verification."""
+        if (quarantine.parent != self.root or self._gc_quarantine_release_id(quarantine) is None
+                or quarantine.is_symlink()):
+            return False
+        if not quarantine.exists():
             return True
+        if not quarantine.is_dir():
+            return False
+        try:
+            shutil.rmtree(quarantine)
+            fsync_directory(self.root)
+        except OSError:
+            return False
+        return True
 
     def rollback(self, release_id: str) -> None:
         with release_metadata_guard(self.root):

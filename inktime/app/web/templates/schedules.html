@@ -70,8 +70,9 @@ document.querySelectorAll('.schedule-task').forEach(panel=>{
       const data=await window.inktimeDecodeJson(response);
       if(response.status<500)delete this.dataset.operation;
       if(!response.ok)throw new Error(data.message||'建立失敗');
-      const message=data.job_id?'已排入背景工作。':data.reason==='waiting_for_morning_delivery_ack'?
-        '尚未到準備時間或仍待早晨顯示確認。':data.status==='waiting'?'等待既有分析完成。':'本次沒有需要建立的工作。';
+      const message=data.job_id?'已排入背景工作。':data.reason==='before_preparation_time'?
+        '尚未到早上八點的準備時間。':data.reason==='waiting_for_morning_delivery_ack'?
+        '等待今天早晨的下載校驗或顯示確認。':data.status==='waiting'?'等待既有分析完成。':'本次沒有需要建立的工作。';
       window.inktimeSetStatus(status,message,data.job_id?'success':'info');
       if(data.job_id){const link=document.createElement('a');link.href='/jobs/'+encodeURIComponent(data.job_id);
         link.textContent='查看工作';status.append(link);}

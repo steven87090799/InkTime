@@ -75,7 +75,7 @@ def rendering_page():
     fonts = current_app.extensions["inktime_font_manager"].options(current_font_reference)
     return render_template(
         "rendering.html",
-        releases=current_app.extensions["inktime_release_publisher"].list(),
+        releases=render_service.release_coordinator.release_history(),
         fonts=fonts,
         current_font=next((font for font in fonts if font.active), None),
         profiles=profile_summaries(),

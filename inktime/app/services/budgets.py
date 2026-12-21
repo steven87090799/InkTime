@@ -384,6 +384,9 @@ class BudgetService:
     def assert_request_allowed(self, job_id: str | None, photo_id: str | None) -> None:
         self.assert_restore_reconciled()
         usage = self.snapshot(job_id, photo_id)
+        self.assert_snapshot_allowed(job_id, usage)
+
+    def assert_snapshot_allowed(self, job_id: str | None, usage: dict) -> None:
         dedicated = self._dedicated_lane(job_id)
         checks = (
             (

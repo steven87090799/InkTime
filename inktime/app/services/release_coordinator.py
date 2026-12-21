@@ -84,6 +84,25 @@ class ReleaseCoordinator:
         self._clear_rollback_intent()
         return True
 
+    def release_history(self) -> list[dict]:
+        manifests = self.publisher.list()
+        with self.database.session() as connection:
+            eligible = {
+                row["id"]: row["render_profile"]
+                for row in connection.execute(
+                    "SELECT id,render_profile FROM releases WHERE status IN ('published','superseded') "
+                    "AND COALESCE(reconciliation_status,'') <> 'payload_pruned'"
+                )
+            }
+        return [
+            {**manifest, "can_rollback": (
+                manifest.get("release_kind", "formal") == "formal"
+                and manifest["release_id"] in eligible
+                and eligible[manifest["release_id"]] == manifest.get("render_profile")
+            )}
+            for manifest in manifests
+        ]
+
     def rollback(self, release_id: str) -> None:
         with release_metadata_guard(self.publisher.root):
             self._recover_rollback_locked()
@@ -493,6 +512,16 @@ class ReleaseCoordinator:
                     if quarantine is None:
                         skipped += 1
                     else:
+                        # Perform the final fallible pointer read *before* marking
+                        # the payload pruned. The outer metadata guard stays held
+                        # through commit and unlink, including on recovery.
+                        try:
+                            references = self.publisher.authoritative_pointer_ids()
+                        except (OSError, ValueError):
+                            LOGGER.warning("Release GC paused due to unreadable pointers")
+                            raise
+                        if release_id in references:
+                            raise ValueError("Release became referenced during quarantine")
                         with self.database.session() as connection:
                             connection.execute("BEGIN IMMEDIATE")
                             try:
@@ -547,7 +576,7 @@ class ReleaseCoordinator:
                             # A failed purge is intentionally left quarantined
                             # for the next bounded maintenance pass.  The DB row
                             # records that the payload was legally pruned.
-                            if not self.publisher.purge_gc_quarantine(quarantine):
+                            if not self.publisher._purge_verified_quarantine(quarantine):
                                 skipped += 1
                     # Restore before releasing the authoritative pointer fence
                     # whenever the DB delete did not commit.

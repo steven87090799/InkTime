@@ -340,7 +340,7 @@ def test_gc_purge_failure_leaves_orphan_for_next_maintenance(app, monkeypatch):
     database = app.extensions["inktime_database"]
     release_id = _gc_candidate(app)
     with monkeypatch.context() as context:
-        context.setattr(publisher, "purge_gc_quarantine", lambda _path: False)
+        context.setattr(publisher, "_purge_verified_quarantine", lambda _path: False)
         result = coordinator.gc_unreferenced_releases(retention_days=1, max_items=1)
 
     assert result == {"deleted": 1, "skipped": 1}

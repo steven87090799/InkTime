@@ -364,7 +364,10 @@ def _job_status_view(job) -> dict:
         blocker_code = "PROVIDER-WAIT"
         action_url, action_label = "/providers", "查看模型與免費額度設定"
     if status == "budget_exceeded":
-        snapshot = current_app.extensions["inktime_budget_service"].snapshot(
+        from inktime.app.services.budgets import BudgetExceeded
+
+        budgets = current_app.extensions["inktime_budget_service"]
+        snapshot = budgets.snapshot(
             job_id,
             (
                 str(budget_candidate["photo_id"])
@@ -378,10 +381,15 @@ def _job_status_view(job) -> dict:
             blocker_code = "BUDGET-001"
             summary = "這個工作的預算上限已用完；提高預算或建立新工作後才能繼續。"
         else:
-            blocker_code = "BUDGET-002"
-            summary = "每日、每月或單張照片的成本安全上限已觸發，工作已暫停。"
-            action_url = "/settings?search=budget"
-            action_label = "查看預算設定"
+            try:
+                budgets.assert_snapshot_allowed(job_id, snapshot)
+            except BudgetExceeded as exc:
+                blocker_code = "BUDGET-002"
+                summary = f"{exc}，工作已暫停。"
+                action_url = "/settings?search=budget"
+                action_label = "查看預算設定"
+            else:
+                summary = "工作仍暫停，目前已確認的支出未達停止上限。繼續時會重新檢查預算。"
         if snapshot.get("photo_unknown_count") or snapshot.get("job_unknown_count"):
             provider_label = str(budget_unknown["provider"]) if budget_unknown else "先前請求"
             summary += f" 另有 {provider_label} 歷史費用尚待核對，請先查閱付費操作。"
@@ -832,6 +840,11 @@ def job_status(job_id: str):
         "budget_limit": float(job["budget_limit"]) if job["budget_limit"] is not None else None,
         "available_actions": _available_job_actions(job),
         "view": view,
+        # Avoid re-aggregating the entire job every three seconds.
+        **({"performance": _job_performance_view(job)}
+           if job["kind"] == "analysis" and job["status"] in {
+               "completed", "completed_with_errors", "failed", "cancelled", "budget_exceeded"
+           } else {}),
         "page": page,
         "total_pages": total_pages,
         "items": [

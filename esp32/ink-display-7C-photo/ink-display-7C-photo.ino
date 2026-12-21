@@ -849,10 +849,10 @@ static int16_t loadPreviewCursorForSchedule(const String &scheduleId) {
   if (previewWriteFailed || scheduleId.isEmpty()) return -1;
   if (!prefs.begin("dashcfg", true)) return -1;
   if (!prefs.isKey("preview_v1")) {
-    const String legacy = prefs.getString("preview_sched", "");
-    const int32_t index = prefs.getInt("preview_idx", -1);
+    // The two legacy keys could come from different schedules after power loss.
+    // Start at the next future slot until a checksummed record is written.
     prefs.end();
-    return legacy == scheduleId && index >= 0 && index < inktime::kMaxOfflineSlots ? index : -1;
+    return -1;
   }
   PreviewCursorRecord record = {};
   const size_t read = prefs.getBytes("preview_v1", &record, sizeof(record));

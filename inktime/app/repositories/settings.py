@@ -982,7 +982,7 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default": True,
         "type": "boolean",
         "description": "頁尾顯示 GPS 對應的行政區與辨識地標。無 GPS 仍可顯示地標，關閉後兩者均隱藏",
-        "risk": "優先使用行政區；無區界資料時顯示粗略城市，無 GPS 時留白",
+        "risk": "優先使用行政區；無區界資料時顯示粗略城市。無 GPS 時仍可能顯示高信心地標",
         "restart": False,
     },
     "render.location_max_distance_km": {
@@ -2475,8 +2475,20 @@ class SecretStore:
             row = connection.execute("SELECT encrypted_value FROM secrets WHERE key=?", (key,)).fetchone()
         if row is None:
             return None
+        return self._decrypt(row["encrypted_value"])
+
+    def configured_keys(self, keys) -> set[str]:
+        """Check the same decryption contract as get() in one bounded query."""
+        with self.database.session() as connection:
+            rows = connection.execute(
+                "SELECT key,encrypted_value FROM secrets WHERE key IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(keys)),),
+            ).fetchall()
+        return {row["key"] for row in rows if self._decrypt(row["encrypted_value"])}
+
+    def _decrypt(self, encrypted_value: bytes) -> str:
         try:
-            value = self.cipher.decrypt(bytes(row["encrypted_value"])).decode("utf-8")
+            value = self.cipher.decrypt(bytes(encrypted_value)).decode("utf-8")
             register_secret(value)
             return value
         except InvalidToken as exc:

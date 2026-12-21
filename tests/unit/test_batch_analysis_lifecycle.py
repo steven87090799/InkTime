@@ -892,6 +892,32 @@ def test_upload_unknown_recovery_then_submission_never_reuploads_file(app, tmp_p
     assert fake.create_calls == 1
 
 
+@pytest.mark.parametrize("deleted,uncertain", [(1, 0), (0, 1)])
+def test_reopened_batch_cannot_reactivate_a_deleted_or_uncertain_input(app, tmp_path, deleted, uncertain):
+    photo_id = _prepare_photos(app, tmp_path, count=1)[0]
+    fake = UploadUnknownFakeBatchProvider()
+    service = _wire_fake(app, fake)
+    batch_id = service.submit(scope="manual_selection", photo_ids=[photo_id], created_by="tester")[
+        "prepared_batch_ids"
+    ][0]
+    database = app.extensions["inktime_database"]
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE analysis_batches SET input_file_id=?,input_file_deleted=?,input_file_delete_unknown=? WHERE id=?",
+            (fake.file_id, deleted, uncertain, batch_id),
+        )
+    repository = AnalysisBatchRepository(database)
+    assert not repository.recover_uploaded_file(batch_id, fake.file_id)
+    # Even an inconsistent legacy status cannot turn a deletion record into
+    # permission to re-upload or create another remote Batch.
+    with database.transaction() as connection:
+        connection.execute("UPDATE analysis_batches SET status='uploaded',side_effect_lease_until=NULL WHERE id=?", (batch_id,))
+    assert not repository.reset_expired_input(batch_id, fake.file_id)
+    assert not repository.claim_submission(batch_id, "worker", "attempt", "2099-01-01")
+    assert repository.get(batch_id)["input_file_id"] == fake.file_id
+    assert fake.upload_calls == 1 and fake.create_calls == 0
+
+
 def test_upload_unknown_abandon_requires_delete_evidence_and_releases_reservation(app, tmp_path):
     photo_id = _prepare_photos(app, tmp_path, count=1)[0]
     fake = UploadUnknownFakeBatchProvider()

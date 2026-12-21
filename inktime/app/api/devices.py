@@ -259,6 +259,12 @@ def _validated_device_fields(
 @login_required
 def devices_page():
     settings = current_app.extensions["inktime_settings_repository"]
+    # Expiring a re-pair request can revoke a device. Read the list afterwards.
+    pending_pairings = (
+        current_app.extensions["inktime_device_pairing_service"].pending_for_admin()
+        if getattr(g, "user", None) is not None and g.user["role"] == "administrator"
+        else []
+    )
     devices = [dict(device) for device in _repository().list()]
     schedules = current_app.extensions["inktime_offline_schedule_repository"]
     for device in devices:
@@ -267,11 +273,6 @@ def devices_page():
             device["offline_downloads"] = schedules.download_summary(
                 str(device["id"]), target_date=today, config_version=int(device["config_version"])
             )
-    pending_pairings = (
-        current_app.extensions["inktime_device_pairing_service"].pending_for_admin()
-        if getattr(g, "user", None) is not None and g.user["role"] == "administrator"
-        else []
-    )
     return render_template(
         "devices.html",
         devices=devices,

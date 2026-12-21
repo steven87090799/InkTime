@@ -238,6 +238,17 @@ class ThumbnailCache:
                 break
         return entries
 
+    def _keep_preview(self, path: Path, stem: str) -> bool:
+        # Keep one readable 512px copy, preferring the same versions as
+        # acquire_existing. Without a valid basic copy preserve larger previews.
+        for suffix in (f"-{DERIVATIVE_VERSION}", "-v1", ""):
+            candidate = self.root / f"{stem}{suffix}-512.jpg"
+            if candidate == path:
+                return True
+            if self._validate(candidate, 512):
+                return False
+        return True
+
     def estimate_cleanup(self, *, max_bytes: int, retention_days: int, active_hashes: set[str]) -> dict:
         inventory = self.inventory()
         candidates, checked = self._cleanup_candidates(
@@ -268,10 +279,8 @@ class ThumbnailCache:
                             continue
                         retained = retained_lookup([stem]) if retained_lookup else active_hashes
                         if stem in retained and size in self.ALLOWED_SIZES:
-                            if self._validate(path, size):
-                                _, basic = self._destination(stem, 512)
-                                if path == basic or basic.is_symlink() or not self._validate(basic, 512):
-                                    continue
+                            if self._validate(path, size) and self._keep_preview(path, stem):
+                                continue
                         path.unlink()
                         released += length
                         removed += 1
@@ -315,10 +324,7 @@ class ThumbnailCache:
                         continue
                     identity = after
                 if not orphan:
-                    _, basic = self._destination(stem, 512)
-                    if path == basic:
-                        continue
-                    if path not in validate or basic.is_symlink() or not self._validate(basic, 512):
+                    if path not in validate or self._keep_preview(path, stem):
                         continue
                     if size == 512:
                         orphan = True

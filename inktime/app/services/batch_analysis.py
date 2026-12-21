@@ -1177,6 +1177,7 @@ class BatchAnalysisService:
     def _refresh_renewal_input(self, batch_id: str, plan: dict[str, Any]) -> None:
         batch = self.batches.get(batch_id)
         if (not batch["input_file_id"] or batch["remote_batch_id"]
+                or batch["input_file_deleted"] or batch["input_file_delete_unknown"]
                 or batch["status"] not in {"preparing", "uploaded"}):
             return
         provider = self._provider(str(batch["provider_id"]), plan)

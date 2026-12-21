@@ -105,7 +105,7 @@ def _activity_filters() -> ActivityFilter:
         "component": request.args.get("component", "")[:80],
         "job_id": request.args.get("job_id", "")[:64],
         "photo_id": request.args.get("photo_id", "")[:64],
-        "device_id": request.args.get("device_id", "")[:64],
+        "device_id": request.args.get("device_id", "")[:128],
         "query": request.args.get("query", "").strip()[:160],
     }
 

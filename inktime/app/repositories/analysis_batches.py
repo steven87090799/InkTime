@@ -603,6 +603,7 @@ class AnalysisBatchRepository:
                 "UPDATE analysis_batches SET input_file_id=NULL,input_file_deleted=0,"
                 "status='preparing',side_effect_version=side_effect_version+1,updated_at=? "
                 "WHERE id=? AND input_file_id=? AND remote_batch_id IS NULL "
+                "AND input_file_deleted=0 AND input_file_delete_unknown=0 "
                 "AND status IN ('preparing','uploaded') "
                 "AND (side_effect_lease_until IS NULL OR side_effect_lease_until<=?)",
                 (utc_now(), batch_id, input_file_id, utc_now()),
@@ -684,6 +685,7 @@ class AnalysisBatchRepository:
                     side_effect_version=side_effect_version+1,phase_started_at=?,submitted_at=COALESCE(submitted_at,?),
                     updated_at=?,last_error_code=NULL,last_error_message=NULL
                 WHERE id=? AND status='uploaded' AND input_file_id IS NOT NULL
+                  AND input_file_deleted=0 AND input_file_delete_unknown=0
                   AND (side_effect_lease_until IS NULL OR side_effect_lease_until<=?)
                   AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
                       LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
@@ -847,7 +849,8 @@ class AnalysisBatchRepository:
                     reconciliation_error_code=NULL,reconciliation_error_message=NULL,phase_started_at=?,
                     side_effect_owner=NULL,side_effect_lease_until=NULL,side_effect_version=side_effect_version+1,
                     updated_at=?
-                WHERE id=? AND status='upload_unknown' AND remote_batch_id IS NULL AND input_file_delete_unknown=0
+                WHERE id=? AND status='upload_unknown' AND remote_batch_id IS NULL
+                  AND input_file_deleted=0 AND input_file_delete_unknown=0
                 """,
                 (input_file_id, input_file_bytes, now, now, batch_id),
             )

@@ -791,7 +791,7 @@ class SchedulerRunner:
                 target = seasonal.preparation_target(now)
                 result = (seasonal.ensure(target, request_key=request_key) if target is not None and request_key
                           else seasonal.ensure(target) if target is not None
-                          else {"reason": "waiting_for_morning_delivery_ack", "job_id": None})
+                          else {"reason": seasonal.waiting_reason(now), "job_id": None})
                 if is_scheduled:
                     self.app.extensions["inktime_schedule_repository"].mark_enqueued(task, now)
                 return dict(result, status="enqueued" if result.get("job_id") else

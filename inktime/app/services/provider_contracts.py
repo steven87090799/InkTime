@@ -266,6 +266,17 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
             "usage": None,
         }
         result["checks"] = _checks(provider, level=level, ok=bool(valid), schema_valid=None, usage=None)
+        # Responses validates a parsed model list. A negative membership
+        # result still proves that the account endpoint answered.
+        from inktime.app.providers.openai_responses import OpenAIResponsesProvider
+
+        if isinstance(provider, OpenAIResponsesProvider) and provider.api_key:
+            result["checks"]["connectivity"] = "pass"
+            result["network_responses"] = 1
+            if getattr(provider, "configured_model", ""):
+                result["checks"]["model_list_membership"] = "pass" if valid else "fail"
+            if not valid:
+                result["message"] = "Level 1 connection passed. No matching model in the account list. No image request was sent."
         return result
 
     vision_requests = 0

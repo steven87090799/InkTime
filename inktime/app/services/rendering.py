@@ -756,7 +756,15 @@ class RenderService:
             if row is None:
                 return None
             effective = self._orientation_for(row)
+            # A scanner SHA can outlive a replaced file. Invalidate both cache
+            # tiers using metadata only. The worker still verifies the bytes.
+            source = safe_join(Path(row["root_path"]), row["relative_path"], decode_url=False)
+            try:
+                stat = source.stat()
+            except OSError as exc:
+                raise ImageSourceError("RENDER-005", "原始照片無法讀取，請重新掃描", 409) from exc
             return {
+                "source_stat": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns],
                 "sha256": str(row["sha256"] or ""),
                 "exif_normalized": True,
                 "exif_orientation_original": row["exif_orientation_original"],
@@ -1215,6 +1223,7 @@ class RenderService:
         order_sql: str,
         limit: int,
         recent_mode: str,
+        order_parameters: tuple[Any, ...] = (),
         score_kind: str = SEMANTIC_SCORE_KIND,
     ) -> list[Any]:
         orientation_sql = self._adaptive_orientation_sql(frame_orientation)
@@ -1254,7 +1263,7 @@ class RenderService:
                           AND (f.device_id IS NULL OR f.device_id IN (SELECT value FROM json_each(?))))
                     ORDER BY {order_sql} LIMIT ? OFFSET ?
                     """,
-                    (*parameters, json.dumps(self._selection_devices.get()), int(limit), page * limit),
+                    (*parameters, json.dumps(self._selection_devices.get()), *order_parameters, int(limit), page * limit),
                 ).fetchall()
             available.extend(self._available_adaptive_candidates(list(rows)))
             if len(available) >= limit or len(rows) < limit:
@@ -1373,12 +1382,12 @@ class RenderService:
             phases = (
                 (
                     f"{captured_date_sql}=?",
-                    (primary_id, day, primary_timestamp),
+                    (primary_id, day),
                     distance_order,
                 ),
                 (
                     f"{captured_date_sql} BETWEEN ? AND ? AND {captured_date_sql}<>?",
-                    (primary_id, lower_three, upper_three, day, primary_timestamp),
+                    (primary_id, lower_three, upper_three, day),
                     distance_order,
                 ),
                 (
@@ -1390,7 +1399,6 @@ class RenderService:
                         upper_seven,
                         lower_three,
                         upper_three,
-                        primary_timestamp,
                     ),
                     distance_order,
                 ),
@@ -1402,6 +1410,7 @@ class RenderService:
                     where_sql=where_sql,
                     parameters=parameters,
                     order_sql=order_sql,
+                    order_parameters=(primary_timestamp,),
                     limit=300,
                     recent_mode=recent_mode,
                 )

@@ -1,6 +1,8 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
+#include <memory>
+#include <new>
 #include <Preferences.h>
 #include <time.h>
 #include "esp_system.h"
@@ -789,6 +791,11 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
 
   HTTPClient http;
   http.begin(url);
+  // A lengthless response must be close-delimited. getStreamPtr() returns
+  // the raw socket, so never treat chunk headers as panel pixels.
+  http.useHTTP10(true);
+  const char* headers[] = {"Transfer-Encoding"};
+  http.collectHeaders(headers, 1);
   http.setTimeout(20000);
 
   int code = http.GET();
@@ -809,7 +816,7 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
 #endif
 
   const int expected = (int)HALF_BYTES; // 480000
-  if (len != expected) {
+  if ((len != -1 && len != expected) || http.hasHeader("Transfer-Encoding")) {
     INK_LOG_ERROR("payload_validation_failed", "Payload length did not match display contract");
 #if DEBUG_LOG
     DBG_PRINT("[HTTP] length mismatch expect=");
@@ -822,6 +829,51 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
   }
 
   WiFiClient* stream = http.getStreamPtr();
+  if (!stream) {
+    http.end();
+    return false;
+  }
+  const uint32_t DOWNLOAD_TIMEOUT_MS = 240 * 1000;
+  const uint32_t startMs = millis();
+  std::unique_ptr<uint8_t[]> staged;
+  if (len == -1) {
+    // Validate a whole half before writing any pixels. If memory or a clean
+    // end-of-body boundary is unavailable, leave the display untouched.
+    if (!stream->connected() && stream->available() != expected) {
+      http.end();
+      return false;
+    }
+    staged.reset(new (std::nothrow) uint8_t[HALF_BYTES]);
+    if (!staged) {
+      http.end();
+      return false;
+    }
+    size_t received = 0;
+    while (true) {
+      const int available = stream->available();
+      if (millis() - startMs > DOWNLOAD_TIMEOUT_MS || available < 0 ||
+          (size_t)available > HALF_BYTES - received) {
+        http.end();
+        return false;
+      }
+      if (available == 0) {
+        if (!stream->connected()) break;
+        delay(1);
+        continue;
+      }
+      const int count = stream->read(staged.get() + received, available);
+      if (count <= 0) {
+        http.end();
+        return false;
+      }
+      received += (size_t)count;
+      yield();
+    }
+    if (received != HALF_BYTES || stream->available() != 0) {
+      http.end();
+      return false;
+    }
+  }
 
   static uint8_t lineBuf[ROW_BYTES_HALF]; // 300B
 
@@ -836,11 +888,12 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
   }
   EPD_SendCommand_13in3E6(0x10);
 
-  size_t totalRead = 0;
-  const uint32_t DOWNLOAD_TIMEOUT_MS = 240 * 1000;
-  uint32_t startMs = millis();
-
   for (int y = 0; y < FB_HEIGHT; ++y) {
+    if (staged) {
+      EPD_dispLoad(staged.get() + (size_t)y * ROW_BYTES_HALF, (int)ROW_BYTES_HALF);
+      if ((y & 0x0F) == 0) yield();
+      continue;
+    }
     size_t got = 0;
     while (got < ROW_BYTES_HALF) {
       if (millis() - startMs > DOWNLOAD_TIMEOUT_MS) {
@@ -861,7 +914,6 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
       int r = stream->read(lineBuf + got, (int)toRead);
       if (r > 0) {
         got += (size_t)r;
-        totalRead += (size_t)r;
       }
     }
 
@@ -882,16 +934,6 @@ static bool streamHttpHalfToEpd(const String& url, bool isLeftHalf) {
   }
 
   http.end();
-
-  if (len <= 0 && (int)totalRead != expected) {
-#if DEBUG_LOG
-    DBG_PRINT("[HTTP] size mismatch expect=");
-    DBG_PRINT(expected);
-    DBG_PRINT(" got=");
-    DBG_PRINTLN((int)totalRead);
-#endif
-    return false;
-  }
 
   return true;
 }
