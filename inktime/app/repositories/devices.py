@@ -143,7 +143,10 @@ class DeviceRepository:
         if button_wake_action not in {"check_new", "local_next"}:
             raise ValueError("DEVICE-008 button_wake_action 不合法")
         sync_strategy, sync_time = normalize_sync_strategy(sync_strategy, sync_time)
-        with self.database.session() as connection:
+        with self.database.transaction() as connection:
+            if delivery_mode == "inktime_offline_schedule":
+                from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+                validate_weekly_device(connection, maximum_slots, minimum_schedule_gap_minutes)
             connection.execute(
                 """
                 INSERT INTO devices(
@@ -480,6 +483,9 @@ class DeviceRepository:
                 maximum_slots = resolve_offline_schedule_max_slots(
                     {"offline_schedule_max_slots": current["offline_schedule_max_slots"]}
                 )
+                if enabled and delivery_mode == "inktime_offline_schedule":
+                    from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+                    validate_weekly_device(connection, maximum_slots, minimum_schedule_gap_minutes)
                 schedule_was_modified = bool(
                     explicit_schedule_changed
                     or str(current["schedule"]) != schedule
@@ -903,7 +909,7 @@ class DeviceRepository:
         file_name: str,
         payload_bytes: int,
         status_code: int | None,
-        upload_accepted: bool,
+        upload_accepted: bool | None,
         error_code: str | None = None,
     ) -> None:
         """Record bounded Stock transport telemetry without payload/path data."""
@@ -914,7 +920,9 @@ class DeviceRepository:
             "file_name": str(file_name)[:128],
             "payload_bytes": max(0, min(int(payload_bytes), 2_147_483_647)),
             "status_code": None if status_code is None else max(100, min(int(status_code), 599)),
-            "upload_accepted": bool(upload_accepted),
+            "upload_accepted": upload_accepted,
+            "outcome": ("unknown" if upload_accepted is None else "accepted" if upload_accepted
+                        else "rejected" if status_code else "not_sent"),
             "display_completed": False,
         }
         with self.database.session() as connection:
@@ -929,7 +937,9 @@ class DeviceRepository:
                     "info" if upload_accepted else "warning",
                     "stock_upload",
                     str(error_code or "")[:64] or None,
-                    "Stock Payload 已上傳" if upload_accepted else "Stock Payload 上傳未被接受",
+                    ("Stock 回應未知，請先查看裝置" if upload_accepted is None else
+                     "Stock Payload 已接受" if upload_accepted else
+                     f"Stock 裝置回拒 HTTP {status_code}" if status_code else "Stock Payload 未送出"),
                     json.dumps(details, ensure_ascii=False),
                     now,
                 ),
@@ -1269,8 +1279,18 @@ class DeviceRepository:
                     "offline_schedule_version": int(next_row["offline_schedule_version"] or 0),
                 }
 
-            planned_sync = None
+            planned_sync = applied_sync = None
             try:
+                from inktime.app.domain.photopainter.weekly_schedule import weekly_times
+
+                policy = {row["key"]: json.loads(row["value_json"]) for row in connection.execute(
+                    "SELECT key,value_json FROM settings WHERE key IN "
+                    "('display.weekly_schedule_enabled','display.weekday_times','display.weekend_times')"
+                )}
+                weekly = (device["delivery_mode"] == "inktime_offline_schedule"
+                          and policy.get("display.weekly_schedule_enabled", True))
+                if weekly and device["offline_schedule_capability_state"] == "legacy_ambiguous":
+                    raise ValueError("DEVICE-008 等待能力確認")
                 schedule_values = json.loads(str(device["schedule_times_json"] or "[]"))
                 schedule_values = validate_offline_schedule(
                     schedule_values,
@@ -1282,6 +1302,7 @@ class DeviceRepository:
                     ),
                 )
                 sync_epoch = next_sync_epoch(
+                    schedule_for_day=(lambda day: weekly_times(policy, day, schedule_values)) if weekly else None,
                     now=now,
                     schedule=schedule_values,
                     timezone_name=str(device["timezone"]),
@@ -1299,13 +1320,48 @@ class DeviceRepository:
                 planned_sync = {
                     "at": planned_at,
                     "epoch": int(sync_epoch),
-                    "source": "configured_schedule",
+                    "source": "weekly_schedule" if weekly else "configured_schedule",
+                    "config_version": int(device["config_version"]),
+                    "offline_schedule_version": int(device["offline_schedule_version"] or 0),
+                    "estimated": True,
                     "strategy": str(device["sync_strategy"] or "first_display_lead"),
                     "sync_time": device["sync_time"],
                 }
             except (TypeError, ValueError, json.JSONDecodeError, ZoneInfoNotFoundError, OverflowError):
                 planned_sync = None
 
+            if planned_sync and (
+                planned_sync["config_version"] == int(device["acked_config_version"])
+                and planned_sync["offline_schedule_version"] == int(device["applied_offline_schedule_version"] or 0)
+            ):
+                applied_sync = planned_sync
+            elif device["delivery_mode"] == "inktime_offline_schedule":
+                # Only use immutable snapshots for the version the device acknowledged.
+                snapshots = connection.execute(
+                    """SELECT * FROM device_offline_schedules WHERE device_id=? AND config_version=?
+                       AND offline_schedule_version=? AND target_date>=? ORDER BY target_date,updated_at DESC LIMIT 8""",
+                    (device_id, device["acked_config_version"], device["applied_offline_schedule_version"], today),
+                )
+                for snapshot in snapshots:
+                    try:
+                        clocks = json.loads(snapshot["schedule_times_json"])
+                        epoch = next_sync_epoch(
+                            now=now, schedule=clocks, timezone_name=snapshot["timezone"],
+                            sync_strategy=snapshot["sync_strategy"], sync_time=snapshot["sync_time"],
+                            lead_minutes=int(snapshot["prefetch_lead_minutes"] or 0),
+                            minimum_gap_minutes=int(snapshot["minimum_schedule_gap_minutes"]),
+                        )
+                        if datetime.fromtimestamp(epoch, ZoneInfo(snapshot["timezone"])).date().isoformat() != snapshot["target_date"]:
+                            continue
+                        applied_sync = {
+                            "source": "acknowledged_snapshot", "estimated": True, "epoch": epoch,
+                            "at": datetime.fromtimestamp(epoch, timezone.utc).isoformat(),
+                            "config_version": snapshot["config_version"],
+                            "offline_schedule_version": snapshot["offline_schedule_version"],
+                        }
+                        break
+                    except (TypeError, ValueError, ZoneInfoNotFoundError, OverflowError):
+                        continue
             next_wake = None
             if next_display_slot is not None or planned_sync is not None:
                 display_at = None
@@ -1402,6 +1458,7 @@ class DeviceRepository:
                 "next_display_slot": next_display_slot,
                 "next_wake": next_wake,
                 "next_network_sync": planned_sync,
+                "applied_network_sync_estimate": applied_sync,
                 "today": today,
                 "today_timeline": today_timeline,
                 "last_known": last_known,
@@ -1417,7 +1474,7 @@ class DeviceRepository:
             return connection.execute(
                 """
                 SELECT * FROM (
-                    SELECT id,device_id,battery_voltage,battery_percent,
+                    SELECT COUNT(*) OVER () AS period_total,id,device_id,battery_voltage,battery_percent,
                            battery_percent_estimated,usb_power,refresh_duration_ms,
                            wake_duration_ms,display_updated,temperature_c,humidity_percent,wifi_rssi,
                            wake_reason,recorded_at

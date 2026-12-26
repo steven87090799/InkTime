@@ -49,9 +49,18 @@ def _plan(*, full: bool = False):
 )
 def test_missing_provenance_field_fails_closed(field):
     plan = _plan()
+    needs = _needs(plan, "ci")
     plan[field] = ""
-    errors = verify_execution(plan, _needs(plan, "ci"), "ci")
+    errors = verify_execution(plan, needs, "ci")
     assert any("execution_id=provenance" in error and field in error for error in errors)
+
+
+@pytest.mark.parametrize("flag", [False, 0, 1, "true", None])
+def test_source_flag_must_be_boolean_true_on_pr(flag):
+    plan = _plan()
+    needs = _needs(plan, "ci")
+    plan["requires_source_head_contract"] = flag
+    assert any("source-head-contract" in error for error in verify_execution(plan, needs, "ci"))
 
 
 def _needs(plan, workflow: str) -> dict[str, dict[str, str]]:

@@ -52,7 +52,9 @@ indexed4 採 GxEPD2 的邏輯顏色順序。偶數 pixel 放在高 4 bits、奇�
 
 ## 4. 離線、提醒與恢復
 
-目前韌體 2.8.7 會把最後成功顯示的 SHA-256、Release、render profile、rotation、board profile 與成功標記寫入 NVS。再次取得相同且完整驗證的內容時可回報 `display_skipped=true`，省略實體刷新；forced refresh、任何 profile／rotation／board 改變或 NVS 損壞都會 fail closed 並重新刷新。這是軟體流程已接入，不代表真實面板的方向、殘影、色彩、BUSY 或功耗已驗證。
+目前韌體 2.8.11 會把最後成功顯示的 SHA-256、Release、render profile、rotation、board profile 與成功標記寫入 NVS。再次取得相同且完整驗證的內容時可回報 `display_skipped=true`，省略實體刷新；forced refresh、任何 profile／rotation／board 改變或 NVS 損壞都會 fail closed 並重新刷新。這是軟體流程已接入，不代表真實面板的方向、殘影、色彩、BUSY 或功耗已驗證。
+
+[版本依據與實機驗收表](ESP32_GUIDE_ZH_TW.md#原始碼與實機驗收)
 
 Scheduler 預設每 300 秒掃描一次，不為每次掃描輸出 INFO Log。啟用裝置最後狀態、最後 Manifest 驗證時間或建立時間超過 `notification.device_offline_hours`（預設 30 小時）才轉為離線。
 

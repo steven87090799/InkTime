@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <limits>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <nvs.h>
+#endif
 
 namespace inktime {
 
@@ -36,7 +39,21 @@ bool DeviceConfigStore::readBlob(
   bytes.clear();
   present = false;
   const size_t length = store.getBytesLength(key);
-  if (length == 0U) return true;
+  if (length == 0U) {
+#if defined(ARDUINO_ARCH_ESP32)
+    nvs_handle_t handle;
+    if (nvs_open(storage_namespace_, NVS_READONLY, &handle) == ESP_OK) {
+      size_t actual = 0;
+      const esp_err_t status = nvs_get_blob(handle, key, nullptr, &actual);
+      nvs_close(handle);
+      if (status == ESP_ERR_NVS_NOT_FOUND) return true;
+    }
+#else
+    if (!store.isKey(key)) return true;
+#endif
+    setError(error, "PAIRING-NVS-004");
+    return false;
+  }
   if (length > configstore::kMaxConfigPayloadBytes + 64U) {
     setError(error, "PAIRING-NVS-004");
     return false;
@@ -81,7 +98,8 @@ bool DeviceConfigStore::readPointer(
   active_slot = 0;
   generation = 0U;
   std::string bytes;
-  if (!readBlob(store, kPointerKey, bytes, present, error) || !present) return true;
+  if (!readBlob(store, kPointerKey, bytes, present, error)) return false;
+  if (!present) return true;
   std::string core_error;
   if (!configstore::decode_pointer(bytes, active_slot, generation, core_error)) {
     setError(error, "PAIRING-NVS-005");
@@ -147,13 +165,16 @@ bool DeviceConfigStore::findNewest(
   String ignoredB;
   const bool validA = readSlot(store, 'A', candidateA, ignoredA);
   const bool validB = readSlot(store, 'B', candidateB, ignoredB);
+  if (ignoredA.length() || ignoredB.length() || (validA && validB)) {
+    setError(error, "PAIRING-NVS-004");
+    return false;
+  }
   if (!validA && !validB) {
     setError(error, "");
     return false;
   }
-  // Without a valid pointer or recovery journal, the older complete slot is
-  // the only fail-safe choice: the newer slot may be a torn generic write.
-  if (validA && (!validB || candidateA.generation <= candidateB.generation)) {
+  // Only a single, unambiguous legacy slot can be recovered without a pointer.
+  if (validA) {
     value = candidateA;
   } else {
     value = candidateB;
@@ -172,10 +193,8 @@ bool DeviceConfigStore::readCurrent(
   bool pointer_present = false;
   String pointer_error;
   if (!readPointer(store, pointer_slot, pointer_generation, pointer_present, pointer_error)) {
-    // A damaged pointer is recoverable if one complete A/B slot remains.
-    if (!findNewest(store, value, error)) return true;
-    present = true;
-    return true;
+    error = pointer_error;
+    return false;
   }
   if (pointer_present) {
     SlotValue pointed;
@@ -186,12 +205,11 @@ bool DeviceConfigStore::readCurrent(
       present = true;
       return true;
     }
+    setError(error, "PAIRING-NVS-004");
+    return false;
   }
-  if (findNewest(store, value, error)) {
-    present = true;
-    return true;
-  }
-  return true;
+  present = findNewest(store, value, error);
+  return present || !error.length();
 }
 
 bool DeviceConfigStore::parseLegacyClock(
@@ -250,7 +268,13 @@ bool DeviceConfigStore::loadLegacy(
   payload.config_version = legacy.getULong("cfgver", 0U);
   payload.schedule_count = 1U;
   payload.schedule_slots[0] = {payload.refresh_hour, payload.refresh_minute};
-  const uint8_t count = legacy.getUChar("scnt", 0U);
+  const uint8_t count = legacy.getUChar("scnt", UINT8_MAX);
+  if ((legacy.isKey("scnt") && (count == 0 || count > configstore::kMaxConfigSlots))
+      || (count == UINT8_MAX && legacy.isKey("s0"))) {
+    legacy.end();
+    setError(error, "PAIRING-NVS-001");
+    return false;
+  }
   if (count > 0U && count <= configstore::kMaxConfigSlots) {
     configstore::ScheduleSlot slots[configstore::kMaxConfigSlots] = {};
     bool valid = true;
@@ -270,7 +294,13 @@ bool DeviceConfigStore::loadLegacy(
       candidate.refresh_hour = slots[0].hour;
       candidate.refresh_minute = slots[0].minute;
       std::string candidate_error;
-      if (configstore::validate_payload(candidate, candidate_error)) payload = candidate;
+      valid = configstore::validate_payload(candidate, candidate_error);
+      if (valid) payload = candidate;
+    }
+    if (!valid) {
+      legacy.end();
+      setError(error, "PAIRING-NVS-001");
+      return false;
     }
   }
   for (uint8_t index = payload.schedule_count; index < configstore::kMaxConfigSlots; ++index) {
@@ -414,6 +444,13 @@ bool DeviceConfigStore::load(
         setError(error, "PAIRING-NVS-005");
         return false;
       }
+      Preferences reset;
+      if (!reset.begin(storage_namespace_, false)
+          || (reset.isKey(kPointerKey) && !reset.remove(kPointerKey))) {
+        setError(error, "PAIRING-NVS-006");
+        return false;
+      }
+      reset.end();
       String clear_slot_error;
       if (!clearSlot(journal.prepared_slot, clear_slot_error)) {
         error = clear_slot_error;
@@ -462,7 +499,8 @@ bool DeviceConfigStore::load(
   String current_error;
   const bool current_ok = readCurrent(store, current, current_present, current_error);
   store.end();
-  if (current_ok && current_present) {
+  if (!current_ok) { error = current_error; return false; }
+  if (current_present) {
     String repair_error;
     if (!loadAndRepairCanonicalSlot(current.slot, current.generation, payload, repair_error)) {
       error = repair_error;
@@ -530,6 +568,17 @@ bool DeviceConfigStore::prepare(
     return false;
   }
   prepared.prepared_generation = current_present ? current.generation + 1U : 1U;
+  if (!current_present) {
+    configstore::RecoveryJournal first{};
+    first.phase = configstore::JournalPhase::Prepared;
+    first.target_schedule_id = configstore::kGenericCommitTargetScheduleId;
+    first.prepared_slot = prepared.prepared_slot;
+    first.prepared_generation = prepared.prepared_generation;
+    if (!writeJournal(first, error)) {
+      store.end();
+      return false;
+    }
+  }
   encoded.clear();
   if (!configstore::encode_slot(payload, prepared.prepared_generation, encoded, core_error)
       || store.putBytes(

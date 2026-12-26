@@ -18,7 +18,12 @@ def main():
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--approve-resend", metavar="OPERATION_ID")
     parser.add_argument("--reason")
+    parser.add_argument("--state", choices=("started", "response"))
+    parser.add_argument("--page", type=int, default=1)
+    parser.add_argument("--page-size", type=int, default=100)
     args = parser.parse_args()
+    if args.page < 1 or not 1 <= args.page_size <= 100:
+        parser.error("page must be positive and page-size must be 1 to 100")
     if not args.database.is_file():
         parser.error("database does not exist")
     database = Database(args.database)
@@ -26,12 +31,13 @@ def main():
         if not args.reason or not args.reason.strip():
             parser.error("--reason is required for explicit resend approval")
         BillableOperationRepository(database).approve_resend(args.approve_resend, reason=args.reason)
-    with database.session() as connection:
-        rows = connection.execute(
-            "SELECT id,content_sha256,request_fingerprint,state,created_at FROM billable_operations "
-            "WHERE state='started' ORDER BY created_at LIMIT 100"
-        ).fetchall()
-    print(json.dumps([dict(row) for row in rows], ensure_ascii=False, indent=2))
+    rows, total = BillableOperationRepository(database).pending_page(
+        page=args.page, size=args.page_size, state=args.state,
+    )
+    for item in rows:
+        item.pop("resolution_note", None)
+    print(json.dumps({"page": args.page, "total": total, "more": args.page * args.page_size < total,
+                      "items": rows}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

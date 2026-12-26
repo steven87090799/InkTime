@@ -69,11 +69,15 @@ class ScoringProfileRepository:
             return self.current()
         return dict(row)
 
-    def list(self, limit: int = 50) -> list[dict]:
+    def count(self) -> int:
+        with self.database.session() as connection:
+            return connection.execute("SELECT COUNT(*) FROM scoring_rule_versions").fetchone()[0]
+
+    def list(self, limit: int = 50, *, offset: int = 0) -> list[dict]:
         with self.database.session() as connection:
             rows = connection.execute(
-                "SELECT * FROM scoring_rule_versions ORDER BY created_at DESC,id DESC LIMIT ?",
-                (max(1, min(limit, 200)),),
+                "SELECT * FROM scoring_rule_versions ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
+                (max(1, min(limit, 200)), max(0, offset)),
             ).fetchall()
         return [dict(row) for row in rows]
 

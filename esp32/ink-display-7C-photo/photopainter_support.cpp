@@ -627,6 +627,11 @@ class Pcf85063Adapter {
       return false;
     }
     struct tm utc = {};
+    const uint8_t masks[] = {0x7F, 0x7F, 0x3F, 0x3F, 0x07, 0x1F, 0xFF};
+    for (size_t index = 0; index < sizeof(masks); ++index) {
+      const uint8_t value = registers[index] & masks[index];
+      if ((value & 15U) > 9U || (value >> 4) > 9U) return false;
+    }
     utc.tm_sec = fromBcd(registers[0] & 0x7FU);
     utc.tm_min = fromBcd(registers[1] & 0x7FU);
     utc.tm_hour = fromBcd(registers[2] & 0x3FU);
@@ -639,6 +644,9 @@ class Pcf85063Adapter {
     }
     const int year = utc.tm_year + 1900;
     const unsigned month = static_cast<unsigned>(utc.tm_mon + 1);
+    const auto monthDays = daysFromCivil(year + (month == 12), month % 12 + 1, 1)
+      - daysFromCivil(year, month, 1);
+    if (utc.tm_mday > monthDays) return false;
     const int64_t seconds = daysFromCivil(year, month, static_cast<unsigned>(utc.tm_mday))
                           * 86400LL + utc.tm_hour * 3600LL + utc.tm_min * 60LL + utc.tm_sec;
     epoch = static_cast<time_t>(seconds);
@@ -1431,12 +1439,12 @@ bool PhotoPainterSupport::readActiveSchedule(String& json) {
   }
   const size_t length = static_cast<size_t>(file.size());
   json.reserve(length + 1U);
-  while (file.available()) {
+  for (size_t offset = 0; offset < length; ++offset) {
     const int value = file.read();
-    if (value >= 0) {
-      ++storageReadBytes_;
-      json += static_cast<char>(value);
-    }
+    if (value < 0) break;
+    ++storageReadBytes_;
+    json += static_cast<char>(value);
+    if (json.length() != offset + 1U) break;
   }
   file.close();
   if (json.length() != length) {
@@ -1542,12 +1550,12 @@ bool PhotoPainterSupport::readStagedNextSchedule(String& json) {
   }
   const size_t length = static_cast<size_t>(file.size());
   json.reserve(length + 1U);
-  while (file.available()) {
+  for (size_t offset = 0; offset < length; ++offset) {
     const int value = file.read();
-    if (value >= 0) {
-      ++storageReadBytes_;
-      json += static_cast<char>(value);
-    }
+    if (value < 0) break;
+    ++storageReadBytes_;
+    json += static_cast<char>(value);
+    if (json.length() != offset + 1U) break;
   }
   file.close();
   if (json.length() != length) {
@@ -1577,9 +1585,12 @@ bool PhotoPainterSupport::clearStagedNextSchedule() {
     cacheStatus_ = CacheStatus::Error;
     return false;
   }
-  FFat.remove(finalPath);
-  FFat.remove(temporaryPath);
-  FFat.remove(backupPath);
+  for (const char* path : {backupPath, temporaryPath, finalPath}) {
+    if (FFat.exists(path) && (!FFat.remove(path) || FFat.exists(path))) {
+      cacheStatus_ = CacheStatus::Error;
+      return false;
+    }
+  }
   cacheStatus_ = CacheStatus::Written;
   return true;
 }

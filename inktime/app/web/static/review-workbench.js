@@ -5,12 +5,12 @@
   const summary = document.getElementById('review-summary');
   const status = document.getElementById('review-status');
   const drafts = new Map(), busy = new Set();
-  let cursor = null, selected = -1, items = [], loading = false, generation = 0, controller;
+  let appliedQuery = null, cursor = null, selectedId = null, items = [], loading = false, generation = 0, controller;
   const params = () => new URLSearchParams([...new FormData(form).entries()].filter(([, value]) => value));
   const escapeHtml = value => String(value ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
   const select = index => {
-    selected = index;
-    grid.querySelectorAll('.review-card').forEach(card => card.classList.toggle('selected', Number(card.dataset.index) === selected));
+    selectedId = items[index]?.id ?? null;
+    grid.querySelectorAll('.review-card').forEach(card => card.classList.toggle('selected', card.dataset.id === selectedId));
   };
   const capture = () => {
     const active = document.activeElement;
@@ -27,9 +27,17 @@
     const input = [...grid.querySelectorAll('.review-card')].find(card => card.dataset.id === focus.id)?.querySelector('[data-caption]');
     if (input) { input.focus({preventScroll: true}); input.setSelectionRange(focus.start, focus.end); }
   };
+  const draftFor = (photo, text) => ({
+    text, version: photo.review_version, analysis: photo.analysis_id, original: photo.caption_override || '',
+    source: photo.side_caption || '', sha: photo.sha256
+  });
+  const conflict = (draft, photo) => draft && (draft.version !== photo.review_version ||
+    draft.analysis !== photo.analysis_id || draft.original !== (photo.caption_override || '') ||
+    draft.source !== (photo.side_caption || '') || draft.sha !== photo.sha256);
   const draw = () => {
     const focus = capture();
     grid.innerHTML = items.map((p, i) => {
+      const draft = drafts.get(p.id);
       const scores = p.score_kind === 'local_quality'
         ? `本機品質 ${p.local_quality_score ?? '—'}／AI 語意評分：尚未分析`
         : `一般回看價值 ${p.memory_score ?? '—'}／視覺 ${p.visual_score ?? '—'}／本機品質 ${p.local_quality_score ?? '—'}／綜合 ${p.ranking_score ?? '—'}`;
@@ -62,12 +70,12 @@
       const rotationButtons = [0, 90, 180, 270].map(degrees =>
         `<button type="button" data-action="rotate:${degrees}" aria-pressed="${p.manual_orientation_rotation_cw === degrees}">${degrees}°</button>`
       ).join('');
-      return `<article class="review-card${i === selected ? ' selected' : ''}" data-index="${i}" data-id="${escapeHtml(p.id)}">
+      return `<article class="review-card${p.id === selectedId ? ' selected' : ''}" data-index="${i}" data-id="${escapeHtml(p.id)}">
         <div class="review-image-stage"><img loading="lazy" style="--review-rotation:${rotation}deg;--review-scale:${scale}" src="${escapeHtml(p.thumbnail_url)}" alt="照片縮圖，額外順時針旋轉 ${rotation} 度"></div>
         <div class="review-card-body">
           <span class="review-release-status${held ? ' is-held' : ''}" role="status">${releaseLabel}</span>
-          <strong>${escapeHtml(p.caption_override || p.side_caption || '尚未有短文案')}</strong>
-          <small>${escapeHtml(p.review_state)} · ${escapeHtml(p.review_taken_at || '日期未知')} · ${p.analysis_id ? '已有分析' : '尚無分析'} · ${escapeHtml(p.analysis_provider || '—')}／${escapeHtml(p.analysis_model || '—')}</small>
+          <strong data-preserve-timestamps>${escapeHtml(p.caption_override || p.side_caption || '尚未有短文案')}</strong>
+          <small>${escapeHtml(p.review_state)} · ${escapeHtml(p.review_taken_at || '日期未知')} · ${p.score_kind === 'semantic' ? 'AI 已完成' : 'AI 尚未分析'} · ${escapeHtml(p.analysis_provider || '—')}／${escapeHtml(p.analysis_model || '—')}</small>
           <small>${scores} · 內容分類最低信心 ${escapeHtml(p.confidence ?? '—')}</small>
           <small>${escapeHtml(reason)}${confidenceText} · ${p.low_confidence ? '低信心' : ''}</small>
           <small>相框前額外旋轉：${rotation}°（${sourceLabel}）；AI 建議 ${escapeHtml(aiAngle)}／${escapeHtml(aiConfidence)}${p.visual_orientation_ambiguous ? '，方向不明' : ''}</small>
@@ -75,7 +83,8 @@
           ${orientationNeedsConfirmation ? '<small role="status">請先選擇並儲存方向，再確認可顯示。</small>' : ''}
           <div class="review-actions" role="group" aria-label="人工方向校正">${rotationButtons}</div>
           <a href="/photos/${encodeURIComponent(p.id)}">查看照片詳細資料</a>
-          <label>人工短文案<textarea data-caption maxlength="1000">${escapeHtml(drafts.has(p.id) ? drafts.get(p.id) : (p.caption_override || ''))}</textarea></label>
+          ${conflict(draft, p) ? `<div role="alert">草稿來自不同版本。原文：${escapeHtml(draft.original || draft.source)}。目前：${escapeHtml(p.caption_override || p.side_caption || '空白')}。請選擇後再儲存。<button type="button" data-action="use_latest">使用目前版本</button><button type="button" data-action="use_draft">保留我的草稿</button></div>` : ''}
+          <label>人工短文案（保留全文，版面不足時會省略）<textarea data-caption maxlength="1000">${escapeHtml(draft?.text ?? (p.caption_override || ''))}</textarea></label>
           <div class="review-actions">
             <button type="button" data-action="keep" data-requires-orientation="${orientationNeedsConfirmation ? '1' : '0'}">確認可顯示</button>
             <button type="button" data-action="exclude">排除且不顯示</button>
@@ -102,7 +111,10 @@
     restore(focus);
   };
   grid.addEventListener('input', event => {
-    if (event.target.matches('[data-caption]')) drafts.set(event.target.closest('.review-card').dataset.id, event.target.value);
+    if (!event.target.matches('[data-caption]')) return;
+    const photo = items[Number(event.target.closest('.review-card').dataset.index)];
+    const draft = drafts.get(photo.id) || draftFor(photo, '');
+    drafts.set(photo.id, {...draft, text: event.target.value});
   });
   grid.addEventListener('error', event => {
     if (event.target?.tagName !== 'IMG') return;
@@ -116,6 +128,7 @@
     controller?.abort(); controller = new AbortController();
     const signal = controller.signal, current = ++generation;
     const baseQuery = params(), query = new URLSearchParams(baseQuery);
+    if (append && appliedQuery !== baseQuery.toString()) append = false;
     if (append && cursor) query.set('cursor', cursor);
     loading = true; more.disabled = true;
     const submit = form.querySelector('[type="submit"],button:not([type])');
@@ -129,7 +142,8 @@
       const previous = append ? items : [];
       const known = new Set(previous.map(photo => photo.id));
       items = previous.concat(data.items.filter(photo => !known.has(photo.id)));
-      if (!append) selected = -1;
+      if (!append) selectedId = null;
+      appliedQuery = baseQuery.toString();
       cursor = data.next_cursor; more.hidden = !data.has_more;
       history.replaceState(null, '', '?' + baseQuery);
       draw(); status.textContent = ''; summary.textContent = '摘要讀取中…';
@@ -151,6 +165,15 @@
   const update = async (index, action) => {
     const photo = items[Number(index)];
     if (!photo || busy.has(photo.id)) return;
+    const draft = drafts.get(photo.id);
+    if (action === 'use_latest' || action === 'use_draft') {
+      if (action === 'use_latest') drafts.delete(photo.id);
+      else if (draft) drafts.set(photo.id, draftFor(photo, draft.text));
+      draw(); return;
+    }
+    if (action === 'save_caption' && conflict(draft, photo)) {
+      status.textContent = '請先比較兩版並選擇要保留的文案。'; return;
+    }
     if (action === 'candidate' && photo.review_state === 'needs_review') {
       status.textContent = '待確認狀態由系統自動管理候選池。'; return;
     }
@@ -199,7 +222,7 @@
       if (applied) {
         items[position] = data.photo;
       }
-      if (applied && action === 'save_caption' && drafts.get(photo.id) === payload.caption_override) {
+      if (applied && action === 'save_caption' && drafts.get(photo.id)?.text === payload.caption_override) {
         drafts.delete(photo.id);
         const currentCard = [...grid.querySelectorAll('.review-card')].find(value => value.dataset.id === photo.id);
         const input = currentCard?.querySelector('[data-caption]');
@@ -207,7 +230,7 @@
       }
       if (applied && ['keep', 'exclude'].includes(action) && form.elements.review_state.value === 'needs_review') {
         items.splice(position, 1);
-        selected = Math.min(selected, items.length - 1);
+        if (selectedId === photo.id) selectedId = null;
         summary.textContent = '待確認清單已更新；重新套用可更新總數。';
       }
       status.textContent = '已儲存 ' + photo.id; draw();
@@ -225,6 +248,7 @@
   more.addEventListener('click', () => load(true));
   document.addEventListener('keydown', event => {
     if (document.activeElement?.closest('input,select,textarea,button,a,[contenteditable="true"]')) return;
+    const selected = items.findIndex(item => item.id === selectedId);
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
       event.preventDefault(); select(Math.max(0, Math.min(items.length - 1, selected + (event.key === 'ArrowRight' ? 1 : -1))));
     } else if (selected >= 0) {

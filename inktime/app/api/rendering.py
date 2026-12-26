@@ -75,7 +75,7 @@ def rendering_page():
     fonts = current_app.extensions["inktime_font_manager"].options(current_font_reference)
     return render_template(
         "rendering.html",
-        releases=current_app.extensions["inktime_release_publisher"].list(),
+        releases=render_service.release_coordinator.release_history(),
         fonts=fonts,
         current_font=next((font for font in fonts if font.active), None),
         profiles=profile_summaries(),
@@ -161,6 +161,12 @@ def _renderer_request() -> dict:
     palette = _json_form("palette", stored_palette)
     if not isinstance(palette, dict):
         abort(400, description="RENDER-006 palette 必須是 JSON 物件")
+    from inktime.app.domain.rendering.photo_renderer import validate_preset
+
+    try:
+        validate_preset(str(request.form.get("profile", "gdep073e01_6c")), preset, overrides, palette)
+    except ValueError as exc:
+        abort(400, description=str(exc))
     mode = str(palette.get("mode", "default"))
     if mode not in {"default", "custom_rgb", "custom_lab"}:
         abort(400, description="RENDER-006 自訂色盤模式不合法")
@@ -198,12 +204,14 @@ def _simulator_preview_options() -> dict[str, str]:
     ).strip()
     manager = current_app.extensions["inktime_font_manager"]
     try:
-        manager.validate_reference(font_reference, f"{FONT_COMPATIBILITY_TEXT}{caption}")
+        font_path = manager.validate_reference(font_reference, f"{FONT_COMPATIBILITY_TEXT}{caption}")
+        version = manager.digest(font_path)
     except (OSError, ValueError) as exc:
         abort(422, description=f"IMG-002 模擬器字型無法顯示短文案：{exc}")
     return {
         "caption": caption,
         "font_reference": font_reference,
+        "font_version": version,
         "font_root": str(manager.root),
         "font_builtin_root": str(manager.builtin_root),
     }
@@ -286,7 +294,7 @@ def _queue_upload_workload(operation: str, settings: dict) -> tuple[dict, int]:
         "caption": settings.get("caption", ""),
         "font_reference": settings.get("font_reference", ""),
         "renderer_version": RENDERER_VERSION,
-        "font_version": None,
+        "font_version": settings.get("font_version"),
         "output_dimensions": [480, 800],
     }
     names = {
@@ -569,9 +577,10 @@ def _persist_custom_preset(payload: dict) -> dict:
     if not isinstance(options, dict) or not isinstance(palette, dict):
         raise ValueError("RENDER-007 Preset options 與 palette 必須是物件")
     # Resolve once to validate all supported fields without changing the built-in preset.
-    from inktime.app.domain.rendering.photo_renderer import resolve_photo_options
+    from inktime.app.domain.rendering.photo_renderer import validate_preset
 
-    resolve_photo_options(source_preset, options)
+    profile = str(payload.get("profile", "gdep073e01_6c"))
+    validate_preset(profile, source_preset, options, palette)
     label = str(payload.get("label", "自訂照片 Preset")).strip()[:80]
     if not label:
         raise ValueError("RENDER-007 自訂 Preset 名稱不可空白")
@@ -582,6 +591,7 @@ def _persist_custom_preset(payload: dict) -> dict:
     existing[preset_id] = {
         "id": preset_id,
         "label": label,
+        "profile": profile,
         "source_preset": source_preset,
         "options": options,
         "palette": palette,
@@ -589,9 +599,8 @@ def _persist_custom_preset(payload: dict) -> dict:
     encoded = json.dumps(existing, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) > 50_000:
         raise ValueError("RENDER-007 自訂 Preset 總資料量超過 50000 字元")
-    current_app.extensions["inktime_settings_mutation_service"].update(
-        "render.custom_photo_presets",
-        encoded,
+    current_app.extensions["inktime_settings_repository"].merge_render_preset(
+        existing[preset_id],
         changed_by=str(g.user["id"]),
         source_ip=request.remote_addr or "unknown",
     )
@@ -629,6 +638,8 @@ def publish_test_release():
     transport = str(request.form.get("transport", "custom")).strip()
     if transport not in {"custom", "stock_direct"}:
         abort(400, description="DEVICE-006 測試傳送邊界不合法")
+    if transport == "custom" and device.get("delivery_mode") == "stock_compat":
+        abort(409, description="DEVICE-008 Stock 裝置請選擇官方韌體")
     if transport != "stock_direct" and str(device.get("delivery_mode") or "") == "inktime_offline_schedule":
         abort(409, description="DEVICE-008 離線排程裝置尚不支援此一次性 Custom 測試，請使用正式離線準備")
     if transport == "stock_direct" and str(device.get("delivery_mode") or "") != "stock_compat":
@@ -735,6 +746,8 @@ def preview(photo_id: str):
     crop_x = request.args.get("crop_x", type=float)
     crop_y = request.args.get("crop_y", type=float)
     secondary_photo_id = str(request.args.get("secondary_id", "")).strip() or None
+    if secondary_photo_id == photo_id:
+        abort(400, description="RENDER-005 雙圖不可選取同一張照片")
     orientation = str(request.args.get("orientation", "")).strip() or None
     fit_mode = str(request.args.get("fit_mode", "")).strip() or None
     if orientation is not None and orientation not in FRAME_ORIENTATIONS:
@@ -768,8 +781,10 @@ def preview(photo_id: str):
         "quantized": quantized,
     }
     try:
+        from inktime.app.services.rendering import PreviewNeedsDecode
+        from inktime.app.domain.photos.formats import ImageSourceError
         fingerprint = render_service.preview_fingerprint(
-            photo_id,
+            photo_id, metadata_only=True,
             layout=layout,
             crop_x=crop_x,
             crop_y=crop_y,
@@ -779,6 +794,12 @@ def preview(photo_id: str):
             profile=profile_key if quantized else None,
             dither=requested_dither if quantized else None,
         )
+    except PreviewNeedsDecode:
+        return _start_preview_job("Renderer 背景 Preview", {
+            "operation": "library_preview", "arguments": arguments, "fingerprint": {}, "resolve_preview": True,
+        })
+    except ImageSourceError as exc:
+        return {"message": str(exc), "error_code": exc.code, "retryable": exc.retryable}, exc.status
     except KeyError:
         abort(404)
     except ValueError as exc:
@@ -814,8 +835,13 @@ def preview(photo_id: str):
     effective_orientation = "portrait" if layout_key in PORTRAIT_ONLY_LAYOUTS else orientation_key
     response = send_file(cached, mimetype="image/png", max_age=0)
     response.headers["Cache-Control"] = "no-store"
-    response.headers["X-InkTime-Layout"] = layout or str(settings.get("render.layout", "auto_photo"))
-    response.headers["X-InkTime-Orientation"] = effective_orientation
+    plan = fingerprint["render_plan"]
+    response.headers["X-InkTime-Requested-Layout"] = layout_key
+    response.headers["X-InkTime-Requested-Orientation"] = orientation_key
+    response.headers["X-InkTime-Layout"] = plan["layout"]
+    response.headers["X-InkTime-Orientation"] = plan.get("orientation", effective_orientation)
+    response.headers["X-InkTime-Pair-Spacing"] = plan.get("auto_pair_spacing") or "none"
+    response.headers["X-InkTime-Geometry"] = json.dumps(plan.get("geometry", {}), separators=(",", ":"))
     response.headers["X-InkTime-Renderer-Cache"] = "hit"
     if quantized:
         response.headers["X-InkTime-Requested-Dither"] = str(
@@ -914,12 +940,18 @@ def _history_response(selection: dict) -> dict:
     if selection.get("status") != "ok":
         return selection
     settings = current_app.extensions["inktime_settings_repository"]
+    from inktime.app.domain.rendering.palette import quantization_parameters
+
+    values = settings.get_many(["render.profile", "render.layout", "render.dither"])
+    profile = DISPLAY_PROFILES[values.get("render.profile", "safe_4c")]
+    dither = str(values.get("render.dither", "floyd_steinberg"))
     for candidate in selection["candidates"]:
         candidate["renderer"] = "server"
-        candidate["render_profile"] = str(settings.get("render.profile", "safe_4c"))
-        candidate["palette_version"] = str(settings.get("render.profile", "safe_4c"))
-        candidate["preset"] = str(settings.get("render.layout", "auto_photo"))
-        candidate["dither"] = str(settings.get("render.dither", "floyd_steinberg"))
+        candidate["render_profile"] = profile.key
+        candidate["palette_version"] = quantization_parameters(profile, dither, "oklab", 1.0)["palette_version"]
+        candidate["palette_source"] = "settings_estimate"
+        candidate["preset"] = str(values.get("render.layout", "auto_photo"))
+        candidate["dither"] = dither
         candidate["render_ms"] = None
     return selection
 
@@ -962,6 +994,11 @@ def publish_history_test_release():
     photo = current_app.extensions["inktime_photo_repository"].get_with_path(photo_id)
     if photo is None:
         abort(404, description="HISTORY-001 找不到照片")
+    expected = payload.get("source_sha256")
+    if not isinstance(expected, str) or len(expected) != 64 or photo["sha256"] != expected:
+        abort(409, description="HISTORY-002 照片已變更，請重新預覽")
+    if device["delivery_mode"] != "legacy_online":
+        abort(409, description="DEVICE-008 歷史測試需要線上自訂韌體")
     try:
         source = safe_join(Path(photo["root_path"]), str(photo["relative_path"]), decode_url=False)
     except UnsafePathError:
@@ -971,6 +1008,9 @@ def publish_history_test_release():
         token, photo_sha, suffix = workload.save_file(source, max_bytes=MAX_SIMULATOR_PHOTO_BYTES)
     except ValueError as exc:
         abort(413, description=str(exc))
+    if photo_sha != expected:
+        workload.delete_input(token, suffix=suffix)
+        abort(409, description="HISTORY-002 來源內容已變更，請重新掃描並預覽")
     job_settings = {
         "operation": "history_test_release",
         "input_token": token,
@@ -1149,4 +1189,4 @@ def upload_font():
             temporary_path.unlink(missing_ok=True)
     reference = manager.reference_for_upload(destination)
     _set_current_font(reference)
-    return {"name": destination.name, "reference": reference, "status": "active"}, 201
+    return {"name": destination.name, "reference": reference, "sha256": manager.digest(destination), "status": "active"}, 201

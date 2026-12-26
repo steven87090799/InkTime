@@ -140,6 +140,13 @@ def main() -> None:
     benchmark_seconds = time.perf_counter() - benchmark_started
     cpu_seconds = time.process_time() - cpu_started
 
+    integrity = database.integrity_check()
+    failures = [name for name, passed in (
+        ("lease_recovery", len(claimed) == min(8, PHOTO_COUNT) and recovered == len(claimed)),
+        ("no_new_after_cancel", no_new_after_cancel),
+        ("item_count", item_count == PHOTO_COUNT),
+        ("sqlite_integrity", integrity == "ok"),
+    ) if not passed]
     report = f"""# InkTime 100,000 筆效能驗收報告
 
 測試日期：{now}
@@ -157,7 +164,7 @@ def main() -> None:
 | Job Item 建立速度 | {PHOTO_COUNT / job_create_seconds:,.0f} 筆／秒（{PHOTO_COUNT / job_create_seconds * 60:,.0f} 筆／分鐘） |
 | Job Item 數 | {item_count:,} |
 | Worker 單次 claim | {len(claimed)}（有界上限 8） |
-| 重啟租約回收 | {recovery_ms:.2f} ms／{recovered} 筆 |
+| 重啟租約回收 | {recovery_ms:.2f} ms／回收 {recovered} 筆，預期 {len(claimed)} 筆 |
 | 取消後停止 claim | {"通過" if no_new_after_cancel else "失敗"} |
 | 量測期間最大 RSS | {rss_peak / 1024 / 1024:.2f} MiB |
 | 最大 RSS 相對基線增量 | {(rss_peak - rss_before) / 1024 / 1024:.2f} MiB |
@@ -166,13 +173,14 @@ def main() -> None:
 | 結束時子程序 | {children_after} |
 | 結束時 WAL | {wal_bytes:,} bytes（非峰值） |
 | 照片索引 | {", ".join(indexes)} |
-| SQLite 完整性 | {database.integrity_check()} |
+| SQLite 完整性 | {integrity} |
 
 ## 驗收判定
 
 - 工作建立採 500 筆批次寫入，Worker 每次只 claim `concurrency × 2`；不建立 100,000 個 Future。
 - UI 使用 LIMIT/OFFSET 與索引，不使用 100,000 個 SQL placeholder。
-- 租約逾時可回收到 `pending`；取消後 claim 回傳空集合，不會再送新請求。
+- 取消後領取檢查{"通過，未再領到工作" if no_new_after_cancel else "失敗，仍能領到工作"}。
+- 功能驗收{"失敗，請檢查 " + ", ".join(failures) if failures else "通過"}。效能數據另列供比較。
 - WAL、busy timeout、外鍵與正式 Migration 由共用 Database 連線層啟用。
 
 ## 已知瓶頸
@@ -184,6 +192,8 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(report, encoding="utf-8")
     print(report)
+    if failures:
+        raise SystemExit("功能驗收失敗 " + ", ".join(failures))
 
 
 if __name__ == "__main__":

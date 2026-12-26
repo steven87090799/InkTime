@@ -5,6 +5,7 @@ from inktime.app.domain.photos.formats import MAX_FILE_BYTES, MAX_SOURCE_PIXELS,
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import base64
+import builtins
 from hashlib import sha256
 import json
 import math
@@ -83,9 +84,9 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "category": "系統監控與除錯",
         "default": 14,
         "type": "integer",
-        "description": "WARNING 以上與重要事件保留天數",
+        "description": "WARNING 以上與重要事件至少保留 7 天",
         "risk": "DEBUG 採較短保留，避免資料庫膨脹",
-        "min": 1,
+        "min": 7,
         "max": 365,
         "restart": False,
     },
@@ -292,14 +293,14 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default": True,
         "type": "boolean",
         "description": "呼叫模型前先用本機特徵排除截圖與明顯低品質照片",
-        "risk": "最愛照片會略過預篩選；排除結果保留在照片分析紀錄且不會刪除原檔",
+        "risk": "最愛略過可調規則，明確截圖即使手動要求也不會送入模型；排除結果保留在照片分析紀錄且不會刪除原檔",
         "restart": False,
     },
     "analysis.prefilter_screenshots": {
         "category": "本機預篩選",
         "default": True,
         "type": "boolean",
-        "description": "依檔名、圖片尺寸、格式與相機 EXIF 判定並排除截圖",
+        "description": "調整疑似截圖的多重訊號篩選，明確截圖規則無法停用",
         "risk": "裁切成手機螢幕尺寸的相機照片可能被判定為截圖；可降低敏感度或停用",
         "restart": False,
     },
@@ -307,7 +308,7 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "category": "本機預篩選",
         "default": True,
         "type": "boolean",
-        "description": "至少同時出現兩項明顯缺陷時排除，例如模糊、過曝、欠曝、低對比或低解析度",
+        "description": "短邊不足 240 px 可直接排除。嚴重模糊或極端曝光須合併低對比判斷，文件需佐證",
         "risk": "本機規則只能判斷技術缺陷，不能可靠理解構圖、人物或回憶價值",
         "restart": False,
     },
@@ -981,8 +982,8 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "category": "渲染設定",
         "default": True,
         "type": "boolean",
-        "description": "照片含 GPS 時，在電子紙短文案下方顯示已保存的行政區或地區",
-        "risk": "優先使用行政區；無區界資料時顯示粗略城市，無 GPS 時留白",
+        "description": "頁尾顯示 GPS 對應的行政區與辨識地標。無 GPS 仍可顯示地標，關閉後兩者均隱藏",
+        "risk": "優先使用行政區；無區界資料時顯示粗略城市。無 GPS 時仍可能顯示高信心地標",
         "restart": False,
     },
     "render.location_max_distance_km": {
@@ -1537,7 +1538,7 @@ class SettingsRepository:
 
     def ensure_defaults(self) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with self.database.session() as connection:
+        with self.database.transaction(operation="settings_defaults") as connection:
             # Determine upgrade intent before inserting the new key.  A fresh
             # database starts seasonal; an existing installation keeps the
             # old ai_mode policy through the compatibility adapter.
@@ -1574,6 +1575,16 @@ class SettingsRepository:
                         local_processing_enabled=bool(existing.get("analysis.prefilter_enabled", True)),
                     )
                 )
+                # An interrupted legacy bootstrap can leave defaults without a
+                # policy. Never infer paid consent from an unowned partial set.
+                if (mode == "automatic_ai" and not any(row["updated_by"] for row in existing_rows)
+                        and not {"analysis.strategy", "analysis.prefilter_enabled", "render.profile"} <= existing.keys()):
+                    mode = "local_with_manual_ai"
+                    connection.execute(
+                        "INSERT INTO activity_events(source,source_id,severity,component,event,message,details_json,created_at) "
+                        "VALUES ('settings','partial-defaults','WARNING','settings','review_execution_mode',"
+                        "'初始化資料不完整，請人工確認 AI 執行模式','{}',?)", (now,)
+                    )
                 definition = SETTING_DEFINITIONS["analysis.execution_mode"]
                 connection.execute(
                     "INSERT OR IGNORE INTO settings(key,category,value_json,value_type,requires_restart,updated_at) VALUES (?,?,?,?,?,?)",
@@ -1747,6 +1758,22 @@ class SettingsRepository:
                 (max(1, min(int(limit), 200)),),
             ).fetchall()
         return [dict(row) | {"changed_keys_count": len(json.loads(row["changed_keys_json"]))} for row in rows]
+
+    def merge_render_preset(self, preset, *, changed_by, source_ip, only_new=False):
+        key = "render.custom_photo_presets"
+        with self.database.transaction() as connection:
+            values = json.loads(self._values_from_connection(connection)[key])
+            if not isinstance(values, dict):
+                raise ValueError("RENDER-007 自訂 Preset 格式不合法")
+            if only_new and preset["id"] in values:
+                return values[preset["id"]]
+            values[preset["id"]] = preset
+            encoded = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) > 50_000:
+                raise ValueError("RENDER-007 自訂 Preset 總資料量超過 50000 字元")
+            self.update_many_in_transaction(connection, {key: encoded}, changed_by=changed_by, source_ip=source_ip)
+        self.invalidate_runtime_cache()
+        return preset
 
     def _snapshot_record(self, snapshot_id: str, *, connection=None) -> dict[str, Any]:
         context = nullcontext(connection) if connection is not None else self.database.session()
@@ -2040,6 +2067,9 @@ class SettingsRepository:
             if not definition.get("runtime_wired", True):
                 raise PermissionError(f"{key} 尚未接上 Runtime，僅供唯讀")
             normalized[key] = self._coerce(key, value)
+        context = nullcontext(connection) if connection is not None else self.database.session()
+        with context as active_connection:
+            current = self._values_from_connection(active_connection)
         # Older API clients still submit analysis.ai_mode.  Treat that as an
         # explicit compatibility request for the new authority, never as an
         # implicit provider discovery rule.
@@ -2048,11 +2078,8 @@ class SettingsRepository:
 
             normalized["analysis.execution_mode"] = legacy_execution_mode(
                 normalized["analysis.ai_mode"],
-                local_processing_enabled=bool(normalized.get("analysis.prefilter_enabled", True)),
+                local_processing_enabled=bool(normalized.get("analysis.prefilter_enabled", current.get("analysis.prefilter_enabled", True))),
             )
-        context = nullcontext(connection) if connection is not None else self.database.session()
-        with context as active_connection:
-            current = self._values_from_connection(active_connection)
         merged = current | normalized
         self._validate_all(merged)
         changed = {key: value for key, value in normalized.items() if current.get(key) != value}
@@ -2333,6 +2360,9 @@ class SettingsRepository:
         context = nullcontext(connection) if connection is not None else self.database.session()
         with context as active_connection:
             current = self._values_from_connection(active_connection)
+            revisions = {row["key"]: row["updated_at"] for row in active_connection.execute(
+                "SELECT key,updated_at FROM settings"
+            ) if row["key"] in snapshot_changed_keys}
         unknown_keys = sorted(key for key in recorded_keys if key not in SETTING_DEFINITIONS)
         sensitive_unrestorable_keys = sorted(
             key
@@ -2368,6 +2398,9 @@ class SettingsRepository:
             }
             for key in sorted(changed)
         ]
+        preview_id = sha256(json.dumps(
+            [snapshot_id, diff, revisions], sort_keys=True, ensure_ascii=False
+        ).encode()).hexdigest()
         overwrites_later_changes = any(item["changed_since_snapshot"] for item in diff)
         return {
             "snapshot_id": snapshot_id,
@@ -2377,6 +2410,7 @@ class SettingsRepository:
             "sensitive_unrestorable_keys": sensitive_unrestorable_keys,
             "updates": changed,
             "diff": diff,
+            "preview_id": preview_id,
             "rollback_scope": "snapshot_changed_keys_only",
             "overwrites_changes_after_snapshot": overwrites_later_changes,
             "rollback_notice": (
@@ -2442,8 +2476,20 @@ class SecretStore:
             row = connection.execute("SELECT encrypted_value FROM secrets WHERE key=?", (key,)).fetchone()
         if row is None:
             return None
+        return self._decrypt(row["encrypted_value"])
+
+    def configured_keys(self, keys) -> builtins.set[str]:
+        """Check the same decryption contract as get() in one bounded query."""
+        with self.database.session() as connection:
+            rows = connection.execute(
+                "SELECT key,encrypted_value FROM secrets WHERE key IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(keys)),),
+            ).fetchall()
+        return {row["key"] for row in rows if self._decrypt(row["encrypted_value"])}
+
+    def _decrypt(self, encrypted_value: bytes) -> str:
         try:
-            value = self.cipher.decrypt(bytes(row["encrypted_value"])).decode("utf-8")
+            value = self.cipher.decrypt(bytes(encrypted_value)).decode("utf-8")
             register_secret(value)
             return value
         except InvalidToken as exc:

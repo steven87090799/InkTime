@@ -285,7 +285,7 @@ class PhotoAnalysisRetentionRepository:
         current_specs: Iterable[str] = (),
     ) -> dict[str, Any]:
         fingerprints, specs = self._identities(current_fingerprints, current_specs)
-        with self.database.session() as connection:
+        with self.database.transaction(immediate=False, operation="retention_preview") as connection:
             return self._inventory_with_connection(connection, fingerprints, specs)
 
     def prune_batch(

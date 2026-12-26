@@ -110,7 +110,7 @@ def review_photo(photo_id: str):
 @bp.get("/api/v1/review/photos/<photo_id>/thumbnail")
 @login_required
 def review_thumbnail(photo_id: str):
-    if _repository().get(photo_id) is None:
+    if not _repository().exists(photo_id):
         abort(404, description="REVIEW-404 找不到照片縮圖")
     return photo_derivative_response(photo_id, 512, invalid_path_status=400)
 

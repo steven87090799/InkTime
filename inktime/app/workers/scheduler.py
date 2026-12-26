@@ -108,21 +108,20 @@ class SchedulerRunner:
     def _run_observability(self, observability, monotonic_now: float) -> None:
         """Run observability work only when its own deadline is due."""
 
-        if monotonic_now - self.last_observability_heartbeat_at >= OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS:
-            self._safe_step(
-                "observability_heartbeat",
-                lambda: observability.heartbeat("scheduler"),
-            )
-            self.last_observability_heartbeat_at = monotonic_now
-        if monotonic_now - self.last_observability_tick_at >= OBSERVABILITY_TICK_INTERVAL_SECONDS:
-            self._safe_step(
-                "observability_tick",
-                lambda: observability.tick(include_platform=False, include_cleanup=False),
-            )
-            self.last_observability_tick_at = monotonic_now
-        if monotonic_now - self.last_observability_platform_at >= OBSERVABILITY_PLATFORM_INTERVAL_SECONDS:
-            self._safe_step("observability_platform", observability.platform_tick)
-            self.last_observability_platform_at = monotonic_now
+        for name, interval, action in (
+            ("heartbeat", OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS, lambda: observability.heartbeat("scheduler")),
+            ("tick", OBSERVABILITY_TICK_INTERVAL_SECONDS, lambda: observability.tick(include_platform=False, include_cleanup=False)),
+            ("platform", OBSERVABILITY_PLATFORM_INTERVAL_SECONDS, lambda: observability.platform_tick()),
+        ):
+            key = f"last_observability_{name}_at"
+            retry = f"_observability_{name}_retry"
+            if monotonic_now - getattr(self, key) < interval or monotonic_now < getattr(self, retry, 0):
+                continue
+            if self._safe_step(f"observability_{name}", action):
+                setattr(self, key, monotonic_now)
+                setattr(self, retry, 0)
+            else:
+                setattr(self, retry, monotonic_now + min(interval, 30 if name == "platform" else 5))
 
     def request_stop(self, *_args) -> None:
         self.stop.set()
@@ -185,7 +184,10 @@ class SchedulerRunner:
         schedule_repository = self.app.extensions["inktime_schedule_repository"]
         job_repository = self.app.extensions["inktime_job_repository"]
         for task in schedule_repository.due(now):
-            active_job = job_repository.active_dedupe_job(f"scheduled:{task['key']}")
+            key = f"scheduled:{task['key']}"
+            if task["kind"] == "analysis":
+                key += ":" + str(task.get("retry_occurrence_at") or task["next_run"])
+            active_job = job_repository.active_dedupe_job(key)
             if active_job is not None:
                 if str(active_job["status"]) == "pending":
                     try:
@@ -455,7 +457,8 @@ class SchedulerRunner:
                     if (target_date > local_now.date() and seasonal is not None and seasonal.enabled()
                             and seasonal.preparation_target(local_now, device_id=device_id) is None):
                         skip_target_dates.add(target_iso)
-                        retry_deadline = authoritative_now + timedelta(minutes=5)
+                        candidate = authoritative_now + timedelta(minutes=5)
+                        retry_deadline = min(retry_deadline, candidate) if retry_deadline else candidate
                         continue
                     dedupe_key = (
                         f"offline-prepare:{device['id']}:{target_iso}:{int(device['config_version'])}"
@@ -522,26 +525,14 @@ class SchedulerRunner:
                                 else finalizer_retry_deadline
                             )
                             continue
-                    transient_state = offline_schedules.transient_recovery_for_device(
-                        device_id=str(device["id"]),
-                        target_date=target_iso,
-                        config_version=int(device["config_version"]),
+                    transient_deadline = offline_schedules.transient_retry_deadline(
+                        device_id=str(device["id"]), target_date=target_iso,
+                        config_version=int(device["config_version"]), now=authoritative_now,
                     )
-                    if transient_state is not None:
-                        try:
-                            transient_deadline = datetime.fromisoformat(
-                                str(transient_state["next_retry_at"])
-                            )
-                            if transient_deadline.tzinfo is None:
-                                transient_deadline = transient_deadline.replace(tzinfo=timezone.utc)
-                        except (KeyError, TypeError, ValueError):
-                            transient_deadline = authoritative_now + timedelta(
-                                seconds=OFFLINE_PREPARE_RETRY_INTERVAL_SECONDS
-                            )
-                        if authoritative_now < transient_deadline.astimezone(timezone.utc):
-                            skip_target_dates.add(target_iso)
-                            retry_deadline = min(retry_deadline, transient_deadline) if retry_deadline else transient_deadline
-                            continue
+                    if transient_deadline is not None and authoritative_now < transient_deadline:
+                        skip_target_dates.add(target_iso)
+                        retry_deadline = min(retry_deadline, transient_deadline) if retry_deadline else transient_deadline
+                        continue
                     terminal_outcome = offline_schedules.terminal_outcome_for_device(
                         device_id=str(device["id"]),
                         target_date=target_iso,
@@ -676,27 +667,27 @@ class SchedulerRunner:
                 )
                 continue
             try:
-                if retry_deadline is None:
-                    retry_deadline = datetime.fromisoformat(
-                        offline_schedules.next_prepare_deadline(
-                            now=authoritative_now,
-                            timezone_name=timezone_name,
-                            schedule_times=schedule,
-                            prefetch_lead_minutes=int(device["prefetch_lead_minutes"] or 0),
-                            server_margin_minutes=server_margin,
-                            future_prepare_hour_local=future_prepare_hour,
-                            sync_strategy=str(device["sync_strategy"] or "first_display_lead"),
-                            sync_time=device["sync_time"],
-                            minimum_gap_minutes=int(
-                                device["minimum_schedule_gap_minutes"] or MINIMUM_SCHEDULE_GAP_MINUTES
-                            ),
-                            maximum_slots=resolve_offline_schedule_max_slots(
-                                {"offline_schedule_max_slots": device["offline_schedule_max_slots"]}
-                            ),
-                            skip_target_dates=tuple(skip_target_dates),
-                            dated_schedule_times=dated_schedule_times,
-                        )
+                policy_deadline = datetime.fromisoformat(
+                    offline_schedules.next_prepare_deadline(
+                        now=authoritative_now,
+                        timezone_name=timezone_name,
+                        schedule_times=schedule,
+                        prefetch_lead_minutes=int(device["prefetch_lead_minutes"] or 0),
+                        server_margin_minutes=server_margin,
+                        future_prepare_hour_local=future_prepare_hour,
+                        sync_strategy=str(device["sync_strategy"] or "first_display_lead"),
+                        sync_time=device["sync_time"],
+                        minimum_gap_minutes=int(
+                            device["minimum_schedule_gap_minutes"] or MINIMUM_SCHEDULE_GAP_MINUTES
+                        ),
+                        maximum_slots=resolve_offline_schedule_max_slots(
+                            {"offline_schedule_max_slots": device["offline_schedule_max_slots"]}
+                        ),
+                        skip_target_dates=tuple(skip_target_dates),
+                        dated_schedule_times=dated_schedule_times,
                     )
+                )
+                retry_deadline = min(retry_deadline, policy_deadline) if retry_deadline else policy_deadline
                 if retry_deadline.tzinfo is None:
                     retry_deadline = retry_deadline.replace(tzinfo=timezone.utc)
                 if retry_deadline <= authoritative_now:
@@ -723,25 +714,28 @@ class SchedulerRunner:
         *,
         force: bool = False,
         trigger_source: str = "scheduler",
-    ) -> None:
+        request_key: str | None = None,
+    ) -> dict | None:
         is_scheduled = trigger_source == "scheduler"
         config = dict(task["config"])
         if not force and not self._within_window(task, now):
             self.app.extensions["inktime_schedule_repository"].record_failure(
                 task, "目前不在允許執行時段，已延後", now
             )
-            return
+            return None
         scheduled_at = datetime.fromisoformat(str(task["next_run"])) if task.get("next_run") else now
         if not force and not config.get("catch_up", True) and (now - scheduled_at).total_seconds() > 300:
             self.app.extensions["inktime_schedule_repository"].mark_enqueued(task, now)
-            return
+            return None
         if not force and config.get("delay_high_load") and self._high_load():
             self.app.extensions["inktime_schedule_repository"].record_failure(
                 task, "NAS 目前負載偏高，已延後執行", now
             )
-            return
+            return None
         repository = self.app.extensions["inktime_job_repository"]
-        dedupe_key = f"scheduled:{task['key']}" if is_scheduled else None
+        dedupe_key = f"scheduled:{task['key']}" if is_scheduled else request_key
+        if request_key and (existing := repository.get_by_dedupe_key(request_key)):
+            return {"status": "enqueued", "job_id": str(existing["id"])}
         common = {
             "timeout_seconds": int(task["timeout_seconds"]),
             "trigger_source": trigger_source,
@@ -752,7 +746,7 @@ class SchedulerRunner:
         if is_scheduled:
             common.update(
                 scheduled_task=task["key"],
-                scheduled_occurrence_at=str(task["next_run"]),
+                scheduled_occurrence_at=str(task.get("retry_occurrence_at") or task["next_run"]),
             )
         if task["kind"] == "scan":
             root_path = str(
@@ -773,6 +767,7 @@ class SchedulerRunner:
                     "build_thumbnails": bool(config.get("build_thumbnails", True)),
                     "trigger_source": trigger_source,
                     "disk_batch_size": int(config.get("batch_size", 500)),
+                    "check_missing": bool(config.get("check_missing", True)),
                     "missing_threshold_percent": float(config.get("missing_safe_percent", 10)),
                 },
             )
@@ -788,17 +783,19 @@ class SchedulerRunner:
         elif task["kind"] == "analysis":
             if config.get("mode") == "disabled" and not force:
                 self.app.extensions["inktime_schedule_repository"].mark_enqueued(task, now)
-                return
+                return None
             strategy = normalize_analysis_strategy(str(config.get("strategy", "single")))
             settings = self.app.extensions["inktime_settings_repository"]
             if execution_mode(settings) == "seasonal_ai" and strategy != "local":
                 seasonal = self.app.extensions["inktime_seasonal_analysis_service"]
                 target = seasonal.preparation_target(now)
-                if target is not None:
-                    seasonal.ensure(target)
+                result = (seasonal.ensure(target, request_key=request_key) if target is not None and request_key
+                          else seasonal.ensure(target) if target is not None
+                          else {"reason": seasonal.waiting_reason(now), "job_id": None})
                 if is_scheduled:
                     self.app.extensions["inktime_schedule_repository"].mark_enqueued(task, now)
-                return
+                return dict(result, status="enqueued" if result.get("job_id") else
+                            "waiting" if result.get("reason") or result.get("waiting") else "no_work")
             if execution_mode(settings) == "disabled" or (
                 strategy != "local" and not permits_automatic_ai(execution_mode(settings))
             ):
@@ -821,7 +818,10 @@ class SchedulerRunner:
                 created_by="system",
                 budget_limit=None,
                 priority=3,
-                dedupe_key=f"{dedupe_key}:{task['next_run']}" if is_scheduled else None,
+                dedupe_key=f"{dedupe_key}:{common['scheduled_occurrence_at']}" if is_scheduled else request_key,
+                created_before=(now.astimezone(timezone.utc) - timedelta(
+                    minutes=int(config.get("new_photo_delay_minutes", 0)),
+                )).isoformat(),
             )
         else:
             job_id = repository.create_maintenance(
@@ -848,6 +848,8 @@ class SchedulerRunner:
                 "priority": repository.get(job_id)["priority"],
             },
         )
+
+        return {"status": "enqueued", "job_id": job_id}
 
     @staticmethod
     def _high_load() -> bool:

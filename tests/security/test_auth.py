@@ -44,15 +44,22 @@ def test_blank_password_is_rejected(app, password):
 
 
 @pytest.mark.parametrize("password", ["1", "1234", "0000", "short-pass"])
-def test_simple_password_can_create_authenticate_and_change(app, password):
+def test_new_password_minimum_and_legacy_login(app, password):
+    from werkzeug.security import generate_password_hash
+
     repository = app.extensions["inktime_auth_repository"]
-    user_id = repository.create_user("simple-password-user", password)
+    with pytest.raises(AuthValidationError):
+        repository.create_user("simple-password-user", password)
+    user_id = repository.create_user("simple-password-user", "long-enough-password")
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(password), user_id))
     assert repository.authenticate("simple-password-user", password)["id"] == user_id
-    repository.change_password(user_id, password, "00")
-    assert repository.authenticate("simple-password-user", password) is None
-    assert repository.authenticate("simple-password-user", "00")["id"] == user_id
-    repository.reset_password(user_id, "7")
-    assert repository.authenticate("simple-password-user", "7")["id"] == user_id
+    with pytest.raises(AuthValidationError):
+        repository.change_password(user_id, password, "00")
+    with pytest.raises(AuthValidationError):
+        repository.reset_password(user_id, "7")
+    repository.change_password(user_id, password, "123456789012345")
+    assert repository.authenticate("simple-password-user", "123456789012345")["id"] == user_id
 
 
 @pytest.mark.parametrize(
@@ -239,9 +246,18 @@ def test_session_logout(client, app):
     create_admin(app)
     login(client)
     assert client.get("/dashboard").status_code == 200
+    cookie = client.get_cookie(app.config["SESSION_COOKIE_NAME"])
+    other = app.test_client()
+    login(other)
     response = client.post("/logout", data={"csrf_token": csrf(client)})
     assert response.status_code == 302
     assert client.get("/dashboard").status_code == 302
+
+    client.set_cookie(cookie.key, cookie.value)
+    assert client.get("/dashboard").status_code == 302
+    assert other.get("/dashboard").status_code == 200
+    other.post("/logout", data={"csrf_token": csrf(other), "scope": "all"})
+    assert other.get("/dashboard").status_code == 302
 
 
 def test_disabled_user_existing_session_is_revoked(client, app):

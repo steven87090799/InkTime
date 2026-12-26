@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 
 from inktime.app.db import Database
+from inktime.app.providers.base import compatible_rejection_confirmed
 from inktime.app.providers.base import Usage, request_definitely_not_sent, openai_request_rejected
 from inktime.app.repositories.billable_operations import BillableOperationRepository, paid_operation_lock_name
 import hashlib
@@ -91,10 +92,25 @@ class BudgetService:
             OR {prefix}status IN ('completed','success')
         )"""
 
-    def snapshot(self, job_id: str | None = None, photo_id: str | None = None) -> dict:
+    def snapshot(self, job_id: str | None = None, photo_id: str | None = None, *, exclude_reservation=None) -> dict:
         evidence = self._billable_evidence_sql()
         periods = usage_periods(str(self.settings.get("general.timezone", "Asia/Taipei")))
+        reserve = max(0.01, min(100.0, float(self.settings.get("budget.unknown_request_reserve", 0.25))))
         with self.database.session() as connection:
+            overlap = connection.execute(
+                f"""SELECT
+                    TOTAL(CASE WHEN julianday(u.started_at)>=julianday(?) AND julianday(u.started_at)<julianday(?)
+                               THEN MIN(r.amount,?) ELSE 0 END),
+                    TOTAL(CASE WHEN julianday(u.started_at)>=julianday(?) AND julianday(u.started_at)<julianday(?)
+                               THEN MIN(r.amount,?) ELSE 0 END)
+                    FROM budget_reservations r JOIN api_usage u ON u.operation_id=CASE WHEN substr(r.id,1,7)='vision:' THEN substr(r.id,8) ELSE r.id END
+                    WHERE r.state='active' AND r.id IS NOT ?
+                      AND u.cost_source='unknown' AND {self._billable_evidence_sql("u")}
+                      AND u.provider_id=r.provider_id AND u.job_id IS r.job_id AND u.photo_id IS r.photo_id""",
+                (periods["day_start"], periods["day_end"], reserve, periods["month_start"],
+                 periods["month_end"], reserve, exclude_reservation),
+            ).fetchone()
+
             def totals(where: str, parameters: tuple = ()) -> tuple[float, int]:
                 result = connection.execute(
                     f"SELECT COALESCE(SUM(CASE WHEN cost_source<>'unknown' "
@@ -106,11 +122,11 @@ class BudgetService:
                 return float(result[0]), int(result[1])
 
             daily_known, daily_unknown = totals(
-                "julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
+                "started_at GLOB '????-??-??*' AND julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
                 (periods["day_start"], periods["day_end"]),
             )
             monthly_known, monthly_unknown = totals(
-                "julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
+                "started_at GLOB '????-??-??*' AND julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
                 (periods["month_start"], periods["month_end"]),
             )
             photo_known, photo_unknown = totals("photo_id=?", (photo_id,))
@@ -132,11 +148,16 @@ class BudgetService:
                 "SELECT COALESCE(SUM(amount),0) total, "
                 "COALESCE(SUM(CASE WHEN job_id=? THEN amount ELSE 0 END),0) job, "
                 "COALESCE(SUM(CASE WHEN photo_id=? THEN amount ELSE 0 END),0) photo "
-                "FROM budget_reservations WHERE state='active'",
-                (job_id, photo_id),
+                "FROM budget_reservations WHERE state='active' AND id IS NOT ?",
+                (job_id, photo_id, exclude_reservation),
             ).fetchone()
 
-        reserve = max(0.01, min(100.0, float(self.settings.get("budget.unknown_request_reserve", 0.25))))
+            batch_share = connection.execute(
+                "SELECT TOTAL(r.amount * 1.0 / b.total_items) FROM analysis_batch_items i "
+                "JOIN analysis_batches b ON b.id=i.batch_id JOIN budget_reservations r ON r.id='batch:'||b.id "
+                "WHERE i.photo_id=? AND r.state='active' AND r.id IS NOT ?",
+                (photo_id, exclude_reservation),
+            ).fetchone()[0] if photo_id else 0
         job_limit = float(job["budget_limit"]) if job and job["budget_limit"] is not None else None
         snapshot = {
             "daily_known": daily_known,
@@ -149,14 +170,16 @@ class BudgetService:
             "job_unknown_count": job_unknown,
             "unknown_count": int(unknown_count),
             "unknown_request_reserve": reserve,
-            "daily_effective": daily_known + daily_unknown * reserve + float(reservations["total"]),
-            "monthly_effective": monthly_known + monthly_unknown * reserve + float(reservations["total"]),
+            "daily_effective": daily_known + daily_unknown * reserve + float(reservations["total"]) - overlap[0],
+            "monthly_effective": monthly_known + monthly_unknown * reserve + float(reservations["total"]) - overlap[1],
+            "daily_unknown_overlap": overlap[0], "monthly_unknown_overlap": overlap[1],
+            "overlap_policy": "同一操作保留較高風險金額，批次及未能配對者分列",
             "reserved": float(reservations["total"]),
             # Unknown usage stays visible and contributes to installation-wide
             # daily/monthly risk.  It must not permanently poison one photo or
             # a later Job, especially after routing moves to a different
             # Provider that reports an authoritative cost.
-            "photo_effective": photo_known + float(reservations["photo"]),
+            "photo_effective": photo_known + float(reservations["photo"]) + batch_share,
             "job_effective": job_known + float(reservations["job"]),
             "job_limit": job_limit,
         }
@@ -175,25 +198,99 @@ class BudgetService:
         if guard.exists():
             raise BudgetExceeded("資料庫還原後須先核對供應商帳務與未完成 Batch，請至付費操作對帳頁解除暫停")
 
-    def reserve(self, reservation_id: str, amount: float, *, job_id=None, photo_id=None, provider_id=None) -> None:
+    @staticmethod
+    def _check_shard(connection, batch_id, amount, maximum):
+        # The shard uses a uniform estimate per line. Reuse its immutable
+        # item mapping, keeping one financial reservation for the whole shard.
+        exceeded = connection.execute(
+            """WITH requested AS (
+                 SELECT photo_id, COUNT(*) AS n FROM analysis_batch_items WHERE batch_id=? GROUP BY photo_id
+               )
+               SELECT 1 FROM requested q WHERE q.photo_id IS NULL OR
+                 q.n * ? / (SELECT SUM(n) FROM requested)
+                 + (SELECT TOTAL(COALESCE(actual_cost,estimated_cost)) FROM api_usage
+                    WHERE photo_id=q.photo_id AND cost_source<>'unknown')
+                 + (SELECT TOTAL(cost) FROM usage_cost_archive WHERE photo_id=q.photo_id)
+                 + (SELECT TOTAL(amount) FROM budget_reservations WHERE photo_id=q.photo_id AND state='active')
+                 + (SELECT TOTAL(r.amount*1.0/b.total_items) FROM analysis_batch_items i
+                    JOIN analysis_batches b ON b.id=i.batch_id
+                    JOIN budget_reservations r ON r.id='batch:'||b.id
+                    WHERE i.photo_id=q.photo_id AND b.id<>? AND r.state='active') > ? LIMIT 1""",
+            (batch_id, float(amount), batch_id, maximum),
+        ).fetchone()
+        if exceeded:
+            raise BudgetExceeded("Batch 單張預留金額超過可用預算")
+
+    def reserve(self, reservation_id: str, amount: float, *, job_id=None, photo_id=None,
+                provider_id=None, batch_owner=None, batch_quote=None) -> None:
         self.assert_restore_reconciled()
         """Serialize projected-budget checks with every new paid reservation."""
         if not math.isfinite(amount) or amount < 0:
             raise ValueError("Invalid budget reservation")
         with self.database.transaction(operation="budget_reserve") as connection:
-            if connection.execute("SELECT 1 FROM budget_reservations WHERE id=? AND state='active'", (reservation_id,)).fetchone():
+            prior = connection.execute(
+                "SELECT * FROM budget_reservations WHERE id=? AND state='active'", (reservation_id,),
+            ).fetchone()
+            if prior and (prior["provider_id"], prior["job_id"], prior["photo_id"]) != (provider_id, job_id, photo_id):
+                raise BudgetExceeded("原預留身分不符，須先對帳")
+            if prior and not batch_owner:
+                if amount != prior["amount"]:
+                    raise BudgetExceeded("未決請求的預留金額不可改寫")
                 return
+            limits = self.settings.get_many(
+                ["budget.daily_stop", "budget.monthly_stop", "budget.photo_max", "budget.max_tokens"],
+                defaults={"budget.daily_stop": 10, "budget.monthly_stop": 100, "budget.photo_max": .25,
+                          "budget.max_tokens": 8000}, fresh=True,
+            )
+            if photo_id and job_id:
+                job = connection.execute(
+                    "SELECT settings_json,analysis_spec_json FROM jobs WHERE id=?", (job_id,),
+                ).fetchone()
+                if job:
+                    import json
+                    from inktime.app.repositories.photos import PhotoRepository
+
+                    settings = json.loads(job["settings_json"])
+                    if not settings.get("force_ai") or settings.get("source") == "ai-mode":
+                        policy = json.loads(job["analysis_spec_json"] or "{}").get("ai_execution_policy") or {}
+                        keys = ["analysis.ai_daily_photo_limit", "analysis.ai_monthly_photo_limit", "general.timezone"]
+                        cfg = self.settings.get_many(keys, fresh=True)
+                        def cap(period):
+                            live = int(cfg[f"analysis.ai_{period}_photo_limit"] or 0)
+                            frozen = int(policy.get(f"{period}_photo_limit") or 0)
+                            return min((n for n in (live, frozen) if n > 0), default=0)
+                        if not PhotoRepository.available_slots(
+                            connection, usage_periods(str(cfg["general.timezone"] or "Asia/Taipei")),
+                            cap("daily"), cap("monthly"), photo_id=photo_id,
+                        ):
+                            raise BudgetExceeded("已達 AI 每日或每月照片上限")
+            if batch_owner:
+                batch_id = reservation_id.removeprefix("batch:")
+                shard = connection.execute(
+                    "SELECT * FROM analysis_batches WHERE id=? AND side_effect_owner=? "
+                    "AND side_effect_lease_until>? AND remote_batch_id IS NULL "
+                    "AND status IN ('uploading','submitting') AND provider_id=? AND job_id IS ? "
+                    "AND total_items>0 AND total_items=(SELECT COUNT(*) FROM analysis_batch_items WHERE batch_id=?)",
+                    (batch_id, batch_owner, datetime.now(timezone.utc).isoformat(), provider_id, job_id, batch_id),
+                ).fetchone()
+                if not shard or batch_quote is None:
+                    raise BudgetExceeded("Batch 未持有有效送出權限，保留原預留")
+                amount = batch_quote(connection, shard, limits) * shard["total_items"]
+                if not math.isfinite(amount) or amount < 0:
+                    raise BudgetExceeded("Batch 估價無效")
+                if limits["budget.photo_max"] > 0:
+                    self._check_shard(connection, batch_id, amount, limits["budget.photo_max"])
             native = self.openai.is_openai(provider_id)
             if self.openai.enabled() and native:
-                self.openai.assert_reserve(amount, provider_id=provider_id)
+                self.openai.assert_reserve(amount, provider_id=provider_id, exclude_reservation=reservation_id)
             dedicated = self._dedicated_lane(job_id, provider_id)
-            snapshot = self.snapshot(job_id, photo_id)
+            snapshot = self.snapshot(job_id, photo_id, exclude_reservation=reservation_id)
             if snapshot["job_limit"] is not None and snapshot["job_effective"] + amount > snapshot["job_limit"]:
                 raise BudgetExceeded("付費請求預留金額超過工作預算")
             for current, maximum in (
-                (snapshot["daily_effective"], 0 if dedicated else float(self.settings.get("budget.daily_stop", 10))),
-                (snapshot["monthly_effective"], 0 if dedicated else float(self.settings.get("budget.monthly_stop", 100))),
-                (snapshot["photo_effective"], float(self.settings.get("budget.photo_max", 0.25)) if photo_id else 0),
+                (snapshot["daily_effective"], 0 if dedicated else float(limits["budget.daily_stop"])),
+                (snapshot["monthly_effective"], 0 if dedicated else float(limits["budget.monthly_stop"])),
+                (snapshot["photo_effective"], float(limits["budget.photo_max"]) if photo_id else 0),
                 (snapshot["job_effective"], snapshot["job_limit"] or 0),
             ):
                 if maximum > 0 and current + amount > maximum:
@@ -220,7 +317,15 @@ class BudgetService:
                 and getattr(provider, "kind", None) == "openai" and self.openai.enabled()
                 and self.settings.get("analysis.openai_backfill_policy", "oldest") != "oldest"):
             raise OpenAIBudgetExceeded("review", "請先確認此 OpenAI 模型的價格，才能使用每月額度")
-        return max(0.0, float(estimate)) if estimate is not None else floor
+        if estimate is not None and math.isfinite(estimate) and estimate > 0:
+            return float(estimate)
+        kind = getattr(provider, "kind", None)
+        options = getattr(provider, "options", {}) or {}
+        caps = options.get("max_price", {})
+        if kind == "ollama" or (kind == "openrouter" and options.get("free_only")
+                                 and all(caps.get(key) == 0 for key in ("prompt", "completion", "request", "image"))):
+            return 0.0
+        return floor
 
     def call(self, provider, method: str, **kwargs):
         """Shared paid-call gate for diagnostics and live benchmark subrequests."""
@@ -249,9 +354,9 @@ class BudgetService:
             try:
                 response = function(**kwargs)
             except Exception as error:
-                if request_definitely_not_sent(error) or openai_request_rejected(provider, error):
+                if request_definitely_not_sent(error) or (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
                     self.release(reservation_id)
-                    if openai_request_rejected(provider, error):
+                    if (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
                         operations.finish_rejected(operation_id, error)
                     else:
                         operations.finish(operation_id, not_sent=True)
@@ -279,6 +384,9 @@ class BudgetService:
     def assert_request_allowed(self, job_id: str | None, photo_id: str | None) -> None:
         self.assert_restore_reconciled()
         usage = self.snapshot(job_id, photo_id)
+        self.assert_snapshot_allowed(job_id, usage)
+
+    def assert_snapshot_allowed(self, job_id: str | None, usage: dict) -> None:
         dedicated = self._dedicated_lane(job_id)
         checks = (
             (

@@ -81,7 +81,7 @@ def test_name_edit_increments_form_version_and_rejects_stale_form(app):
                   rotation=device["rotation"], panel_profile=device["panel_profile"])
     assert devices.update(device_id, name="first editor", expected_config_version=device["config_version"], **values)
     assert devices.get(device_id)["config_version"] == device["config_version"] + 1
-    with pytest.raises(ValueError, match="其他管理員"):
+    with pytest.raises(ValueError, match="DEVICE-CONFIG-CONFLICT"):
         devices.update(device_id, name="stale editor", expected_config_version=device["config_version"], **values)
     assert devices.get(device_id)["name"] == "first editor"
 

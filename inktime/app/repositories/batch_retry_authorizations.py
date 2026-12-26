@@ -1,4 +1,5 @@
 """Explicit, item-scoped authorization for the existing Retry Failed action."""
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -48,8 +49,8 @@ class BatchRetryAuthorizationRepository:
             )
         return token, list(dict.fromkeys(str(item["photo_id"]) for item in failed))
 
-    def bind(self, token, job_id):
-        with self.database.transaction() as connection:
+    def bind(self, token, job_id, *, connection=None):
+        with (self.database.transaction() if connection is None else nullcontext(connection)) as connection:
             if connection.execute(
                 "SELECT 1 FROM analysis_batch_retry_authorizations WHERE authorization_id=? "
                 "AND retry_job_id IS NOT NULL AND retry_job_id<>? LIMIT 1", (token, job_id),

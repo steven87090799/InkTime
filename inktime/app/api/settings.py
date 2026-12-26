@@ -248,21 +248,21 @@ def _apply_runtime_settings() -> None:
     current_app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=int(policy["security.session_minutes"]))
 
 
-def _bounded_counts() -> dict[str, int]:
+def _bounded_counts() -> dict[str, int | None]:
     database = current_app.extensions["inktime_database"]
     queries = {
         "affected_device_count": "SELECT COUNT(*) FROM devices WHERE enabled=1",
         "affected_photo_estimate": "SELECT COUNT(*) FROM photos",
         "affected_release_count": "SELECT COUNT(*) FROM releases",
     }
-    result: dict[str, int] = {}
+    result: dict[str, int | None] = {}
     with database.session() as connection:
         for key, sql in queries.items():
             try:
                 row = connection.execute(sql).fetchone()
                 result[key] = min(int(row[0]) if row else 0, 10_000_000)
             except Exception:
-                result[key] = 0
+                result[key] = None
     return result
 
 
@@ -279,6 +279,8 @@ def _impact(changed: dict[str, object]) -> dict[str, object]:
         for key in known
         if not SETTING_DEFINITIONS[key]["runtime_wired"]
     ]
+    if any(n is None for n in counts.values()):
+        warnings.append("部分影響數量查詢失敗，缺值表示未知，請稍後重新估算。")
     if "analysis.ai_mode" in known and known["analysis.ai_mode"] == "full_library":
         warnings.append("完整照片庫 AI 分析屬高風險變更；套用前需再次確認")
     if any(
@@ -447,6 +449,7 @@ def rollback_settings(snapshot_id: str):
     try:
         result = current_app.extensions["inktime_settings_mutation_service"].rollback(
             snapshot_id,
+            preview_id=str(payload.get("preview_id") or ""),
             changed_by=g.user["id"],
             source_ip=request.remote_addr or "unknown",
             reason=str(payload.get("reason") or "") or None,
@@ -454,7 +457,7 @@ def rollback_settings(snapshot_id: str):
     except KeyError:
         abort(404, description="SET-004 找不到設定 Snapshot")
     except ValueError as exc:
-        abort(400, description=f"SET-002 {exc}")
+        abort(409 if str(exc).startswith("CONFIG_CONFLICT") else 400, description=f"SET-002 {exc}")
     _apply_runtime_settings()
     return {"status": "ok"} | result
 
@@ -535,7 +538,7 @@ def _protected_import_reason(key: str) -> str | None:
     return None
 
 
-def _import_preview(document: object) -> dict[str, object]:
+def _import_preview(document: object, *, accepted_updates: dict | None = None) -> dict[str, object]:
     if not isinstance(document, dict):
         raise ValueError("匯入內容必須是 JSON 物件")
     if document.get("format") != "inktime-settings":
@@ -556,6 +559,8 @@ def _import_preview(document: object) -> dict[str, object]:
         if str(key) in SETTING_DEFINITIONS and str(key) not in blocked_keys
     }
     repository = current_app.extensions["inktime_settings_repository"]
+    if accepted_updates is not None:
+        accepted_updates.update(accepted)
     changed, _current, _merged = repository.prepare_updates(accepted, reject_control_center=True)
     return {
         "valid": True,
@@ -584,9 +589,10 @@ def import_settings():
     if payload.get("confirm") is not True:
         abort(400, description="SET-006 匯入需要明確確認")
     try:
-        preview = _import_preview(payload.get("document"))
+        accepted: dict = {}
+        preview = _import_preview(payload.get("document"), accepted_updates=accepted)
         result = current_app.extensions["inktime_settings_mutation_service"].update_many(
-            preview["changes"],
+            accepted,
             changed_by=g.user["id"],
             source_ip=request.remote_addr or "unknown",
             reason=str(payload.get("reason") or "匯入設定")[:500],
@@ -687,7 +693,8 @@ def save_provider():
             model = validate_model_id(kind, payload.get("model"), base_url=payload["base_url"])
             payload["model"] = model or None
         payload["enabled"] = json_bool(payload, "enabled", default=True, error_prefix="SET-003")
-        payload["supports_vision"] = json_bool(payload, "supports_vision", default=True, error_prefix="SET-003")
+        if "supports_vision" in payload:
+            payload["supports_vision"] = json_bool(payload, "supports_vision", error_prefix="SET-003")
         payload["supports_batch"] = json_bool(payload, "supports_batch", default=False, error_prefix="SET-003")
         payload["supports_json_schema"] = json_bool(
             payload, "supports_json_schema", default=True, error_prefix="SET-003"
@@ -720,6 +727,10 @@ def save_provider():
     except JsonScalarError as exc:
         abort(400, description=str(exc))
     try:
+        from inktime.app.domain.analysis.plan import request_token_reserve
+        minimum_tokens = request_token_reserve(current_app.extensions["inktime_settings_repository"])
+        if payload["token_limit_tpm"] and payload["token_limit_tpm"] < minimum_tokens:
+            raise ValueError(f"TPM 至少需要 {minimum_tokens} 才能容納一次請求")
         provider_id = current_app.extensions["inktime_provider_repository"].save(payload, g.user["id"])
     except (ValueError, KeyError) as exc:
         abort(409 if str(exc).startswith("CONFIG_CONFLICT") else 400, description=f"SET-003 {exc}")
@@ -910,7 +921,7 @@ def costs_page():
     with database.session() as connection:
         summary = connection.execute(
             f"""
-            SELECT COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :day_start AND started_at < :day_end THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) today,
+            SELECT MIN(started_at) AS first_usage_at,COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :day_start AND started_at < :day_end THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) today,
                    COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :week_start AND started_at <= :now THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) week,
                    COALESCE(SUM(CASE WHEN cost_source<>'unknown' AND started_at >= :month_start AND started_at < :month_end THEN COALESCE(actual_cost,estimated_cost) ELSE 0 END),0) month,
                    COALESCE(SUM(CASE WHEN cost_source='unknown' AND {evidence} THEN 1 ELSE 0 END),0) unknown_count,

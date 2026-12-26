@@ -41,8 +41,20 @@ def _seed_old_queue_item(
             ),
         )
     repository.ensure_queue(device_id)
-    item = repository.enqueue_release(device_id=device_id, release_id=release_id)
-    item_id = str(item["id"])
+    with database.session() as connection:
+        legacy = not any(row[1] == "request_depth" for row in connection.execute(
+            "PRAGMA table_info(device_content_queue_items)"
+        ))
+    if legacy:
+        item_id = f"old-item-{suffix}"
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO device_content_queue_items(id,device_id,release_id,position,status,created_at,updated_at) "
+                "VALUES (?,?,?,1,'READY',?,?)", (item_id, device_id, release_id, old_at, old_at),
+            )
+    else:
+        item = repository.enqueue_release(device_id=device_id, release_id=release_id)
+        item_id = str(item["id"])
     with database.transaction() as connection:
         connection.execute(
             "UPDATE device_content_queue_items SET status='DISPLAYED',updated_at=?,terminal_ack_retention=? WHERE id=?",

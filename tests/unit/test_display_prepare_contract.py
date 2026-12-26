@@ -45,7 +45,7 @@ class EmptyRenderService:
         return date(2026, 8, 6)
 
     @staticmethod
-    def select_candidates_details(*_args, **_kwargs):
+    def select_auto_photo_candidates(*_args, **_kwargs):
         return []
 
 

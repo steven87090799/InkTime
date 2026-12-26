@@ -164,7 +164,7 @@ def test_monthly_shared_reconciles_partial_grant_and_resumes_only_missing_on_ren
     assert service.ensure()["job_id"] is None
     real_snapshot = budget.snapshot
     new_month = datetime.fromisoformat(real_snapshot()["end"]) + timedelta(seconds=1)
-    monkeypatch.setattr(budget, "snapshot", lambda: real_snapshot(now=new_month))
+    monkeypatch.setattr(budget, "snapshot", lambda **kwargs: real_snapshot(now=new_month, **kwargs))
     assert budget.snapshot()["remaining"] == 39.5
     job = service.ensure()["job_id"]
     assert [i["photo_id"] for i in service.jobs.list_items(job)] == ["missing"]
@@ -371,12 +371,12 @@ def test_budget_renewal_resumes_only_automatic_pause_and_keeps_unknown_reservati
     service._pause_for_error(OpenAIBudgetExceeded("cycle", "budget reached"), job_id)
     service.jobs.transition(job_id, {"running"}, "budget_exceeded", "test")
     original = service.budgets.openai.snapshot
-    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda: {**original(), "start": "next-cycle"})
+    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda **kwargs: {**original(**kwargs), "start": "next-cycle"})
     assert service.ensure()["job_id"] == job_id
     assert service.jobs.get(job_id)["status"] == "running"
     service.job_service.pause(job_id)
     assert service.repository.control()["pause_kind"] == "manual"
-    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda: {**original(), "start": "another-cycle"})
+    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda **kwargs: {**original(**kwargs), "start": "another-cycle"})
     assert service.ensure()["job_id"] is None
     assert service.jobs.get(job_id)["status"] == "paused"
     service.resume(actor)
@@ -393,7 +393,7 @@ def test_credit_pause_allows_only_one_automatic_resume_per_cycle(app, monkeypatc
     service.jobs.request_pause(job_id)
     assert service.ensure()["job_id"] is None
     original = service.budgets.openai.snapshot
-    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda: {**original(), "start": "next-cycle"})
+    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda **kwargs: {**original(**kwargs), "start": "next-cycle"})
     assert service.ensure()["job_id"] == job_id
     assert json.loads(service.jobs.get(job_id)["settings_json"])["concurrency"] == 1
     service._pause_for_error(rejected, job_id)
@@ -437,7 +437,7 @@ def test_automatic_batch_has_explicit_consent_and_preserves_credit_rejection_for
     assert service.ensure()["job_id"] is None and counts["calls"] == 1
     assert all(item["status"] == "pending" for item in service.jobs.list_items(job_id))
     original_snapshot = service.budgets.openai.snapshot
-    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda: {**original_snapshot(), "start": "next-cycle"})
+    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda **kwargs: {**original_snapshot(**kwargs), "start": "next-cycle"})
     monkeypatch.setattr(fake, "create_batch", original_create)
     assert service.ensure()["job_id"] == job_id
     batch.poll_due()
@@ -500,6 +500,26 @@ def test_pause_waits_for_inflight_submission_and_fences_later_requests(app, tmp_
     assert service.batch.poll_due()["polled"] == 1
 
 
+def test_revoke_batch_consent_after_preparation_prevents_upload(app, tmp_path, monkeypatch):
+    service, actor = setup_dual(app)
+    _prepare_photos(app, tmp_path, 1)
+    service.configure({"analysis.openai_backfill_mode": "batch", "analysis.openai_batch_consent": True}, actor)
+    fake = ResponsesBatch()
+    monkeypatch.setattr(service.batch, "_provider", lambda *a, **k: fake)
+    submit = service.batch._submit_one
+
+    def revoke_before_submit(*args):
+        service.configure({"analysis.openai_backfill_mode": "realtime", "analysis.openai_batch_consent": False}, actor)
+        return submit(*args)
+
+    monkeypatch.setattr(service.batch, "_submit_one", revoke_before_submit)
+    service.ensure()
+    monkeypatch.setattr(service.batch, "_submit_one", submit)
+    service.batch.poll_due()
+    assert service.settings.get("analysis.openai_batch_consent") is False
+    assert fake.custom_ids == [] and fake.batch_counter == 0
+
+
 def test_pause_after_batch_preparation_prevents_upload_and_retains_resume(app, tmp_path, monkeypatch):
     service, actor = setup_dual(app)
     _prepare_photos(app, tmp_path, 1)
@@ -544,7 +564,7 @@ def test_budget_pause_reclassification_preserves_original_job(app, monkeypatch, 
             connection.execute("UPDATE openai_backfill_control SET resume_job_id=NULL WHERE id=1")
     state = service.budgets.openai.snapshot()
     state.update(start="next-cycle", day_start="next-day", effective=state["stop_at"])
-    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda: state)
+    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda **kwargs: state)
     assert service.ensure()["job_id"] is None
     assert service.repository.control()["pause_kind"] == "cycle"
     assert service.repository.control()["resume_job_id"] == job_id
@@ -554,7 +574,7 @@ def test_budget_pause_reclassification_preserves_original_job(app, monkeypatch, 
     assert len(service.repository.active_jobs()) == 1
 
 
-@pytest.mark.parametrize("remote_file", ["expired", "missing", "valid", "unknown"])
+@pytest.mark.parametrize("remote_file", ["expired", "missing", "valid", "unknown", "expired_after_revocation"])
 @pytest.mark.parametrize("intervening_timeout", [False, True])
 def test_batch_renewal_refreshes_only_definitely_unsubmitted_expired_input(app, tmp_path, monkeypatch, remote_file, intervening_timeout):
     service, actor = setup_dual(app)
@@ -578,14 +598,14 @@ def test_batch_renewal_refreshes_only_definitely_unsubmitted_expired_input(app, 
             raise ProviderHTTPError("missing", "FILE-MISSING", http_status=404)
         if remote_file == "unknown":
             raise ProviderHTTPError("timeout", "VLM-AMBIGUOUS", ambiguous=True)
-        return {"id": file_id, "expires_at": 1 if remote_file == "expired" else 99999999999}
+        return {"id": file_id, "expires_at": 1 if remote_file.startswith("expired") else 99999999999}
     def create(file_id, **kwargs):
         submissions.append(file_id)
         return original_create(file_id, **kwargs)
     monkeypatch.setattr(fake, "retrieve_file", retrieve)
     monkeypatch.setattr(fake, "create_batch", create)
     snapshot = service.budgets.openai.snapshot
-    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda: {**snapshot(), "start": "next-cycle"})
+    monkeypatch.setattr(service.budgets.openai, "snapshot", lambda **kwargs: {**snapshot(**kwargs), "start": "next-cycle"})
     assert service.ensure()["job_id"] == job_id
     if intervening_timeout:
         def metadata_timeout(_file_id):
@@ -594,6 +614,11 @@ def test_batch_renewal_refreshes_only_definitely_unsubmitted_expired_input(app, 
         service.batch.poll_due()
         assert submissions == []
         monkeypatch.setattr(fake, "retrieve_file", retrieve)
+    if remote_file == "expired_after_revocation":
+        service.configure({"analysis.openai_backfill_mode": "realtime", "analysis.openai_batch_consent": False}, actor)
+        service.batch.poll_due()
+        assert len(uploads) == 1 and submissions == []
+        return
     service.batch.poll_due()
     assert len(uploads) == (2 if remote_file in {"expired", "missing"} else 1)
     assert submissions == ([] if remote_file == "unknown" else ["file-2" if len(uploads) == 2 else "file-1"])

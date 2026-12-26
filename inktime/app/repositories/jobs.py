@@ -56,7 +56,7 @@ class JobRepository:
 
     def selection_preview(
         self, *, analysis_fingerprint: str | None, selection_mode: str = "pending", limit: int | None = None,
-        alternate_analysis_fingerprint: str | None = None
+        alternate_analysis_fingerprint: str | None = None, created_before=None, library_root=None,
     ) -> dict:
         """Bounded SQLite-only pending selector; it never touches image files."""
         fingerprint = str(analysis_fingerprint or "")
@@ -91,8 +91,11 @@ class JobRepository:
                     ) THEN 1 ELSE 0 END) AS failed,
                     SUM(CASE WHEN EXISTS (SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id) AND NOT ({current}) THEN 1 ELSE 0 END) AS stale
                 FROM photos p WHERE p.lifecycle_status='active'
+                AND (? IS NULL OR julianday(p.created_at)<=julianday(?))
+                AND (? IS NULL OR p.library_id IN (SELECT id FROM libraries WHERE root_path=?))
                 """,
-                [*params, fingerprint, alternate, fingerprint, fingerprint, alternate],
+                [*params, fingerprint, alternate, fingerprint, fingerprint, alternate,
+                 created_before, created_before, library_root, library_root],
             ).fetchone()
             missing = int(
                 connection.execute("SELECT COUNT(*) FROM photos WHERE lifecycle_status='missing'").fetchone()[
@@ -121,7 +124,7 @@ class JobRepository:
 
     def iter_pending_photo_ids(
         self, *, analysis_fingerprint: str | None, selection_mode: str = "pending", limit: int | None = None,
-        alternate_analysis_fingerprint: str | None = None
+        alternate_analysis_fingerprint: str | None = None, created_before=None, library_root=None,
     ) -> Iterator[str]:
         fingerprint = str(analysis_fingerprint or "")
         alternate = str(alternate_analysis_fingerprint or fingerprint)
@@ -145,12 +148,15 @@ class JobRepository:
                 params = [last_score, last_score, last_id]
                 if selection_mode != "force_all":
                     params.extend((fingerprint, alternate))
-                params.append(size)
+                params.extend([created_before, created_before, library_root, library_root, size])
                 rows = connection.execute(
                     f"SELECT p.id,COALESCE(p.local_candidate_score,-1) AS candidate_score FROM photos p "
                     f"WHERE p.lifecycle_status='active' AND p.eligible=1 AND p.local_features_status='complete' AND COALESCE(p.screenshot_likelihood,0)<0.95 AND "
                     f"(COALESCE(p.local_candidate_score,-1) < ? OR (COALESCE(p.local_candidate_score,-1)=? AND p.id>?)) "
-                    f"AND {predicate} AND NOT ({queued}) ORDER BY candidate_score DESC,p.id ASC LIMIT ?",
+                    f"AND {predicate} AND NOT ({queued}) "
+                    "AND (? IS NULL OR julianday(p.created_at)<=julianday(?)) "
+                    "AND (? IS NULL OR p.library_id IN (SELECT id FROM libraries WHERE root_path=?)) "
+                    "ORDER BY candidate_score DESC,p.id ASC LIMIT ?",
                     params,
                 ).fetchall()
             if not rows:
@@ -180,6 +186,7 @@ class JobRepository:
         analysis_spec: dict | None = None,
         request_fingerprint: str | None = None,
         commit_hook=None,
+        expected_hashes: dict | None = None,
     ) -> str:
         # Selection can be backed by a generator whose database session is
         # already closed.  Materialize it before acquiring the writer lock so
@@ -271,13 +278,41 @@ class JobRepository:
                     ]
                 )
                 connection.execute("UPDATE jobs SET total_items=? WHERE id=?", (total, job_id))
+                if expected_hashes is not None:
+                    actual = dict(connection.execute(
+                        "SELECT photo_id,analysis_content_sha256 FROM job_items WHERE job_id=?", (job_id,),
+                    ))
+                    if actual != expected_hashes or not actual or not all(actual.values()):
+                        raise ValueError("IMG-CHANGED 照片內容已變更，請重新確認範圍")
+                parent = settings.get("parent_job_id")
+                if parent and (settings.get("source") == "retry-failed-current-route"
+                               or settings.get("missing_analysis_backfill")):
+                    # Check inside BEGIN IMMEDIATE, before claiming any paid work.
+                    mismatch = connection.execute(
+                        """SELECT 1 FROM job_items new
+                           LEFT JOIN job_items old ON old.job_id=? AND old.photo_id=new.photo_id
+                           LEFT JOIN analysis_backfill_tasks t ON t.job_id=old.job_id AND t.photo_id=old.photo_id
+                           WHERE new.job_id=? AND (old.status IS NOT 'failed'
+                             OR COALESCE(new.analysis_content_sha256,'')=''
+                             OR new.analysis_content_sha256 IS NOT
+                               CASE WHEN ? THEN t.content_sha256 ELSE old.analysis_content_sha256 END
+                             OR (old.analysis_content_sha256 IS NOT NULL
+                                 AND old.analysis_content_sha256<>new.analysis_content_sha256))
+                           LIMIT 1""",
+                        (parent, job_id, bool(settings.get("missing_analysis_backfill"))),
+                    ).fetchone()
+                    if mismatch or total != len(set(photo_ids)):
+                        raise ValueError("IMG-CHANGED 原失敗照片已變更或缺少內容識別，請重新選片")
                 if commit_hook is not None:
                     commit_hook(connection, job_id)
+                connection.execute(
+                    "INSERT INTO job_events(job_id,event,message,details_json,created_at) VALUES (?,?,?,?,?)",
+                    (job_id, "created", f"已建立工作，共 {total} 張照片", "{}", now),
+                )
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
                 raise
-        self.add_event(job_id, "created", f"已建立工作，共 {total} 張照片")
         return job_id
 
     def get(self, job_id: str):
@@ -378,6 +413,14 @@ class JobRepository:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
+
+    def discard_unfrozen_request(self, scope_key, fingerprint, owner):
+        with self.database.transaction() as connection:
+            connection.execute(
+                "DELETE FROM idempotency_requests WHERE scope_key=? AND request_fingerprint=? "
+                "AND reservation_token=? AND status='in_progress' AND request_snapshot_json='{}'",
+                (scope_key, fingerprint, owner),
+            )
 
     def freeze_idempotent_request(
         self,
@@ -1129,6 +1172,8 @@ class JobRepository:
                     """
                     UPDATE jobs SET status='cancelled', cancel_requested_at=?, completed_at=?
                     WHERE id=? AND status NOT IN ('completed','completed_with_errors','failed','cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM test_assignment_commits c JOIN job_items i ON i.id=c.item_id
+                                    WHERE i.job_id=jobs.id)
                     """,
                     (now, now, job_id),
                 )
@@ -1244,28 +1289,29 @@ class JobRepository:
         item_id: str,
         result: dict,
         actual_cost: float = 0,
-        worker_id: str | None = None,
+        *,
+        worker_id: str,
     ) -> bool:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         now = utc_now()
         with self.database.session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 status = connection.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
-                ownership = " AND worker_id=?" if worker_id is not None else ""
-                ownership_params = (worker_id,) if worker_id is not None else ()
                 if status is None or status["status"] == "cancelled":
                     cursor = connection.execute(
-                        f"UPDATE job_items SET status='cancelled', completed_at=?, lease_until=NULL, worker_id=NULL "
-                        f"WHERE id=? AND job_id=? AND status='running'{ownership}",  # noqa: S608
-                        (now, item_id, job_id, *ownership_params),
+                        "UPDATE job_items SET status='cancelled', completed_at=?, lease_until=NULL, worker_id=NULL "
+                        "WHERE id=? AND job_id=? AND status='running' AND worker_id=?",  # noqa: S608
+                        (now, item_id, job_id, worker_id),
                     )
                 else:
                     stage = str(result.get("stage") or "completed")[:64]
                     cursor = connection.execute(
-                        f"""
+                        """
                         UPDATE job_items SET status='completed', completed_at=?, result_json=?,
                                              lease_until=NULL, worker_id=NULL, estimated_cost=?, stage=?, error_code=?
-                        WHERE id=? AND job_id=? AND status='running'{ownership}
+                        WHERE id=? AND job_id=? AND status='running' AND worker_id=?
                         """,  # noqa: S608
                         (
                             now,
@@ -1280,7 +1326,7 @@ class JobRepository:
                             ),
                             item_id,
                             job_id,
-                            *ownership_params,
+                            worker_id,
                         ),
                     )
                     if cursor.rowcount:
@@ -1300,22 +1346,23 @@ class JobRepository:
         item_id: str,
         result: dict,
         actual_cost: float = 0,
-        worker_id: str | None = None,
+        *,
+        worker_id: str,
     ) -> bool:
         """Timeout 後底層 Thread 才結束：只記錄一次診斷，不可轉成正式成功。"""
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         now = utc_now()
         with self.database.transaction() as connection:
-            ownership = " AND worker_id=?" if worker_id is not None else ""
-            ownership_params = (worker_id,) if worker_id is not None else ()
             cursor = connection.execute(
-                f"""
+                """
                 UPDATE job_items
                 SET status='failed',completed_at=?,result_json=?,error_code='JOB-004',
                     lease_until=NULL,worker_id=NULL,completion_state='timed_out_completed',dead_lettered_at=?
                 WHERE id=? AND job_id=? AND status='running'
-                {ownership}
+                AND worker_id=?
                 """,  # noqa: S608
-                (now, json.dumps(result, ensure_ascii=False), now, item_id, job_id, *ownership_params),
+                (now, json.dumps(result, ensure_ascii=False), now, item_id, job_id, worker_id),
             )
             if cursor.rowcount:
                 connection.execute(
@@ -1335,22 +1382,25 @@ class JobRepository:
         return bool(cursor.rowcount)
 
     def defer_item(
-        self, item_id: str, worker_id: str | None = None, *,
+        self, item_id: str, worker_id: str, *,
         retry_after_seconds: float = 0, defer_pending: bool = False, error_code: str | None = None,
     ) -> bool:
         """歸還未送出項目；Provider 等待期間不再領取同工作的其他照片。"""
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         available_at = (datetime.now(timezone.utc) + timedelta(seconds=retry_after_seconds)).isoformat()
         with self.database.transaction(operation="defer_job_item") as connection:
-            ownership = " AND worker_id=?" if worker_id is not None else ""
-            ownership_params = (worker_id,) if worker_id is not None else ()
             cursor = connection.execute(
-                f"""
+                """
                 UPDATE job_items
-                SET status='pending',worker_id=NULL,lease_until=NULL,available_at=?,attempts=MAX(0,attempts-1),
+                SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE id=job_items.job_id AND status='cancelled')
+                                THEN 'cancelled' ELSE 'pending' END,
+                    completed_at=(SELECT completed_at FROM jobs WHERE id=job_items.job_id AND status='cancelled'),
+                    worker_id=NULL,lease_until=NULL,available_at=?,attempts=MAX(0,attempts-1),
                     error_code=COALESCE(?,error_code)
-                WHERE id=? AND status='running'{ownership}
+                WHERE id=? AND status='running' AND worker_id=?
                 """,  # noqa: S608
-                (available_at, error_code, item_id, *ownership_params),
+                (available_at, error_code, item_id, worker_id),
             )
             if cursor.rowcount and defer_pending:
                 connection.execute(
@@ -1369,8 +1419,10 @@ class JobRepository:
         *,
         max_attempts: int = 3,
         retry_interval_seconds: int | None = None,
-        worker_id: str | None = None,
+        worker_id: str,
     ) -> bool:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         with self.database.session() as connection:
@@ -1378,12 +1430,17 @@ class JobRepository:
             try:
                 item = connection.execute(
                     "SELECT attempts, photo_id FROM job_items WHERE id=? AND job_id=? AND status='running'"
-                    + (" AND worker_id=?" if worker_id is not None else ""),
-                    (item_id, job_id, *((worker_id,) if worker_id is not None else ())),
+                    " AND worker_id=?",
+                    (item_id, job_id, worker_id),
                 ).fetchone()
                 if item is None:
                     connection.execute("COMMIT")
                     return False
+                if connection.execute("SELECT 1 FROM jobs WHERE id=? AND status='cancelled'", (job_id,)).fetchone():
+                    connection.execute("UPDATE job_items SET status='cancelled',completed_at=?,error_code=?,"
+                                       "worker_id=NULL,lease_until=NULL WHERE id=?", (now, error_code, item_id))
+                    connection.execute("COMMIT")
+                    return True
                 terminal = int(item["attempts"]) >= max_attempts
                 if terminal:
                     cursor = connection.execute(
@@ -1534,7 +1591,7 @@ class JobRepository:
             try:
                 rows = connection.execute(
                     """
-                    SELECT i.id,i.job_id,i.photo_id,i.attempts,
+                    SELECT i.id,i.job_id,i.photo_id,i.attempts,j.status AS parent_status,
                            CASE WHEN json_valid(j.settings_json) THEN
                                json_extract(j.settings_json,'$.seasonal_analysis') END AS seasonal_analysis
                     FROM job_items i JOIN jobs j ON j.id=i.job_id
@@ -1548,6 +1605,12 @@ class JobRepository:
                     item_id = str(row["id"])
                     job_id = str(row["job_id"])
                     attempts = int(row["attempts"] or 0)
+                    if row["parent_status"] == "cancelled":
+                        recovered += connection.execute(
+                            "UPDATE job_items SET status='cancelled',completed_at=?,worker_id=NULL,lease_until=NULL "
+                            "WHERE id=? AND status='running'", (now, item_id),
+                        ).rowcount
+                        continue
                     if row["seasonal_analysis"] or attempts >= MAX_STALE_RECOVERY_ATTEMPTS:
                         cursor = connection.execute(
                             """
@@ -1632,7 +1695,7 @@ class JobRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 job = connection.execute("SELECT status,kind FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if job is None:
+                if job is None or job["kind"] == "analysis_batch":
                     connection.execute("COMMIT")
                     return 0
                 if str(job["status"]) not in {"failed", "completed_with_errors"}:
@@ -1805,14 +1868,13 @@ class JobRepository:
             self.add_event(job_id, "reservation_conflict", "Batch reservation 未取得，工作已安全結束")
         return bool(cursor.rowcount)
 
-    def reopen_batch_job(self, job_id: str, connection=None) -> bool:
+    def reopen_batch_job(self, job_id: str, *, batch_id: str, connection=None) -> bool:
         """Reopen a Batch parent after manual remote ownership recovery."""
 
         now = utc_now()
         context = self.database.transaction() if connection is None else nullcontext(connection)
         with context as active_connection:
-            connection = active_connection
-            cursor = connection.execute(
+            cursor = active_connection.execute(
                 """
                 UPDATE jobs SET status='running',completed_at=NULL,heartbeat_at=?
                 WHERE id=? AND status IN ('pending','running','retrying','failed','completed_with_errors')
@@ -1820,14 +1882,15 @@ class JobRepository:
                 (now, job_id),
             )
             if cursor.rowcount:
-                connection.execute(
+                active_connection.execute(
                     """
                     UPDATE job_items SET status='pending',completed_at=NULL,error_code=NULL,lease_until=NULL
                     WHERE job_id=? AND status IN ('failed','retrying')
+                      AND id IN (SELECT job_item_id FROM analysis_batch_items WHERE batch_id=?)
                     """,
-                    (job_id,),
+                    (job_id, batch_id),
                 )
-                connection.execute(
+                active_connection.execute(
                     """
                     UPDATE jobs SET completed_items=(
                         SELECT COUNT(*) FROM job_items WHERE job_id=? AND status='completed'
@@ -1838,6 +1901,8 @@ class JobRepository:
                     """,
                     (job_id, job_id, job_id),
                 )
-        if cursor.rowcount and connection is not None and not getattr(connection, "in_transaction", False):
-            self.add_event(job_id, "batch_reopened", "人工 Recovery 後重新開啟 Batch 工作")
-        return bool(cursor.rowcount)
+                active_connection.execute(
+                    "INSERT INTO job_events(job_id,event,message,details_json,created_at) VALUES (?,?,?,?,?)",
+                    (job_id, "batch_reopened", "人工 Recovery 後重新開啟 Batch 工作", json.dumps({"batch_id": batch_id}), now),
+                )
+            return bool(cursor.rowcount)

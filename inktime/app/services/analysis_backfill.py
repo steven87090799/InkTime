@@ -186,6 +186,8 @@ class AnalysisBackfillService:
         key = f"backfill-retry:{source_job_id}:{plan_fingerprint}"
         existing = self.jobs.get_by_dedupe_key(key)
         if existing:
+            if existing["status"] in {"cancelled", "completed", "completed_with_errors", "failed"}:
+                raise ValueError(f"補救工作 {existing['id']} 已結束，未建立新工作，請重新選片確認")
             return {"job_id": existing["id"], "created": False}
         rows = []
         blocked = 0
@@ -207,7 +209,7 @@ class AnalysisBackfillService:
                       "force_ai": True, "max_attempts": 1, "parent_job_id": source_job_id},
             photo_ids=[row["id"] for row in rows], created_by=actor, dedupe_key=key,
             analysis_spec=plan, analysis_fingerprint=plan_fingerprint,
-            commit_hook=self.repository.claim_hook(rows, self.PROVIDER_ID),
+            commit_hook=self.repository.claim_hook(rows, self.PROVIDER_ID, advance_cursor=False),
         )
         self.job_service.start(job_id)
         return {"job_id": job_id, "created": True, "affected": len(rows), "blocked": blocked}

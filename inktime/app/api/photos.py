@@ -91,6 +91,7 @@ def _queue_ai(
     idempotency_scope: str = "photo-ai",
     analysis_plan: dict | None = None,
     frozen_photo_ids: bool = False,
+    expected_hashes: dict | None = None,
 ) -> dict:
     settings = current_app.extensions["inktime_settings_repository"]
     mode = execution_mode(settings)
@@ -130,6 +131,7 @@ def _queue_ai(
                 "name": name,
                 "strategy": strategy,
                 "photo_ids": selected,
+                "expected_hashes": expected_hashes,
                 "force_ai": force_ai,
                 "analysis_fingerprint": fingerprint(plan),
                 "analysis_spec": plan,
@@ -148,6 +150,7 @@ def _queue_ai(
         priority=2,
         dedupe_key=idempotency_key_value,
         request_fingerprint=idempotency_fingerprint,
+        expected_hashes=expected_hashes,
         analysis_fingerprint=stored_analysis_fingerprint(plan),
         force_recompute=False,
         analysis_spec=plan,
@@ -431,11 +434,7 @@ def queue_photo_ai(photo_id: str):
 def queue_exclusions_ai():
     payload = _payload()
     photo_ids = _batch_photo_ids(payload)
-    photo_ids = [
-        photo_id
-        for photo_id in photo_ids
-        if _repository().get_with_path(photo_id) is not None
-    ]
+    photo_ids = _repository().existing_requested_ids(photo_ids)
     try:
         return _queue_ai(
             photo_ids,
@@ -474,43 +473,58 @@ def queue_ai_mode_run():
         analysis_plan = _build_analysis_plan(settings, strategy)
     except ValueError as exc:
         return _ai_job_error(exc), 409
-    if mode == "full_library" and not confirmed:
-        total_eligible = _repository().count_active_eligible()
-        queued_now = min(total_eligible, daily_limit) if daily_limit > 0 else total_eligible
-        estimate = current_app.extensions["inktime_job_service"].estimate(
-            queued_now, str(settings.get("analysis.strategy", "single"))
-        )
-        return {
-            "error_code": "VLM-009",
-            "message": "完整照片庫模式需要確認照片數量與估算成本",
-            "photos": queued_now,
-            "eligible_total": total_eligible,
-            "estimate": estimate,
-            "confirmation_required": True,
-        }, 409
     limit = int(settings.get("analysis.ai_top_n", 50)) if mode == "top_candidates" else (daily_limit or _repository().count_active_eligible())
     if mode == "full_library":
         group_by = str(payload.get("batch_by", "year"))
         if group_by not in {"year", "folder"}:
             abort(400, description="IMG-004 完整照片庫分批方式不合法")
-        request_key = request.headers.get("Idempotency-Key")
-        if request_key and str(request_key).strip():
-            actor = str(g.user["id"])
-            analysis_fingerprint = stored_analysis_fingerprint(analysis_plan)
-            request_material = {
-                "analysis_fingerprint": analysis_fingerprint,
-                "analysis_spec": analysis_plan,
-                "batch_by": group_by,
-                "confirm": bool(confirmed),
-                "daily_limit": daily_limit,
-                "mode": mode,
-                "strategy": strategy,
-            }
-            request_scope = scoped_idempotency_key(
-                "ai-mode-run/full-library-request", actor, request_key
+        actor = str(g.user["id"])
+        analysis_fingerprint = stored_analysis_fingerprint(analysis_plan)
+        prices = {
+            row["provider_id"]: current_app.extensions["inktime_provider_repository"].pricing(row["provider_id"])
+            for row in analysis_plan["provider_route"]
+        }
+        monthly = int(settings.get("analysis.ai_monthly_photo_limit", 500))
+        periods = usage_periods(str(settings.get("general.timezone", "Asia/Taipei")))
+        with _repository().database.session() as connection:
+            limit = _repository().available_slots(connection, periods, daily_limit, monthly)
+        identities, skipped, scope_info = {}, {}, {}
+        offset = payload.get("offset", 0)
+        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+            abort(400, description="IMG-004 接續位置不合法")
+        pricing_fp = request_fingerprint({"plan": analysis_plan, "prices": prices})
+
+        def enumerate_scope():
+            groups = _repository().eligible_photo_batches(
+                group_by=group_by, limit=limit, identities=identities, skipped=skipped,
+                scope_info=scope_info, offset=offset,
             )
-            request_fp = request_fingerprint(request_material)
-            job_repository = current_app.extensions["inktime_job_repository"]
+            signature = request_fingerprint({
+                "actor": actor, "pricing_fp": pricing_fp, "batch_by": group_by,
+                "offset": offset, "identities": identities, "groups": groups, "strategy": strategy,
+            })
+            return groups, signature
+
+        def confirmation(signature):
+            return {
+                "error_code": "VLM-009", "confirmation_id": signature, "skipped": skipped,
+                "message": "請核對目前範圍、模型及費率，確認時一併送回 confirmation_id",
+                "photos": len(identities), **scope_info,
+                "estimate": current_app.extensions["inktime_job_service"].estimate(len(identities), strategy),
+                "confirmation_required": True,
+            }, 409
+
+        requested = payload.get("confirmation_id")
+        if not confirmed or not isinstance(requested, str) or len(requested) != 64:
+            return confirmation(enumerate_scope()[1])
+        request_key = (request.headers.get("Idempotency-Key") or "").strip() or requested
+        request_scope = scoped_idempotency_key("ai-mode-run/full-library-request", actor, request_key)
+        job_repository = current_app.extensions["inktime_job_repository"]
+        request_fp = request_fingerprint({
+            "confirmation_id": requested, "batch_by": group_by, "pricing_fp": pricing_fp,
+            "offset": offset, "strategy": strategy,
+        })
+        if request_key:
             try:
                 # Reserve the request before touching the potentially expensive
                 # library enumeration.  Only the durable reservation owner may
@@ -567,15 +581,22 @@ def queue_ai_mode_run():
                 )
                 heartbeat.start()
                 try:
-                    batches = _repository().eligible_photo_batches(
-                        group_by=group_by, limit=limit, include_all_active=False
-                    )
+                    batches, signature = enumerate_scope()
+                    if requested != signature or not identities:
+                        job_repository.discard_unfrozen_request(request_scope, request_fp, reservation_token)
+                        if requested != signature:
+                            return confirmation(signature)
+                        return {"error_code": "VLM-009", "message": "沒有可排入的照片或張數額度", "skipped": skipped}, 409
                     snapshot = {
+                        "pricing_fp": pricing_fp,
+                        "scope_info": scope_info,
+                        "skipped": skipped,
                         "analysis_fingerprint": analysis_fingerprint,
                         "analysis_spec": analysis_plan,
                         "batch_by": group_by,
                         "batches": [
-                            {"group": str(group), "photo_ids": [str(photo_id) for photo_id in ids]}
+                            {"group": str(group), "photo_ids": ids,
+                             "hashes": {pid: identities[pid] for pid in ids}}
                             for group, ids in batches
                         ],
                     }
@@ -605,25 +626,29 @@ def queue_ai_mode_run():
             stored_plan = snapshot.get("analysis_spec") if isinstance(snapshot, dict) else None
             if not isinstance(frozen_batches, list) or not isinstance(stored_plan, dict):
                 raise ValueError("IDEMPOTENCY_LEDGER_INVALID")
-            try:
-                jobs = [
-                    _queue_ai(
-                        [str(photo_id) for photo_id in batch.get("photo_ids", [])],
-                        created_by=actor,
-                        name=f"完整照片庫 AI：{str(batch.get('group', '未知'))}",
-                        force_ai=True,
+            if snapshot.get("pricing_fp") != pricing_fp:
+                return {"message": "通道或價格已變更，請重新估算"}, 409
+            jobs, failures = [], []
+            for batch in frozen_batches:
+                try:
+                    if not batch.get("hashes"):
+                        raise ValueError("缺少原始內容識別，請重新確認")
+                    jobs.append(_queue_ai(
+                        batch["photo_ids"], created_by=actor, name=f"完整照片庫 AI：{batch['group']}",
                         idempotency_scope="ai-mode-run",
-                        idempotency_key=grouped_idempotency_key(request_key, str(batch.get("group", "未知"))),
-                        analysis_plan=stored_plan,
-                        frozen_photo_ids=True,
-                    )
-                    for batch in frozen_batches
-                ]
-                response = {
-                    "jobs": jobs,
-                    "queued": sum(job["queued"] for job in jobs),
-                    "batch_by": group_by,
-                }
+                        idempotency_key=grouped_idempotency_key(request_key, batch["group"]),
+                        analysis_plan=stored_plan, frozen_photo_ids=True, expected_hashes=batch["hashes"],
+                    ))
+                except ValueError as exc:
+                    failures.append({"group": batch["group"], **_ai_job_error(exc)})
+            response = {
+                "jobs": jobs, "queued": sum(job["queued"] for job in jobs), "batch_by": group_by,
+                **snapshot.get("scope_info", {}),
+                "skipped": snapshot.get("skipped", {}), "failed": failures,
+            }
+            if failures:
+                return {**response, "message": "部分群組未排入，請檢查失敗原因後以相同識別碼續建"}, 409
+            try:
                 completed = job_repository.complete_idempotent_request(
                     request_scope, request_fp, response
                 )
@@ -631,26 +656,6 @@ def queue_ai_mode_run():
             except ValueError as exc:
                 return _ai_job_error(exc), 409
 
-        batches = _repository().eligible_photo_batches(
-            group_by=group_by, limit=limit, include_all_active=False
-        )
-        try:
-            request_key = request.headers.get("Idempotency-Key")
-            jobs = [
-                _queue_ai(
-                    ids,
-                    created_by=str(g.user["id"]),
-                    name=f"完整照片庫 AI：{group}",
-                    force_ai=True,
-                    idempotency_scope="ai-mode-run",
-                    idempotency_key=grouped_idempotency_key(request_key, str(group)),
-                    analysis_plan=analysis_plan,
-                )
-                for group, ids in batches
-            ]
-            return {"jobs": jobs, "queued": sum(job["queued"] for job in jobs), "batch_by": group_by}, 201
-        except ValueError as exc:
-            return _ai_job_error(exc), 409
     selected = _repository().eligible_photo_ids(limit=limit, include_all_active=False)
     try:
         return _queue_ai(
@@ -671,6 +676,9 @@ def photo_detail(photo_id: str):
     history_page = request.args.get("history_page", 1, type=int)
     if history_page is None or not 1 <= history_page <= 100_000:
         abort(400, description="IMG-004 歷史頁碼不合法")
+    event_page = request.args.get("event_page", type=int) if "event_page" in request.args else 1
+    if event_page is None or not 1 <= event_page <= 100_000:
+        abort(400, description="IMG-004 處理歷史頁碼不合法")
     history_offset = (history_page - 1) * 100
     photo = _repository().get_with_path(photo_id)
     if photo is None:
@@ -690,7 +698,7 @@ def photo_detail(photo_id: str):
         with current_app.extensions["inktime_thumbnail_cache"].acquire_existing(str(photo["sha256"]), 1600) as cached:
             retained_preview = cached is not None
     photo_place = PhotoLocationRepository(current_app.extensions["inktime_database"]).get(photo)
-    location_name = (photo_place.display_label if photo_place else "") or current_app.extensions["inktime_location_resolver"].resolve(
+    location_name = (photo_place.display_label if photo_place else "") or ("臺灣" if photo_place and photo_place.precision == "boundary" else "") or current_app.extensions["inktime_location_resolver"].resolve(
         photo["gps_lat"],
         photo["gps_lon"],
         max_distance_km=float(
@@ -731,8 +739,12 @@ def photo_detail(photo_id: str):
             "SELECT * FROM job_errors WHERE photo_id=? ORDER BY last_seen_at DESC,id DESC LIMIT 101 OFFSET ?",
             (photo_id, history_offset),
         ).fetchall()
+        event_total = connection.execute(
+            "SELECT COUNT(*) FROM photo_events WHERE photo_id=?", (photo_id,)
+        ).fetchone()[0]
         events = connection.execute(
-            "SELECT * FROM photo_events WHERE photo_id=? ORDER BY created_at DESC LIMIT 100", (photo_id,)
+            "SELECT * FROM photo_events WHERE photo_id=? ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET ?",
+            (photo_id, (event_page - 1) * 100),
         ).fetchall()
     analysis_rows = []
     if preferred_analysis is not None:
@@ -804,6 +816,9 @@ def photo_detail(photo_id: str):
                 raw_analysis = {}
             if isinstance(raw_analysis, dict) and isinstance(raw_analysis.get("visible_detail"), str):
                 analysis["visible_detail"] = raw_analysis["visible_detail"]
+            orientation_record = raw_analysis.get("visual_orientation") if isinstance(raw_analysis, dict) else None
+            if isinstance(orientation_record, dict):
+                analysis["recorded_orientation"] = orientation_record
             exclusion = raw_analysis.get("display_exclusion") if isinstance(raw_analysis, dict) else None
             if isinstance(exclusion, dict):
                 labels = {
@@ -859,6 +874,8 @@ def photo_detail(photo_id: str):
         history_page=history_page,
         history_has_more=len(usage) > 100 or len(errors) > 100,
         events=events,
+        event_page=event_page,
+        event_total=event_total,
         allowed_types=sorted(ALLOWED_TYPES),
         location_name=location_name,
         photo_place=photo_place,
@@ -888,8 +905,10 @@ def update_photo(photo_id: str):
     captured_at = (str(raw_date).strip() or None) if raw_date is not None else None
     try:
         favorite = json_bool(payload, "favorite", default=False, error_prefix="IMG-004") if "favorite" in payload else None
+        if ("types" in payload or "side_caption" in payload) and type(payload.get("analysis_id")) is not int:
+            abort(400, description="IMG-004 缺少有效分析版本，請重新載入")
         _repository().update_manual(
-            photo_id,
+            photo_id, expected_analysis_id=payload.get("analysis_id"),
             favorite=favorite,
             captured_at=captured_at,
             types=types,
@@ -1004,5 +1023,9 @@ def photo_preview(photo_id: str):
 @bp.post("/api/v1/cache/clear")
 @administrator_required
 def clear_cache():
-    removed = current_app.extensions["inktime_thumbnail_cache"].clear()
-    return {"removed": removed}
+    cache = current_app.extensions["inktime_thumbnail_cache"]
+    lookup = current_app.extensions["inktime_photo_repository"].active_hashes_for
+    inventory = cache.inventory()
+    result = cache.cleanup(max_bytes=0, retention_days=0, inventory=inventory,
+                           active_hashes=lookup([row[4] for row in inventory]), retained_lookup=lookup)
+    return {**result, "removed": result["files"]}

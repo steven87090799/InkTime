@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - production containers are Linux/POSIX.
 
 from PIL import Image
 
-from .palette import DisplayProfile, encode_image, get_display_profile
+from .palette import DisplayProfile, encode_image, get_display_profile, quantization_parameters
 from .text_mask import render_plan_text_mask
 
 
@@ -69,6 +69,16 @@ def fsync_directory(path: Path) -> None:
 
 
 @contextmanager
+def _local_metadata_lock(deadline):
+    if not _RELEASE_METADATA_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise ReleaseMetadataLockTimeout("RENDER-011 Release metadata lock 逾時")
+    try:
+        yield
+    finally:
+        _RELEASE_METADATA_LOCK.release()
+
+
+@contextmanager
 def release_metadata_guard(
     root: Path,
     *,
@@ -84,7 +94,8 @@ def release_metadata_guard(
 
     resolved = root.resolve()
     key = str(resolved)
-    with _RELEASE_METADATA_LOCK:
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _local_metadata_lock(deadline):
         held = getattr(_RELEASE_METADATA_LOCAL, "held", None)
         if held is None:
             held = {}
@@ -109,7 +120,6 @@ def release_metadata_guard(
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise ValueError("RENDER-010 Release metadata lock 不是一般檔案")
                 os.fchmod(descriptor, 0o600)
-                deadline = time.monotonic() + max(0.0, float(timeout))
                 while True:
                     try:
                         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -187,8 +197,9 @@ class AtomicReleasePublisher:
         temporary = self.root / f".{release_id}.tmp"
         final = self.root / release_id
         temporary.mkdir(mode=0o750)
-        effective_strength = 1.0 if dither in {"gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"} else float(dither_strength)
-        effective_color_distance = "rgb" if dither in {"gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"} else color_distance
+        effective = quantization_parameters(profile, dither, color_distance, dither_strength)
+        effective_strength = effective["dither_strength"]
+        effective_color_distance = effective["color_distance"]
         files = []
         output_palette = profile.colors
         render_plans = (metadata or {}).get("render_plans") or []
@@ -240,7 +251,7 @@ class AtomicReleasePublisher:
                 "display_type": profile.display_type,
                 "render_profile": profile.key,
                 "panel_profile": profile.panel_profile,
-                "palette_version": profile.palette_version,
+                **effective,
                 "release_kind": release_kind,
                 "width": width,
                 "height": height,
@@ -253,8 +264,6 @@ class AtomicReleasePublisher:
                     "minimum_refresh_interval_seconds": profile.minimum_refresh_interval_seconds,
                 },
                 "dither": dither,
-                "dither_strength": effective_strength,
-                "color_distance": effective_color_distance,
                 "palette": [
                     {"code": color.code, "name": color.name, "rgb": list(color.rgb)}
                     for color in output_palette
@@ -801,10 +810,19 @@ class AtomicReleasePublisher:
             opened.verify()
             if opened.size != (480, 800):
                 raise ValueError("RENDER-002 Preview 尺寸不合法")
-        release_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
-        temporary = self.root / f".{release_id}.tmp"
-        final = self.root / release_id
-        temporary.mkdir(mode=0o750)
+        for attempt in range(8):
+            release_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + (f"-{attempt}" if attempt else "")
+            temporary = self.root / f".{release_id}.tmp"
+            final = self.root / release_id
+            if final.exists() or final.is_symlink():
+                continue
+            try:
+                temporary.mkdir(mode=0o750)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ValueError("RENDER-010 無法分配新的測試版本")
         try:
             payload_target = temporary / "photo_1.bin"
             preview_target = temporary / "preview_1.png"
@@ -851,17 +869,19 @@ class AtomicReleasePublisher:
                 with path.open("rb") as stream:
                     os.fsync(stream.fileno())
             with release_metadata_guard(self.root):
-                temporary.replace(final)
+                if final.exists() or final.is_symlink():
+                    raise FileExistsError(final)
+                owned = temporary.lstat()
+                temporary.rename(final)
                 try:
                     self._write_device_test_indexes(manifest)
                 except Exception:
-                    shutil.rmtree(final, ignore_errors=True)
+                    if os.path.samestat(owned, final.lstat()):
+                        shutil.rmtree(final, ignore_errors=True)
                     raise
             return manifest
         except Exception:
             shutil.rmtree(temporary, ignore_errors=True)
-            if final.exists():
-                shutil.rmtree(final, ignore_errors=True)
             raise
 
     def validate(self, release_id: str) -> dict:
@@ -921,16 +941,29 @@ class AtomicReleasePublisher:
                 raise ValueError("RENDER-010 Release Payload SHA-256 不一致")
         return manifest
 
+    def read_pointer(self, name: str) -> str | None:
+        if Path(name).name != name:
+            raise ValueError("RENDER-010 非法指標名稱")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            descriptor = os.open(self.root / name, flags)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 512:
+                raise ValueError("RENDER-010 指標格式不符")
+            raw = stream.read(513)
+            if len(raw) != metadata.st_size:
+                raise OSError("RENDER-010 指標讀取不完整")
+            value = raw.decode("utf-8").strip()
+            if not _RELEASE_ID.fullmatch(value):
+                raise ValueError("RENDER-010 指標內容損毀")
+            return value
+
     def pointer_snapshot(self, profile_keys: builtin_list[str]) -> dict[str, str | None]:
         names = [f"latest.{key}" for key in dict.fromkeys(profile_keys)] + ["latest"]
-        snapshot: dict[str, str | None] = {}
-        for name in names:
-            path = self.root / name
-            try:
-                snapshot[name] = path.read_text(encoding="utf-8").strip()
-            except FileNotFoundError:
-                snapshot[name] = None
-        return snapshot
+        return {name: self.read_pointer(name) for name in names}
 
     def restore_pointers(self, snapshot: dict[str, str | None]) -> None:
         with release_metadata_guard(self.root):
@@ -1015,13 +1048,16 @@ class AtomicReleasePublisher:
         """Return bounded, path-safe Release GC quarantine entries."""
 
         entries: list[tuple[str, Path]] = []
-        for path in sorted(self.root.glob(f"{GC_QUARANTINE_PREFIX}*"), key=lambda item: item.name):
+        paths = sorted(self.root.glob(f"{GC_QUARANTINE_PREFIX}*"), key=lambda item: item.name)
+        cursor = getattr(self, "_quarantine_cursor", "")
+        for path in [p for p in paths if p.name > cursor] + [p for p in paths if p.name <= cursor]:
             if len(entries) >= max(1, min(int(limit), 100)):
                 break
             if path.parent != self.root or path.is_symlink() or not path.is_dir():
                 continue
             release_id = self._gc_quarantine_release_id(path)
             if release_id is not None:
+                self._quarantine_cursor = path.name
                 entries.append((release_id, path))
         return entries
 
@@ -1029,32 +1065,13 @@ class AtomicReleasePublisher:
         """Read managed latest pointers while the metadata lock is held."""
 
         pointer_ids: set[str] = set()
-        try:
-            paths = sorted(self.root.iterdir(), key=lambda item: item.name)
-        except OSError:
-            return pointer_ids
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        for path in paths:
+        for path in self.root.iterdir():
             name = path.name
-            if not (
-                name == "latest"
-                or name.startswith("latest.")
-                or name == ".latest"
-                or name.startswith(".latest.")
-            ):
-                continue
-            try:
-                descriptor = os.open(path, flags)
-                metadata = os.fstat(descriptor)
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 512:
-                    os.close(descriptor)
-                    continue
-                with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-                    release_id = handle.read(512).strip()
-            except (OSError, UnicodeDecodeError):
-                continue
-            if _RELEASE_ID.fullmatch(release_id):
-                pointer_ids.add(release_id)
+            if name in {"latest", ".latest"} or name.startswith(("latest.", ".latest.")):
+                value = self.read_pointer(name)
+                if value is None:
+                    raise OSError("RENDER-010 指標在讀取時消失")
+                pointer_ids.add(value)
         return pointer_ids
 
     def authoritative_pointer_ids(self) -> set[str]:
@@ -1069,7 +1086,12 @@ class AtomicReleasePublisher:
         if _RELEASE_ID.fullmatch(str(release_id)) is None:
             return None
         with release_metadata_guard(self.root):
-            if str(release_id) in self._authoritative_pointer_ids_unlocked():
+            try:
+                references = self._authoritative_pointer_ids_unlocked()
+            except (OSError, ValueError):
+                _LOGGER.warning("Release GC paused due to unreadable pointers", exc_info=True)
+                return None
+            if str(release_id) in references:
                 return None
             release_dir = self.root / str(release_id)
             if release_dir.parent != self.root or release_dir.is_symlink() or not release_dir.is_dir():
@@ -1116,18 +1138,30 @@ class AtomicReleasePublisher:
                 or quarantine.is_symlink()
             ):
                 return False
-            if release_id in self._authoritative_pointer_ids_unlocked():
-                return False
-            if not quarantine.exists():
-                return True
-            if not quarantine.is_dir():
-                return False
             try:
-                shutil.rmtree(quarantine)
-                fsync_directory(self.root)
-            except OSError:
+                references = self._authoritative_pointer_ids_unlocked()
+            except (OSError, ValueError):
+                _LOGGER.warning("Release GC paused due to unreadable pointers", exc_info=True)
                 return False
+            if release_id in references:
+                return False
+            return self._purge_verified_quarantine(quarantine)
+
+    def _purge_verified_quarantine(self, quarantine: Path) -> bool:
+        """Caller holds the pointer guard continuously from verification."""
+        if (quarantine.parent != self.root or self._gc_quarantine_release_id(quarantine) is None
+                or quarantine.is_symlink()):
+            return False
+        if not quarantine.exists():
             return True
+        if not quarantine.is_dir():
+            return False
+        try:
+            shutil.rmtree(quarantine)
+            fsync_directory(self.root)
+        except OSError:
+            return False
+        return True
 
     def rollback(self, release_id: str) -> None:
         with release_metadata_guard(self.root):
@@ -1167,6 +1201,7 @@ class DeviceTestReleaseStore:
         delivery: str,
         one_time: bool,
         restore_formal: bool,
+        operation_id: str | None = None,
     ) -> dict:
         if delivery not in {"immediate", "next_wake"}:
             raise ValueError("DEVICE-006 測試傳送時機不合法")
@@ -1185,6 +1220,16 @@ class DeviceTestReleaseStore:
         path = self._path(device_id)
         temporary = path.with_suffix(".tmp")
         with release_metadata_guard(self.release_root), _ASSIGNMENT_LOCK:
+            if operation_id:
+                assignment["operation_id"] = operation_id
+                try:
+                    previous = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    previous = {}
+                if previous.get("operation_id") == operation_id:
+                    if previous.get("release_id") != release_id:
+                        raise ValueError("IDEMPOTENCY_CONFLICT")
+                    return previous
             manifest_path = self.release_root / release_id / "manifest.json"
             if (
                 not manifest_path.is_file()
@@ -1347,7 +1392,7 @@ class DeviceTestReleaseStore:
         with self.reference_snapshot(maximum=maximum) as (referenced, complete, _examined):
             return not complete or release_id in referenced
 
-    def mark_downloaded(self, device_id: str, release_id: str) -> None:
+    def mark_downloaded(self, device_id: str, release_id: str, *, assigned_at=None, digest=None) -> None:
         with release_metadata_guard(self.release_root), _ASSIGNMENT_LOCK:
             path = self._path(device_id)
             try:
@@ -1361,10 +1406,42 @@ class DeviceTestReleaseStore:
                 "payload_downloaded",
             }:
                 return
+            if assigned_at is not None and assignment.get("assigned_at") != assigned_at:
+                return
+            if digest:
+                assignment["downloaded_sha256"] = str(digest).lower()
             assignment["status"] = "payload_downloaded"
             assignment["payload_downloaded_at"] = datetime.now(timezone.utc).isoformat()
             assignment["retry_count"] = int(assignment.get("retry_count", 0)) + 1
             self._write(path, assignment)
+
+    def apply_display_result(self, device_id: str, profile: str, result: dict) -> str:
+        """A late result can finish only the exact assignment that issued the bytes."""
+        with release_metadata_guard(self.release_root), _ASSIGNMENT_LOCK:
+            path = self._path(device_id)
+            try:
+                assignment = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return "superseded"
+            if not isinstance(assignment, dict):
+                raise ValueError("DEVICE-006 測試指派損毀")
+            if (assignment.get("device_id") != device_id or assignment.get("profile_key") != profile
+                    or assignment.get("assigned_at") != result["assigned_at"]
+                    or assignment.get("release_id") != result["release_id"]
+                    or assignment.get("status") in {"expired", "consumed", "display_confirmed", "cancelled"}):
+                return "superseded"
+            if (assignment.get("status") != "payload_downloaded"
+                    or assignment.get("downloaded_sha256") != result["sha256"].lower()):
+                raise ValueError("DEVICE-006 測試內容回執不符")
+            now = datetime.now(timezone.utc).isoformat()
+            if result["display_updated"]:
+                assignment.update(status="display_confirmed", payload_verified_at=now, display_confirmed_at=now)
+                if assignment.get("one_time") or assignment.get("restore_formal"):
+                    assignment.update(status="consumed", consumed_at=now)
+            else:
+                assignment.update(display_failed_at=now, display_error=result["error_code"])
+            self._write(path, assignment)
+            return "recorded"
 
     def confirm_display(
         self,

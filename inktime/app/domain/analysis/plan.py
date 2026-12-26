@@ -26,6 +26,36 @@ def analysis_output_token_cap(settings) -> int:
     return max(256, min(global_cap, requested_cap, FULL_ANALYSIS_TOKEN_CAP))
 
 
+def repair_output_token_cap(settings) -> int:
+    from inktime.app.domain.analysis import REPAIR_TOKEN_CAP
+    if settings is None:
+        return REPAIR_TOKEN_CAP
+    return min(REPAIR_TOKEN_CAP, int(settings.get("budget.max_tokens", 8000)),
+               int(settings.get("budget.repair_max_tokens", REPAIR_TOKEN_CAP)))
+
+
+def effective_analysis_model(settings) -> str:
+    analysis_model_value = settings.get("model.analysis_model", None)
+    legacy_model_value = settings.get("model.high_model", None)
+    # Existing installations may have a customized legacy high model.  A
+    # newly inserted canonical default must not silently discard it; once
+    # the new key is explicitly customized, it becomes authoritative.
+    legacy_is_authoritative = (
+        callable(getattr(settings, "is_explicit", None))
+        and not settings.is_explicit("model.analysis_model")
+        and settings.is_explicit("model.high_model")
+    )
+    return str(
+        (legacy_model_value if legacy_is_authoritative else analysis_model_value)
+        or legacy_model_value
+        or settings.get("model.low_model", "high-quality-vision")
+    )
+
+
+def request_token_reserve(settings) -> int:
+    return max(8000, int(settings.get("budget.max_tokens", 8000))) + analysis_output_token_cap(settings)
+
+
 def normalize_analysis_strategy(value: Any) -> str:
     """Resolve every cloud strategy to the one-image execution contract."""
     resolved = str(value or "single").strip().casefold()

@@ -44,15 +44,25 @@ MAX_TEST_PHOTO_BYTES = 25 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
+def _effective_preview_route(by_id):
+    route = current_app.extensions["inktime_provider_service"].usable_route_snapshot(rows=by_id.values())
+    if route:
+        first = by_id.get(route[0]["provider_id"])
+        if first and first.get("kind") == "openai":
+            return route[:1]
+    return route
+
+
 def _prompt_preview(rules: str | None = None) -> dict:
     """Inspect current settings only; never create a client, upload or call a model."""
     scope = request.args.get("scope", "analysis")
     if scope not in {"analysis", "scoring_test"}:
         abort(400, description="SET-002 不支援的提示詞預覽範圍")
-    settings = current_app.extensions["inktime_settings_repository"]
+    by_id = {str(row["id"]): row for row in current_app.extensions["inktime_provider_repository"].list(routing_only=True)}
+    route = _effective_preview_route(by_id)
     profile = current_app.extensions["inktime_scoring_repository"].current()
     plan = current_app.extensions["inktime_analysis_service"].build_plan(
-        strategy="single", provider_route=[], scoring_profile_id=str(profile["id"]),
+        strategy="single", provider_route=route, scoring_profile_id=str(profile["id"]),
     )
     controls = plan["caption_controls"]
     saved_rules = str(plan["scoring_rules"])
@@ -66,14 +76,9 @@ def _prompt_preview(rules: str | None = None) -> dict:
     assert canonical_format is not None
     schema = canonical_format["json_schema"]
     providers = []
-    provider_service = current_app.extensions["inktime_provider_service"]
-    usable_ids = (
-        {str(item["provider_id"]) for item in provider_service.usable_route_snapshot()}
-        if scope == "analysis"
-        else None
-    )
-    for row in current_app.extensions["inktime_provider_repository"].list():
-        if not row["enabled"] or (usable_ids is not None and str(row["id"]) not in usable_ids):
+    for channel in route:
+        row = by_id.get(channel["provider_id"])
+        if not row or not row["enabled"]:
             continue
         provider_kind = effective_provider_kind(
             str(row.get("kind") or "openai_compatible"), str(row["base_url"]),
@@ -92,11 +97,16 @@ def _prompt_preview(rules: str | None = None) -> dict:
             fallback_system_prompt = prompt + "\n完整 JSON Schema：" + json.dumps(
                 provider_schema, ensure_ascii=False, separators=(",", ":"),
             )
+        api_mode = row.get("options", {}).get("api_mode", "chat_completions")
+        if provider_kind == "openai" and api_mode == "responses":
+            response_format = {"text": {"format": (
+                {"type": "json_schema", **response_format["json_schema"]}
+                if response_format and response_format.get("type") == "json_schema" else {"type": "json_object"}
+            )}}
         providers.append({
+            "api_mode": api_mode,
             "name": row["name"],
-            "model": row.get("model") or (
-                plan["model"] if scope == "analysis" else settings.get("model.high_model", "gpt-4o")
-            ),
+            "model": row.get("model") or plan["model"],
             "response_format": response_format,
             "schema_chars": len(json.dumps(response_format, ensure_ascii=False)) if response_format else 0,
             "fallback_system_prompt": fallback_system_prompt,
@@ -169,18 +179,17 @@ def scoring_page():
         "median": round(median(population), 1) if population else None,
         "spread": round(max(population) - min(population), 1) if population else None,
     }
+    preview = _prompt_preview()
+    version_count = repository.count()
+    page = max(1, min(request.args.get("page", 1, type=int), (version_count + 49) // 50))
     return render_template(
         "scoring.html",
         current_profile=repository.current(),
-        versions=repository.list(),
-        provider_count=sum(
-            1
-            for provider in current_app.extensions["inktime_provider_repository"].list()
-            if provider["enabled"]
-        ),
+        versions=repository.list(offset=(page-1)*50), version_count=version_count, version_page=page,
+        provider_count=len(preview["providers"]),
         distribution=distribution,
         recommended_rules=DISTINCTIVE_SCORING_RULES,
-        prompt_preview=_prompt_preview(),
+        prompt_preview=preview,
     )
 
 

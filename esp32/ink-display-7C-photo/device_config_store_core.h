@@ -29,7 +29,7 @@ constexpr size_t kMaxScheduleIdBytes = 160U;
 constexpr uint32_t kConfigSlotMagic = 0x494E4B43U;  // INKC
 constexpr uint32_t kConfigPointerMagic = 0x494E4B50U;  // INKP
 constexpr uint32_t kScheduleJournalMagic = 0x494E4B4AU;  // INKJ
-constexpr uint8_t kEnvelopeVersion = 1U;
+constexpr uint8_t kEnvelopeVersion = 2U;
 constexpr uint8_t kPayloadSchemaVersion = 5U;
 constexpr uint8_t kPointerVersion = 1U;
 constexpr uint8_t kJournalVersion = 1U;
@@ -478,7 +478,7 @@ inline bool encode_slot(
   append_u8(output, kPayloadSchemaVersion);
   append_u64(output, generation);
   append_u32(output, static_cast<uint32_t>(serialized.size()));
-  append_u32(output, crc32(serialized));
+  append_u32(output, crc32(output + serialized));
   output.append(serialized);
   return output.size() <= kMaxConfigPayloadBytes + 32U;
 }
@@ -498,7 +498,7 @@ inline bool decode_slot(
   if (!take_u32(input, offset, magic) || !take_u8(input, offset, envelope)
       || !take_u8(input, offset, schema) || !take_u64(input, offset, generation)
       || !take_u32(input, offset, length) || !take_u32(input, offset, expected_crc)
-      || magic != kConfigSlotMagic || envelope != kEnvelopeVersion
+      || magic != kConfigSlotMagic || (envelope != 1U && envelope != kEnvelopeVersion)
       || !valid_payload_schema(schema)
       || length > kMaxConfigPayloadBytes
       || length != input.size() - offset) {
@@ -506,7 +506,10 @@ inline bool decode_slot(
     return false;
   }
   const std::string serialized = input.substr(offset, length);
-  if (crc32(serialized) != expected_crc || !deserialize_payload(serialized, payload, error)) {
+  const uint32_t actual_crc = envelope == 1U ? crc32(serialized)
+      : crc32(input.substr(0U, offset - 4U) + serialized);
+  if (serialized.empty() || static_cast<uint8_t>(serialized.front()) != schema
+      || actual_crc != expected_crc || !deserialize_payload(serialized, payload, error)) {
     set_error(error, "PAIRING-NVS-004");
     return false;
   }

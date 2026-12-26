@@ -32,7 +32,7 @@
       const article = document.createElement('article');
       article.append(node('h3', `${provider.name} / ${provider.model}`));
       if (provider.response_format) {
-        article.append(node('p', `Schema 封裝 ${provider.schema_chars} 字元`), node('pre', JSON.stringify(provider.response_format, null, 2), 'prompt-text'));
+        article.append(node('p', `${provider.api_mode} Schema 封裝 ${provider.schema_chars} 字元`), node('pre', JSON.stringify(provider.response_format, null, 2), 'prompt-text'));
       } else {
         article.append(node('p', `此服務將完整 JSON Schema 附加到 System（共 ${provider.fallback_prompt_chars} 字元），回應仍受伺服器的 Schema v6 驗證。`));
         const details = document.createElement('details');

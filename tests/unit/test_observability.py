@@ -334,7 +334,11 @@ def test_provider_and_release_incidents_recover_after_existing_data_recovers(tmp
             row[0]
             for row in connection.execute("SELECT error_code FROM job_errors WHERE resolved_at IS NULL")
         }
-        connection.execute("UPDATE api_usage SET status='completed',error_code=NULL")
+        completed = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            "INSERT INTO api_usage(provider,model,request_type,started_at,completed_at,status) "
+            "VALUES ('vision','model','analysis',?,?,'completed')", (completed, completed),
+        )
         connection.execute(
             "UPDATE releases SET status='published',published_at=? WHERE id='release'", (now.isoformat(),)
         )
@@ -399,8 +403,8 @@ def test_retention_50000_rows_is_batched_and_preserves_unresolved_errors(tmp_pat
             "EXPLAIN QUERY PLAN SELECT id FROM activity_events WHERE severity='ERROR' ORDER BY id DESC LIMIT 200"
         ).fetchall()
     wal = database.path.with_name(database.path.name + "-wal")
-    # A single aggregated capacity warning is intentionally retained, rather than looping writes.
-    assert remaining == 48_001 and after == 46_001
+    # Capacity is still reclaimable. Do not alert while a later pass can make progress.
+    assert remaining == 48_000 and after == 46_000
     assert first_counts["DEBUG"] < first_counts["INFO"]
     assert second_counts["DEBUG"] < first_counts["DEBUG"]
     assert kept == 20_000 and unresolved == 1

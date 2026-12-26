@@ -353,6 +353,7 @@ class BatchAnalysisService:
         plan["processing_mode"] = "batch"
         plan["batch_endpoint"] = "/v1/responses" if direct_responses else self.ENDPOINT
         plan["batch_schema_kind"] = "full"
+        plan["batch_output_token_cap"] = analysis_output_token_cap(self.settings)
         plan["batch_completion_window"] = "24h"
         plan["reasoning_effort"] = normalize_reasoning_effort(
             config.get("options", {}).get("reasoning_effort", "none") if direct_responses
@@ -400,7 +401,7 @@ class BatchAnalysisService:
             FROM photos p JOIN libraries l ON l.id=p.library_id
             LEFT JOIN photo_locations pl ON pl.photo_id=p.id AND pl.content_sha256=p.sha256
             LEFT JOIN photo_manual_dates md ON md.photo_id=p.id AND md.content_sha256=p.sha256
-            WHERE p.lifecycle_status='active' AND p.eligible=1
+            WHERE l.enabled=1 AND p.lifecycle_status='active' AND p.eligible=1
               AND NOT {reserved_analysis_sql()}
               AND COALESCE(p.never_upload,0)=0
               AND COALESCE(p.exclusion_status,'')!='manually_excluded'
@@ -496,6 +497,8 @@ class BatchAnalysisService:
         apply_cached: bool = False,
         retry_authorization: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
+        if photo_ids is not None and scope != "manual_selection":
+            raise BatchLifecycleError("指定照片須使用手動選取", "BATCH-CANDIDATE-001")
         query, parameters = self._base_candidate_sql(
             analysis_fingerprint=analysis_fingerprint, retry_authorization=retry_authorization
         )
@@ -521,14 +524,12 @@ class BatchAnalysisService:
             scan_limit = max(1, min(int(sample_count), scan_limit))
             query = query.rsplit("ORDER BY", 1)[0] + "ORDER BY batch_sample_key(p.id),p.id"
         with self.database.session() as connection:
-            never_upload = int(
-                connection.execute(
-                    """
-                    SELECT COUNT(*) FROM photos p
-                    WHERE p.lifecycle_status='active' AND p.eligible=1 AND COALESCE(p.never_upload,0)=1
-                    """
-                ).fetchone()[0]
-            )
+            selection = json.dumps(requested) if scope == "manual_selection" else None
+            library_excluded, never_upload = connection.execute(
+                """SELECT COUNT(*),COUNT(*) FILTER(WHERE ? IS NULL OR p.id IN (SELECT value FROM json_each(?)))
+                   FROM photos p WHERE p.lifecycle_status='active' AND p.eligible=1 AND p.never_upload=1""",
+                (selection, selection),
+            ).fetchone()
         confirmed_screenshot_excluded = 0
         prefilter = dict(plan.get("prefilter") or {})
         policy_settings = {
@@ -546,58 +547,63 @@ class BatchAnalysisService:
         paid_operation_held = 0
         vision_input = dict(plan.get("vision_input") or plan.get("high_vision_input") or {})
         vision_input["schema_kind"] = "full"
+        if "batch_output_token_cap" in plan:
+            vision_input["max_output_tokens"] = plan["batch_output_token_cap"]
         vision_input["reasoning_effort"] = str(plan["reasoning_effort"])
         use_caption_context = observation_caption_enabled(plan["prompt_version"])
-        rows = (photo for page in self._candidate_pages(query, parameters, seed=seed, limit=scan_limit) for photo in page)
+        def candidates_with_cache():
+            nonlocal confirmed_screenshot_excluded
+            for page in self._candidate_pages(query, parameters, seed=seed, limit=scan_limit):
+                prepared = []
+                for photo in page:
+                    if is_confirmed_screenshot(photo):
+                        confirmed_screenshot_excluded += 1
+                        continue
+                    if self.analysis.prefilter_snapshot(photo, policy_settings=policy_settings)["excluded"]:
+                        continue
+                    try:
+                        source = safe_join(Path(str(photo["root_path"])), str(photo["relative_path"]), decode_url=False)
+                    except (OSError, ValueError):
+                        continue
+                    if not source.is_file():
+                        continue
+                    content_sha = str(photo["sha256"] or "").casefold()
+                    photo_input = vision_input
+                    if use_caption_context:
+                        place = PhotoLocationRepository.matching_place(photo, photo["place_json"], photo["gps_key"])
+                        context = photo_caption_context(photo, place)
+                        if context:
+                            photo_input = {**vision_input, "photo_context": context}
+                    vision_input_json = canonical_json(photo_input)
+                    vision_fp = fingerprint(
+                        {
+                            "content_sha256": content_sha,
+                            "actual_provider": provider_id,
+                            "model": model,
+                            "prompt_version": str(plan["prompt_version"]),
+                            "schema_version": int(plan["schema_version"]),
+                            "schema_kind": "full",
+                            "reasoning_effort": str(plan["reasoning_effort"]),
+                            "provider_prompt_contract_sha256": str(plan.get("provider_prompt_contract_sha256") or ""),
+                            **photo_input,
+                        }
+                    )
+                    prepared.append((photo, source, content_sha, vision_fp, vision_input_json))
+                hits = self.photos.batch_cache_page(
+                    [(row[2], row[3]) for row in prepared], provider=provider_id, model_name=model,
+                    prompt_version=str(plan["prompt_version"]), schema_version=int(plan["schema_version"]),
+                )
+                for row in prepared:
+                    yield (*row, hits.get((row[2], row[3])))
+
         operations = BillableOperationRepository(self.database)
-        for photo in rows:
-            if is_confirmed_screenshot(photo):
-                confirmed_screenshot_excluded += 1
-                continue
-            if self.analysis.prefilter_snapshot(photo, policy_settings=policy_settings)["excluded"]:
-                continue
-            try:
-                source = safe_join(Path(str(photo["root_path"])), str(photo["relative_path"]), decode_url=False)
-            except (OSError, ValueError):
-                continue
-            if not source.is_file():
-                continue
-            content_sha = str(photo["sha256"] or "").casefold()
-            photo_input = vision_input
-            if use_caption_context:
-                place = PhotoLocationRepository.matching_place(photo, photo["place_json"], photo["gps_key"])
-                context = photo_caption_context(photo, place)
-                if context:
-                    photo_input = {**vision_input, "photo_context": context}
-            vision_input_json = canonical_json(photo_input)
-            vision_fp = fingerprint(
-                {
-                    "content_sha256": content_sha,
-                    "actual_provider": provider_id,
-                    "model": model,
-                    "prompt_version": str(plan["prompt_version"]),
-                    "schema_version": int(plan["schema_version"]),
-                    "schema_kind": "full",
-                    "reasoning_effort": str(plan["reasoning_effort"]),
-                    "provider_prompt_contract_sha256": str(plan.get("provider_prompt_contract_sha256") or ""),
-                    **photo_input,
-                }
-            )
+        for photo, source, content_sha, vision_fp, vision_input_json, cached in candidates_with_cache():
             held = bool(
                 photo["paid_single_held"] or photo["paid_batch_held"] or
                 (photo["approved_receipt"] and operations.has_approved_photo_response(content_sha))
             )
             if held:
                 paid_operation_held += 1
-            cached = self.photos.get_ai_cache(
-                content_sha256=content_sha,
-                provider=provider_id,
-                model_name=model,
-                prompt_version=str(plan["prompt_version"]),
-                schema_version=int(plan["schema_version"]),
-                schema_kind="full",
-                vision_request_fingerprint=vision_fp,
-            )
             if cached is not None:
                 try:
                     validate_analysis_result(cached["result"])
@@ -605,6 +611,10 @@ class BatchAnalysisService:
                     pass
                 else:
                     if apply_cached:
+                        if self._current_content_sha(photo) != content_sha:
+                            if not held:
+                                paid_operation_held += 1
+                            continue
                         self._finalize_cached_photo(
                             photo, cached, plan=plan, analysis_fingerprint=analysis_fingerprint,
                             provider_id=provider_id, model=model, vision_fp=vision_fp,
@@ -649,6 +659,7 @@ class BatchAnalysisService:
             candidates,
             {
                 "never_upload_excluded": never_upload,
+                "library_never_upload_count": library_excluded,
                 "confirmed_screenshot_excluded": confirmed_screenshot_excluded,
                 "cache_hits": cache_hits,
                 "sha_duplicates": sha_duplicates,
@@ -721,6 +732,9 @@ class BatchAnalysisService:
             "cache_hits": skipped["cache_hits"],
             "sha_duplicates": skipped["sha_duplicates"],
             "never_upload_excluded": skipped["never_upload_excluded"],
+            "confirmed_screenshot_excluded": skipped["confirmed_screenshot_excluded"],
+            "selection_excluded": skipped["never_upload_excluded"] + skipped["confirmed_screenshot_excluded"],
+            "library_never_upload_count": skipped.get("library_never_upload_count", 0),
             "paid_operation_held": skipped.get("paid_operation_held", 0),
             "paid_operation_hold_message": (
                 "已有模型付費證據；請使用即時分析續行或從原批次／完整備份恢復結果，狀態不明者須先對帳，Batch 不會重送"
@@ -732,7 +746,7 @@ class BatchAnalysisService:
                 (len(candidates) + max_items - 1) // max_items,
                 (len(candidates) + max(1, max_bytes // 350_000) - 1) // max(1, max_bytes // 350_000),
             ),
-            "estimate_scope_note": "僅估算已掃描範圍；最多掃描100000筆，抽樣先選窗口再套用排除與快取；每筆350000 bytes為近似值，正式分片以實際大小為準。",
+            "estimate_scope_note": ("禁傳排除數以抽樣前母體計算。" if scope == "sample" else "") + "僅估算已掃描範圍；最多掃描100000筆，抽樣先選窗口再套用排除與快取；每筆350000 bytes為近似值，正式分片以實際大小為準。",
             "estimated_input_tokens": estimated_input_tokens,
             "estimated_output_tokens": estimated_output_tokens,
             "estimated_cost": round(estimated_cost, 6) if estimated_cost is not None else None,
@@ -970,7 +984,7 @@ class BatchAnalysisService:
                 provider.close()
 
     def _line_factory(self, provider, plan: dict[str, Any]) -> Callable[[dict[str, Any]], bytes]:
-        max_tokens = analysis_output_token_cap(self.settings)
+        max_tokens = plan.get("batch_output_token_cap") or analysis_output_token_cap(self.settings)
 
         def make_line(item: dict[str, Any]) -> bytes:
             context = json.loads(item.get("vision_input_spec_json") or "{}").get("photo_context")
@@ -1005,6 +1019,8 @@ class BatchAnalysisService:
             db_item = by_photo[str(candidate["photo"]["id"])]
             stream_items.append({**candidate, **db_item})
 
+        make_line = self._line_factory(provider, plan)
+
         def factory(item: dict[str, Any]) -> bytes:
             source = Path(str(item["source"]))
             with self.thumbnails.acquire_for_use(
@@ -1015,7 +1031,7 @@ class BatchAnalysisService:
             ) as thumbnail:
                 item["thumbnail"] = thumbnail
                 try:
-                    return self._line_factory(provider, plan)(item)
+                    return make_line(item)
                 finally:
                     item.pop("thumbnail", None)
 
@@ -1142,7 +1158,15 @@ class BatchAnalysisService:
         from inktime.app.repositories.openai_backfill import OpenAIBackfillRepository
         with self.database.operation_lock("openai-backfill-submit"):
             with self.database.session() as connection:
-                allowed = OpenAIBackfillRepository.enabled(connection)
+                allowed = (
+                    json.loads(parent["settings_json"]).get("batch_privacy_acknowledged") is True
+                    and OpenAIBackfillRepository.enabled(connection)
+                    and connection.execute(
+                        "SELECT COUNT(*) FROM settings WHERE "
+                        "(key='analysis.openai_batch_consent' AND value_json='true') OR "
+                        "(key='analysis.openai_backfill_mode' AND json_extract(value_json,'$')='batch')"
+                    ).fetchone()[0] == 2
+                )
             if not allowed:
                 self.jobs.request_pause(str(parent["id"]))
                 self.batches.hold_prepared_for_credit(str(parent["id"]), "BATCH-AUTO-PAUSED")
@@ -1153,6 +1177,7 @@ class BatchAnalysisService:
     def _refresh_renewal_input(self, batch_id: str, plan: dict[str, Any]) -> None:
         batch = self.batches.get(batch_id)
         if (not batch["input_file_id"] or batch["remote_batch_id"]
+                or batch["input_file_deleted"] or batch["input_file_delete_unknown"]
                 or batch["status"] not in {"preparing", "uploaded"}):
             return
         provider = self._provider(str(batch["provider_id"]), plan)
@@ -1179,6 +1204,20 @@ class BatchAnalysisService:
             if callable(close):
                 close()
 
+    def _batch_quote(self, connection, shard, limits):
+        from inktime.app.providers.base import Usage
+        from inktime.app.providers.openai_compatible import calculate_usage_cost
+
+        prices = self.providers.pricing(str(shard["provider_id"]), connection=connection)
+        quote = calculate_usage_cost(
+            prices.get(str(shard["model"])),
+            Usage(input_tokens=max(8000, int(limits["budget.max_tokens"])), output_tokens=FULL_ANALYSIS_TOKEN_CAP),
+            batch=True,
+        )
+        if quote is None or not 0 < quote < float("inf"):
+            raise BatchLifecycleError("Batch 價格不完整，請先核對", "BATCH-COST-UNKNOWN")
+        return quote
+
     def _submit_one_guarded(self, batch_id: str, plan: dict[str, Any]) -> None:
         batch = self.batches.get(batch_id)
         if batch is None:
@@ -1192,6 +1231,8 @@ class BatchAnalysisService:
                 "Batch 外部 side effect 結果未知，必須先由管理員 Recovery 或 Abandon",
                 "BATCH-UNKNOWN-HOLD",
             )
+        if not self._cleanup_identity_matches(dict(batch))[0] or plan.get("model") != batch["model"]:
+            raise BatchLifecycleError("Batch 帳戶或模型已變更，請重新確認", "BATCH-RETRY-IDENTITY")
         provider = None
         owner = f"submit:{uuid4()}"
         upload_attempt: str | None = None
@@ -1203,9 +1244,11 @@ class BatchAnalysisService:
             if current is None:
                 raise KeyError(batch_id)
             provider = self._provider(str(current["provider_id"]), plan)
-            reserved_cost = self.budgets.estimate_reserve(
-                provider, str(current["model"]), output_tokens=FULL_ANALYSIS_TOKEN_CAP, batch=True
-            ) * len(self.batches.items(batch_id))
+            def reserve_shard():
+                self.budgets.reserve(
+                    "batch:" + batch_id, 0.0, job_id=current["job_id"], provider_id=current["provider_id"],
+                    batch_owner=owner, batch_quote=self._batch_quote,
+                )
             if not current["input_file_id"]:
                 upload_attempt = str(uuid4())
                 upload_lease_until = self._side_effect_lease_until(str(current["provider_id"]))
@@ -1217,9 +1260,7 @@ class BatchAnalysisService:
                 input_path = self._local_evidence_path(batch_id, str(current["local_input_path"] or ""))
                 if not input_path.is_file():
                     raise BatchLifecycleError("找不到待上傳的 JSONL 分片", "BATCH-INPUT-002")
-                self.budgets.reserve("batch:" + batch_id, reserved_cost,
-                                     job_id=str(current["job_id"]) if current["job_id"] else None,
-                                     provider_id=str(current["provider_id"]))
+                reserve_shard()
                 input_file_bytes = input_path.stat().st_size
                 upload_method = provider.upload_batch_file
                 parameters = inspect.signature(upload_method).parameters
@@ -1253,10 +1294,10 @@ class BatchAnalysisService:
                 raise BatchLifecycleError("Batch submission 已由其他執行者持有", "BATCH-ALREADY-CLAIMED")
             if provider is None:
                 provider = self._provider(str(current["provider_id"]), plan)
-            self.budgets.reserve("batch:" + batch_id, reserved_cost,
-                                 job_id=str(current["job_id"]) if current["job_id"] else None,
-                                 provider_id=str(current["provider_id"]))
+            reserve_shard()
             self._assert_submission_allowed(batch_id)
+            if not self._cleanup_identity_matches(dict(current))[0]:
+                raise BatchLifecycleError("帳戶已變更，停止建立批次", "BATCH-RETRY-IDENTITY")
             remote = provider.create_batch(
                 str(current["input_file_id"]),
                 completion_window="24h",
@@ -1337,6 +1378,7 @@ class BatchAnalysisService:
                     batch_id,
                     status="cleanup_pending",
                     remote_status="failed",
+                    cleanup_final_action="fail",
                     cleanup_status="pending",
                     last_error_code=code,
                     last_error_message=str(exc)[:1000],
@@ -1387,6 +1429,7 @@ class BatchAnalysisService:
         budget_limit: float | None = None,
         privacy_acknowledged: bool = False,
         _retry_authorization: str | None = None,
+        _retry_source: dict | None = None,
         _route: list[dict[str, Any]] | None = None,
         _job_settings: dict[str, Any] | None = None,
         _commit_hook=None,
@@ -1398,6 +1441,13 @@ class BatchAnalysisService:
             raise BatchLifecycleError("請先明確同意將縮圖以 Files／Batch API 上傳與暫存", "BATCH-PRIVACY-CONSENT")
         provider_id = str(plan["provider_route"][0]["provider_id"])
         provider_identity = self._provider_identity(provider_id)
+        if _retry_authorization and (
+            not _retry_source or _retry_source["provider_id"] != provider_id
+            or _retry_source["model"] != model
+            or any(_retry_source[key] is None or _retry_source[key] != value
+                   for key, value in provider_identity.items())
+        ):
+            raise BatchLifecycleError("重送帳戶、模型或設定已變更，請重新估算並確認", "BATCH-RETRY-IDENTITY")
         candidates, skipped, seed = self._candidate_rows(
             scope=scope,
             analysis_fingerprint=analysis_fp,
@@ -1435,51 +1485,38 @@ class BatchAnalysisService:
             raise BatchLifecycleError("Batch 模型價格不完整，無法安全估算成本；請先補齊 input/cached/output 定價", "BATCH-COST-UNKNOWN")
         if budget_limit is not None and estimate["estimated_cost"] > float(budget_limit):
             raise BatchLifecycleError("整批估算成本超過 Job Budget，未提交任何分片", "BATCH-BUDGET-001")
-        try:
-            job_id = self.jobs.create(
-                kind="analysis_batch",
-                name=f"OpenAI Batch：{scope}",
-                strategy="single",
-                settings={"processing_mode": "batch", "scope": scope, "sample_seed": seed,
-                          "batch_privacy_acknowledged": privacy_acknowledged is True, **(_job_settings or {})},
-                photo_ids=[str(item["photo"]["id"]) for item in candidates],
-                created_by=created_by,
-                budget_limit=budget_limit,
-                selection_mode=scope,
-                analysis_fingerprint=analysis_fp,
-                analysis_spec=plan,
-                priority=6 if _job_settings else 3,
-                commit_hook=_commit_hook,
-            )
-        except AnalysisReservationConflict as exc:
-            raise BatchLifecycleError(str(exc), "BATCH-RESERVATION-CONFLICT") from exc
-        if _retry_authorization is not None:
-            try:
-                BatchRetryAuthorizationRepository(self.database).bind(_retry_authorization, job_id)
-            except Exception:
-                self.jobs.abandon_unstarted(job_id, "BATCH-RETRY-AUTHORIZATION")
-                raise
-        job_items = self.jobs.list_items(job_id, limit=max(100, len(candidates)))
-        job_items_by_photo = {str(item["photo_id"]): item for item in job_items}
-        estimated_each = float(estimate["estimated_cost"] or 0) / max(1, len(candidates))
         batch_id = str(uuid4())
-        item_rows = []
-        for candidate in candidates:
-            photo_id = str(candidate["photo"]["id"])
-            item_rows.append(
-                {
-                    "id": str(uuid4()),
-                    "job_item_id": str(job_items_by_photo[photo_id]["id"]),
-                    "photo_id": photo_id,
-                    "custom_id": f"ibt:{uuid4()}",
-                    "content_sha256": candidate["content_sha256"],
-                    "analysis_fingerprint": analysis_fp,
-                    "vision_request_fingerprint": candidate["vision_request_fingerprint"],
-                    "vision_input_spec_json": candidate["vision_input_spec_json"],
-                    "estimated_cost": estimated_each,
-                }
+
+        def create_shard(connection, job_id):
+            if _commit_hook is not None:
+                _commit_hook(connection, job_id)
+            if _retry_authorization is not None:
+                BatchRetryAuthorizationRepository(self.database).bind(
+                    _retry_authorization, job_id, connection=connection,
+                )
+            job_items = connection.execute(
+                "SELECT id,photo_id,analysis_content_sha256 FROM job_items WHERE job_id=?", (job_id,),
             )
-        try:
+            job_items_by_photo = {str(item["photo_id"]): item for item in job_items}
+            estimated_each = float(estimate["estimated_cost"] or 0) / max(1, len(candidates))
+            item_rows = []
+            for candidate in candidates:
+                photo_id = str(candidate["photo"]["id"])
+                if job_items_by_photo[photo_id]["analysis_content_sha256"] != candidate["content_sha256"]:
+                    raise AnalysisReservationConflict("Batch 候選內容已變更，請重新選取")
+                item_rows.append(
+                    {
+                        "id": str(uuid4()),
+                        "job_item_id": str(job_items_by_photo[photo_id]["id"]),
+                        "photo_id": photo_id,
+                        "custom_id": f"ibt:{uuid4()}",
+                        "content_sha256": candidate["content_sha256"],
+                        "analysis_fingerprint": analysis_fp,
+                        "vision_request_fingerprint": candidate["vision_request_fingerprint"],
+                        "vision_input_spec_json": candidate["vision_input_spec_json"],
+                        "estimated_cost": estimated_each,
+                    }
+                )
             self.batches.create_with_items(
                 {
                     "id": batch_id,
@@ -1496,13 +1533,28 @@ class BatchAnalysisService:
                     "scope": scope,
                     **provider_identity,
                 },
-                item_rows,
+                item_rows, connection=connection,
             )
+
+        try:
+            job_id = self.jobs.create(
+                kind="analysis_batch",
+                name=f"OpenAI Batch：{scope}",
+                strategy="single",
+                settings={"processing_mode": "batch", "scope": scope, "sample_seed": seed,
+                          "batch_privacy_acknowledged": privacy_acknowledged is True, **(_job_settings or {})},
+                photo_ids=[str(item["photo"]["id"]) for item in candidates],
+                created_by=created_by,
+                budget_limit=budget_limit,
+                selection_mode=scope,
+                analysis_fingerprint=analysis_fp,
+                analysis_spec=plan,
+                priority=6 if _job_settings else 3,
+                commit_hook=create_shard,
+            )
+        except AnalysisReservationConflict as exc:
+            raise BatchLifecycleError(str(exc), "BATCH-RESERVATION-CONFLICT") from exc
         except sqlite3.IntegrityError as exc:
-            # The partial unique reservation indexes serialize concurrent
-            # submits.  The losing Job was never started and is explicitly
-            # closed so it cannot become an orphan pending/running Job.
-            self.jobs.abandon_unstarted(job_id)
             raise BatchLifecycleError(
                 "候選照片已被另一個 Batch reservation 取得，未建立第二個遠端 Batch",
                 "BATCH-RESERVATION-CONFLICT",
@@ -1588,6 +1640,8 @@ class BatchAnalysisService:
             "cache_hits": skipped["cache_hits"],
             "sha_duplicates": skipped["sha_duplicates"],
             "never_upload_excluded": skipped["never_upload_excluded"],
+            "confirmed_screenshot_excluded": skipped["confirmed_screenshot_excluded"],
+            "library_never_upload_count": skipped.get("library_never_upload_count", 0),
             "paid_operation_held": skipped.get("paid_operation_held", 0),
             "analysis_fingerprint": analysis_fp,
             "model": model,
@@ -1655,15 +1709,7 @@ class BatchAnalysisService:
                 )
 
     def _handle_frozen_plan_failure(self, batch_id: str, error_code: str, message: str) -> bool:
-        """Leave a malformed frozen plan in a convergent cleanup state.
-
-        A plan parse failure is a definite local failure only while no remote
-        side effect exists.  Once an input File or Batch identity is present,
-        the reservation must remain represented until the cleanup worker has
-        processed the known files; the items are failed so that ``_finish``
-        cannot leave the parent Job running forever.
-        """
-
+        """Never turn uncertain remote work into a local failure."""
         batch = self.batches.get(batch_id)
         if batch is None:
             return False
@@ -1672,6 +1718,8 @@ class BatchAnalysisService:
         has_side_effect = any(
             batch[key] for key in ("input_file_id", "remote_batch_id", "output_file_id", "error_file_id")
         )
+        if original_status in {"submission_unknown", "upload_unknown", "uploading", "submitting"}:
+            return False
         if not has_side_effect:
             if original_status in TERMINAL_BATCH_STATUSES:
                 self._hold_terminal_cleanup_for_invalid_plan(
@@ -1685,38 +1733,16 @@ class BatchAnalysisService:
             self._cleanup_local(batch, immediate=True)
             return False
         if original_status in TERMINAL_BATCH_STATUSES:
-            has_file_ids = any(batch[key] for key in ("input_file_id", "output_file_id", "error_file_id"))
-            unresolved_files = any(
-                batch[file_key] and not bool(batch[deleted_key])
-                for file_key, deleted_key in (
-                    ("input_file_id", "input_file_deleted"),
-                    ("output_file_id", "output_file_deleted"),
-                    ("error_file_id", "error_file_deleted"),
+            if self.batches.cleanup_snapshot(batch_id) is not None:
+                self._hold_terminal_cleanup_for_invalid_plan(
+                    batch, error_code=error_code, error_message=message, cleanup_status="pending",
                 )
-            )
-            cleanup_status = (
-                "pending" if unresolved_files else ("completed" if has_file_ids else "not_required")
-            )
-            self.batches.update_batch(
-                batch_id,
-                cleanup_status=cleanup_status,
-                cleanup_error_code=error_code,
-                cleanup_error_message=message[:1000],
-            )
-            self._enqueue_import(batch_id, cleanup_only=True)
-            return True
-        self.batches.update_batch(
-            batch_id,
-            status="cleanup_pending",
-            remote_status="failed",
-            cleanup_status="pending",
-            cleanup_final_action="fail",
-            reconciliation_error_code=error_code,
-            reconciliation_error_message=message[:1000],
-            completed_at=None,
-        )
-        self._enqueue_import(batch_id, cleanup_only=True)
-        return True
+                self._enqueue_import(batch_id, cleanup_only=True)
+                return True
+            self._hold_terminal_cleanup_for_invalid_plan(batch, error_code=error_code, error_message=message)
+            return False
+        self.batches.update_batch(batch_id, last_error_code=error_code, last_error_message=message[:1000])
+        return False
 
     def enqueue_poll(self) -> str | None:
         """Schedule bounded remote work; the Scheduler only reads/writes SQLite."""
@@ -1885,15 +1911,15 @@ class BatchAnalysisService:
                     if plan_row and (not isinstance(plan, dict) or not plan.get("provider_route")):
                         raise ValueError("Frozen Analysis Plan JSON 缺少有效 provider route")
                 except (TypeError, ValueError, json.JSONDecodeError):
-                    if self._handle_frozen_plan_failure(
-                        batch_id,
-                        "BATCH-POLL-PLAN-001",
-                        "Frozen Analysis Plan JSON 無法解析或缺少有效 provider route",
-                    ):
-                        enqueued += 1
-                    continue
+                    # Only read the already-bound remote batch. Never use a
+                    # recovered route to submit work or apply model output.
+                    try:
+                        plan = self._cleanup_plan(dict(current))
+                    except BatchLifecycleError as exc:
+                        self._handle_frozen_plan_failure(batch_id, "BATCH-POLL-PLAN-001", str(exc))
+                        continue
                 try:
-                    provider = self._provider(str(current["provider_id"]), plan)
+                    provider = self._result_download_provider(dict(current), plan)
                     remote = provider.retrieve_batch(remote_id)
                     claimed = self.batches.get(batch_id)
                     state = self.batches.set_status_from_remote(
@@ -2047,6 +2073,20 @@ class BatchAnalysisService:
         remote_file_id: str | None = None,
         confirmed_remote_file_deleted: bool = False,
     ) -> dict[str, Any]:
+        with self.database.operation_lock("batch-recovery-" + hashlib.sha256(batch_id.encode()).hexdigest()[:16]):
+            return self._abandon_locked(
+                batch_id, confirmed_no_remote=confirmed_no_remote, remote_file_id=remote_file_id,
+                confirmed_remote_file_deleted=confirmed_remote_file_deleted,
+            )
+
+    def _abandon_locked(
+        self,
+        batch_id: str,
+        *,
+        confirmed_no_remote: bool,
+        remote_file_id: str | None = None,
+        confirmed_remote_file_deleted: bool = False,
+    ) -> dict[str, Any]:
         """Explicitly abandon an unknown submission after human confirmation."""
 
         if confirmed_no_remote is not True:
@@ -2081,6 +2121,8 @@ class BatchAnalysisService:
                 # Metadata validation and DELETE are intentionally separate:
                 # a 404 is success only after ownership was proven.
                 self._retrieve_and_validate_remote_file(batch, file_id, plan)
+                if not self.batches.claim_abandon_upload(batch_id, file_id, batch["side_effect_version"]):
+                    raise BatchLifecycleError("Batch 狀態已變更，未刪除遠端檔案", "BATCH-CLAIM-STALE")
                 self._delete_verified_remote_file(batch, file_id, plan)
                 self.batches.abandon_unknown_upload(batch_id, confirmed_deleted=True)
                 self._cleanup_local(self.batches.get(batch_id) or {}, immediate=True)
@@ -2132,11 +2174,22 @@ class BatchAnalysisService:
             saved_settings = {}
         if not isinstance(saved_settings, dict):
             saved_settings = {}
+        if not batch or not job or not self._cleanup_identity_matches(dict(batch))[0]:
+            raise BatchLifecycleError("無法核對原 Batch 授權，請重新確認", "BATCH-RETRY-IDENTITY")
+        route = [item for item in self.provider_service.usable_route_snapshot()
+                 if item["provider_id"] == batch["provider_id"]]
+        if len(route) != 1 or not (self.providers.get(str(batch["provider_id"])) or {}).get("supports_batch"):
+            raise BatchLifecycleError("原 Batch 通道已不可用，請重新確認", "BATCH-RETRY-IDENTITY")
         return self.submit(scope="manual_selection", photo_ids=photo_ids, created_by=created_by,
+                           _retry_source=dict(batch), _route=route, budget_limit=job["budget_limit"],
                            privacy_acknowledged=saved_settings.get("batch_privacy_acknowledged") is True,
                            _retry_authorization=token)
 
     def recover_uploaded_file(self, batch_id: str, remote_file_id: str) -> dict[str, Any]:
+        with self.database.operation_lock("batch-recovery-" + hashlib.sha256(batch_id.encode()).hexdigest()[:16]):
+            return self._recover_uploaded_file_locked(batch_id, remote_file_id)
+
+    def _recover_uploaded_file_locked(self, batch_id: str, remote_file_id: str) -> dict[str, Any]:
         """Bind a verified remote input File after an ambiguous upload.
 
         File recovery is intentionally separate from Batch recovery.  A missing
@@ -2245,6 +2298,10 @@ class BatchAnalysisService:
         return {"batch_id": batch_id, "input_file_id": file_id, "status": "uploaded"}
 
     def recover_submission(self, batch_id: str, remote_batch_id: str) -> dict[str, Any]:
+        with self.database.operation_lock("batch-recovery-" + hashlib.sha256(batch_id.encode()).hexdigest()[:16]):
+            return self._recover_submission_locked(batch_id, remote_batch_id)
+
+    def _recover_submission_locked(self, batch_id: str, remote_batch_id: str) -> dict[str, Any]:
         """Bind a manually confirmed remote Batch without creating another one.
 
         The remote object is fetched with the frozen Provider route first.  No
@@ -2344,7 +2401,7 @@ class BatchAnalysisService:
         with self.database.transaction() as connection:
             state = self.batches.bind_recovered_remote(batch_id, remote, connection=connection)
             if batch["job_id"] and not self.jobs.reopen_batch_job(
-                str(batch["job_id"]), connection=connection
+                str(batch["job_id"]), batch_id=batch_id, connection=connection
             ):
                 raise BatchLifecycleError(
                     "Batch Recovery 無法原子重新開啟 Parent Job", "BATCH-RECOVERY-JOB-001"
@@ -2375,25 +2432,10 @@ class BatchAnalysisService:
             batch[file_key] and not bool(batch[deleted_key]) for file_key, deleted_key in file_entries
         )
         terminal_status = str(batch["status"]) in TERMINAL_BATCH_STATUSES
-        if str(batch["status"]) == "upload_unknown" and not batch["input_file_id"]:
-            # An upload response can be lost after the remote File exists.
-            # There is no safe automatic DELETE target until an administrator
-            # validates it, so retaining the reservation is intentional.
-            self.batches.update_batch(
-                batch_id,
-                cleanup_status="pending",
-                cleanup_error_code="BATCH-CLEANUP-UPLOAD-UNKNOWN",
-                cleanup_error_message="請先 Recover Uploaded File，或確認已驗證的 remote File 已刪除",
-            )
+        if batch["status"] in {"upload_unknown", "submission_unknown"}:
             return {"status": "operator_action_required", "batch_id": batch_id}
-        if str(batch["status"]) == "submission_unknown" and not batch["remote_batch_id"] and not has_file_ids:
-            self.batches.update_batch(
-                batch_id,
-                cleanup_status="pending",
-                cleanup_error_code="BATCH-CLEANUP-SUBMISSION-UNKNOWN",
-                cleanup_error_message="請先 Bind verified remote Batch 或 Confirm no remote Batch / Abandon",
-            )
-            return {"status": "operator_action_required", "batch_id": batch_id}
+        if not self.batches.cleanup_snapshot(batch_id, retry_version=int(batch["side_effect_version"] or 0)):
+            raise BatchLifecycleError("批次尚未結案或結果未完整保存，無法清理", "BATCH-CLEANUP-HELD")
         if not unresolved_files and has_file_ids and str(batch["cleanup_status"]) != "completed":
             self.batches.update_batch(batch_id, cleanup_status="completed", cleanup_completed_at=utc_now())
             batch["cleanup_status"] = "completed"
@@ -2418,13 +2460,6 @@ class BatchAnalysisService:
                 "already_cleaned": True,
                 "batch_id": batch_id,
             }
-        cleanup_changes = {
-            "cleanup_status": "pending",
-            "cleanup_final_action": self._cleanup_action_for(batch),
-        }
-        if not terminal_status:
-            cleanup_changes["status"] = "cleanup_pending"
-        self.batches.update_batch(batch_id, **cleanup_changes)
         return {
             "status": str(batch["status"]) if terminal_status else "cleanup_pending",
             "cleanup_pending": True,
@@ -2508,8 +2543,7 @@ class BatchAnalysisService:
         *,
         replay_saved: bool = False,
     ) -> str:
-        if not replay_saved:
-            self._persist_result_receipt(batch, item, line, body, provider)
+        # Both callers already hold a durable receipt (fresh ingest or saved replay).
         if str(item["status"]) == "imported":
             return "already_imported"
         allowed_states = {"stale"} if replay_saved else {"pending", "submitted", "retry_pending"}
@@ -2615,7 +2649,6 @@ class BatchAnalysisService:
         served_model = str(body.get("model") or batch["model"])
         estimated_cost = provider.estimate_batch_cost(served_model, usage) if provider is not None else None
         actual_cost = usage.provider_reported_cost
-        cost_source = "provider_reported" if actual_cost is not None else "estimated" if estimated_cost is not None else "unknown"
         recorded_cost = actual_cost if actual_cost is not None else estimated_cost
         raw_line = json.dumps(line, ensure_ascii=False, separators=(",", ":"))
         with self.database.transaction(operation="analysis_batch_import") as connection:
@@ -2671,40 +2704,20 @@ class BatchAnalysisService:
                 connection=connection,
             )
             duplicates = connection.execute(
-                "SELECT p.* FROM photos p WHERE p.sha256=? AND p.id<>? "
+                "SELECT p.*,l.root_path FROM photos p JOIN libraries l ON l.id=p.library_id WHERE p.sha256=? AND p.id<>? "
                 "AND p.lifecycle_status='active' AND p.eligible=1 AND COALESCE(p.never_upload,0)=0 "
                 "AND NOT EXISTS(SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id AND a.analysis_fingerprint=?)",
                 (str(item["content_sha256"]), str(item["photo_id"]), str(batch["analysis_fingerprint"])),
             ).fetchall()
             for duplicate in duplicates:
+                if self._current_content_sha(duplicate) != item["content_sha256"]:
+                    continue
                 self._finalize_cached_photo(
                     duplicate, {"result": canonical_result, "raw_json": raw_content}, plan=plan,
                     analysis_fingerprint=str(batch["analysis_fingerprint"]),
                     provider_id=str(batch["provider_id"]), model=str(batch["model"]),
                     vision_fp=str(item["vision_request_fingerprint"]),
                     vision_input_json=str(item["vision_input_spec_json"]), connection=connection,
-                )
-            if not replay_saved:
-                self.usage.record_batch_once(
-                    provider=str(batch["provider_id"]),
-                    provider_id=str(batch["provider_id"]),
-                    model=served_model,
-                    job_id=str(batch["job_id"]) if batch["job_id"] else None,
-                    photo_id=str(item["photo_id"]),
-                    batch_id=str(batch["id"]),
-                    batch_item_id=str(item["id"]),
-                    request_type="analysis_batch",
-                    input_tokens=usage.input_tokens,
-                    cached_tokens=usage.cached_tokens,
-                    output_tokens=usage.output_tokens,
-                    reasoning_tokens=usage.reasoning_tokens,
-                    estimated_cost=estimated_cost,
-                    actual_cost=actual_cost,
-                    request_id=str(request_id) if request_id else None,
-                    started_at=str(batch["submitted_at"] or utc_now()),
-                    cache_write_tokens=usage.cache_write_tokens,
-                    cost_source=cost_source,
-                    connection=connection,
                 )
             self.batches.update_item(
                 str(item["id"]),
@@ -2893,7 +2906,9 @@ class BatchAnalysisService:
             return self._cleanup_remote_locked(batch, plan)
 
     def _cleanup_remote_locked(self, batch: dict[str, Any], plan: dict[str, Any]) -> bool:
-        batch = dict(batch)
+        batch = self.batches.cleanup_snapshot(str(batch["id"]))
+        if batch is None:
+            return False
 
         files = (
             ("input", "input_file_id", "input_file_deleted"),
@@ -3144,85 +3159,6 @@ class BatchAnalysisService:
             status=final_status,
         )
 
-    def _fail_closed_frozen_plan(
-        self, batch_id: str, batch: dict[str, Any], message: str
-    ) -> dict[str, Any] | None:
-        """Stop import and only clean through the exact persisted Provider identity."""
-
-        batch = dict(batch)
-        original_status = str(batch["status"])
-        original_remote_status = batch.get("remote_status")
-        original_completed_at = batch.get("completed_at")
-        terminal = original_status in TERMINAL_BATCH_STATUSES
-
-        def verify_terminal_semantic() -> None:
-            if not terminal:
-                return
-            current = self.batches.get(batch_id)
-            if current is None:
-                return
-            current = dict(current)
-            if (
-                str(current["status"]) != original_status
-                or current.get("remote_status") != original_remote_status
-                or current.get("completed_at") != original_completed_at
-            ):
-                raise BatchLifecycleError(
-                    "Frozen Plan cleanup 不得改寫既有 terminal Batch semantic",
-                    "BATCH-CLEANUP-TERMINAL-001",
-                )
-
-        has_files = any(batch[key] for key in ("input_file_id", "output_file_id", "error_file_id"))
-        if not has_files:
-            if terminal:
-                self._hold_terminal_cleanup_for_invalid_plan(
-                    batch,
-                    error_code="BATCH-IMPORT-PLAN-001",
-                    error_message=message,
-                    cleanup_status="not_required",
-                )
-                verify_terminal_semantic()
-                return None
-            self.batches.finalize_batch_result(
-                batch_id,
-                status="failed",
-                cleanup_final_action="fail",
-                cleanup_status="not_required",
-                error_code="BATCH-IMPORT-PLAN-001",
-                error_message=message,
-            )
-            return None
-        if terminal:
-            self.batches.update_batch(
-                batch_id,
-                cleanup_status="pending",
-                cleanup_error_code="BATCH-IMPORT-PLAN-001",
-                cleanup_error_message=message[:1000],
-            )
-            try:
-                plan = self._cleanup_plan(batch)
-            except BatchLifecycleError as exc:
-                self._mark_cleanup_provider_unknown(batch_id, exc.code, str(exc))
-                verify_terminal_semantic()
-                return None
-            verify_terminal_semantic()
-            return plan
-        self.batches.update_batch(
-            batch_id,
-            status="cleanup_pending",
-            remote_status="failed",
-            cleanup_status="pending",
-            cleanup_final_action="fail",
-            reconciliation_error_code="BATCH-IMPORT-PLAN-001",
-            reconciliation_error_message=message,
-            completed_at=None,
-        )
-        try:
-            return self._cleanup_plan(batch)
-        except BatchLifecycleError as exc:
-            self._mark_cleanup_provider_unknown(batch_id, exc.code, str(exc))
-            return None
-
     @staticmethod
     def _terminal_import_mode(
         batch: Mapping[str, Any],
@@ -3290,14 +3226,21 @@ class BatchAnalysisService:
         except (TypeError, ValueError, json.JSONDecodeError):
             plan = None
             plan_error = "Frozen Analysis Plan JSON 無法解析；不匯入不完整結果"
-        if plan_error is not None:
-            plan = self._fail_closed_frozen_plan(batch_id, dict(batch), plan_error)
-            cleanup_only = True
-        elif not isinstance(plan, dict) or not plan.get("provider_route"):
-            plan = self._fail_closed_frozen_plan(
-                batch_id, dict(batch), "Frozen Analysis Plan JSON 缺少有效 provider route"
-            )
-            cleanup_only = True
+        if isinstance(plan, dict) and fingerprint(plan) != batch["analysis_fingerprint"]:
+            plan_error = "Frozen Analysis Plan 指紋與送出時不符"
+        if plan_error or not isinstance(plan, dict) or not plan.get("provider_route"):
+            plan_error = plan_error or "Frozen Analysis Plan JSON 缺少有效 provider route"
+            self.batches.update_batch(batch_id, last_error_code="BATCH-IMPORT-PLAN-001",
+                                      last_error_message=plan_error)
+            try:
+                plan = self._cleanup_plan(dict(batch))
+            except BatchLifecycleError as exc:
+                if terminal_mode == "cleanup_only":
+                    self._hold_terminal_cleanup_for_invalid_plan(
+                        dict(batch), error_code=exc.code, error_message=str(exc),
+                    )
+                    return {"batch_id": batch_id, "cleanup_only": True}
+                raise BatchLifecycleError(plan_error, "BATCH-IMPORT-DEFERRED") from exc
         if cleanup_only or str(batch["status"]) == "cleanup_pending":
             if isinstance(plan, dict):
                 current = self.batches.get(batch_id)
@@ -3316,7 +3259,14 @@ class BatchAnalysisService:
             if terminal_mode == "cleanup_only" or str(batch["status"]) == "cleanup_pending":
                 self._cleanup_remote(dict(batch), plan)
                 return {"batch_id": batch_id, "cleanup_only": True}
-            self.batches.update_batch(batch_id, status="importing")
+            if batch["status"] == "finalizing" and batch["remote_status"] in {
+                "completed", "cancelled", "expired", "failed",
+            }:
+                self.batches.update_batch(batch_id, status="import_pending")
+            elif batch["status"] not in {"import_pending", "importing"}:
+                raise BatchLifecycleError("遠端批次尚未完成", "BATCH-IMPORT-DEFERRED")
+            if not plan_error:
+                self.batches.update_batch(batch_id, status="importing")
             output_path = self._local_evidence_path(
                 batch_id, str(batch["local_output_path"] or (self.batch_root / batch_id / "output.jsonl")),
             )
@@ -3364,6 +3314,10 @@ class BatchAnalysisService:
             for role, path, _ in result_files:
                 self._read_results(path, dict(batch), is_error=role == "error", records=records,
                                    archived=archived_files[role])
+            if plan_error:
+                self.batches.update_batch(batch_id, status="import_pending",
+                                          last_error_code="BATCH-IMPORT-DEFERRED", last_error_message=plan_error)
+                raise BatchLifecycleError(plan_error, "BATCH-IMPORT-DEFERRED")
             unknown, missing = self.batches.unpaired_result_counts(batch_id, records.run_id)
             if unknown:
                 self.batches.update_batch(
@@ -3448,6 +3402,8 @@ class BatchAnalysisService:
             if current is not None and current["last_error_code"] == "BATCH-IMPORT-DEFERRED":
                 self.batches.update_batch(batch_id, last_error_code=None, last_error_message=None)
             if current is not None:
+                self.batches.update_batch(batch_id, status="cleanup_pending", cleanup_status="pending",
+                                          cleanup_final_action=self._cleanup_action_for(dict(current)))
                 self._cleanup_remote(current, plan)
             current = self.batches.get(batch_id)
             if current is not None and str(current["cleanup_status"]) == "completed":
@@ -3474,7 +3430,7 @@ class BatchAnalysisService:
             )
             return result
 
-    def get_detail(self, batch_id: str, *, item_page: int = 1, include_raw: bool = True) -> dict[str, Any] | None:
+    def get_detail(self, batch_id: str, *, item_page: int = 1, shard_page: int = 1, include_raw: bool = True) -> dict[str, Any] | None:
         batch = self.batches.get(batch_id)
         if batch is None:
             return None
@@ -3490,20 +3446,21 @@ class BatchAnalysisService:
         result["items"] = items[:page_size]
         result["item_page"] = item_page
         result["has_more_items"] = len(items) > page_size
-        input_path = Path(str(batch["local_input_path"])) if batch["local_input_path"] else None
-        result["actual_jsonl_bytes"] = input_path.stat().st_size if input_path and input_path.is_file() else 0
-        shard_rows = self.batches.list(limit=500)
-        result["shard_sizes"] = []
-        for shard in shard_rows:
-            if str(shard.get("job_id") or "") != str(batch["job_id"] or ""):
-                continue
-            shard_path = Path(str(shard["local_input_path"])) if shard.get("local_input_path") else None
-            result["shard_sizes"].append(
-                {
-                    "batch_id": str(shard["id"]),
-                    "bytes": shard_path.stat().st_size if shard_path and shard_path.is_file() else 0,
-                }
-            )
+        def describe(shard):
+            saved = shard.get("input_file_bytes")
+            local_path = shard.get("local_input_path")
+            try:
+                size = Path(local_path).stat().st_size if local_path else None
+            except OSError:
+                size = None
+            return {"batch_id": str(shard["id"]), "bytes": saved if saved is not None else size,
+                    "local_state": "保留" if size is not None else "已清或不存在" if saved is not None else "未知"}
+
+        current = describe(dict(batch))
+        result.update(actual_jsonl_bytes=current["bytes"], local_input_state=current["local_state"])
+        shards, total = self.batches.shard_page(batch["job_id"], batch_id, shard_page)
+        result.update(shard_sizes=[describe(row) for row in shards], shard_total=total,
+                      shard_page=shard_page, has_more_shards=shard_page * 100 < total)
         imported = int(batch["imported_items"] or 0)
         costs = self.batches.cost_summary(batch_id, item_ids=[str(item["id"]) for item in result["items"]])
         result.update({key: costs[key] for key in ("cost_complete", "unknown_cost_items", "known_cost")})

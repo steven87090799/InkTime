@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from hashlib import sha256
 import json
 
 from PIL import Image
@@ -15,9 +16,10 @@ def _setting(app, key, value):
     app.extensions["inktime_settings_repository"].update(key, value, changed_by="test", source_ip="test")
 
 
-def _photo(app, root, identifier, score=90, month_day="10-22"):
+def _photo(app, root, identifier, score=90, month_day="10-22", size=(800, 600)):
     root.mkdir(exist_ok=True)
-    Image.new("RGB", (800, 600), "white").save(root / f"{identifier}.jpg")
+    image = root / f"{identifier}.jpg"
+    Image.new("RGB", size, tuple(sha256(identifier.encode()).digest()[:3])).save(image)
     photos = app.extensions["inktime_photo_repository"]
     library = photos.ensure_library("輪替照片", root)
     with app.extensions["inktime_database"].transaction() as connection:
@@ -25,10 +27,11 @@ def _photo(app, root, identifier, score=90, month_day="10-22"):
             """INSERT INTO photos(id,library_id,relative_path,width,height,status,eligible,lifecycle_status,
                 exclusion_status,local_features_status,local_candidate_score,captured_at,captured_date,
                 captured_month_day,crop_focus_x,crop_focus_y,e6_score,created_at,updated_at)
-                VALUES (?,?,?,800,600,'analyzed',1,'active','eligible','complete',90,?,?,?,0.5,0.5,90,?,?)""",
-            (identifier, library, f"{identifier}.jpg", f"2020-{month_day}T10:00:00", f"2020-{month_day}",
+                VALUES (?,?,?,?,?,'analyzed',1,'active','eligible','complete',90,?,?,?,0.5,0.5,90,?,?)""",
+            (identifier, library, f"{identifier}.jpg", *size, f"2020-{month_day}T10:00:00", f"2020-{month_day}",
              month_day, "2026-01-01", "2026-01-01"),
         )
+        connection.execute("UPDATE photos SET sha256=? WHERE id=?", (sha256(image.read_bytes()).hexdigest(), identifier))
     photos.save_analysis(
         identifier, None, "single", "test-ai", "test", valid_result(types=["其他"], memory_score=score, visual_score=score), "{}",
         score_kind="semantic", ranking_score=score, final_ranking_score=score,
@@ -42,6 +45,17 @@ def _seen(app, identifier, at="2025-10-22T00:00:00+00:00"):
             VALUES (?,?,'device_queue_ack',?,json_object('content_sha256',
                 (SELECT sha256 FROM photos WHERE id=?)))""", (identifier, at[:10], at, identifier),
         )
+
+
+def test_missing_source_hash_preserves_ack_without_crediting_current_photo(app, tmp_path):
+    _photo(app, tmp_path / "unverified", "unknown")
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=NULL WHERE id='unknown'")
+    _seen(app, "unknown")
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT display_count FROM photos WHERE id='unknown'").fetchone()[0] == 0
+        assert connection.execute("SELECT json_extract(metadata_json,'$.identity_pending') "
+                                  "FROM display_history WHERE photo_id='unknown'").fetchone()[0] == 1
 
 
 def test_seasonal_window_rotates_unused_and_keeps_complete_history(app, tmp_path):
@@ -211,6 +225,8 @@ def _publish_pair(app, root):
     staged = app.extensions["inktime_release_publisher"].publish(
         [("pair-a+pair-b", Image.new("RGB", (480, 800), "white"))],
         profile_key="safe_4c", activate=False,
+        metadata={"render_plans": [{"primary_photo_id": "pair-a", "primary_sha256": candidates[0]["sha256"],
+                                    "secondary_photo_id": "pair-b", "secondary_sha256": candidates[1]["sha256"]}]},
     )
     release = app.extensions["inktime_release_coordinator"].publish(
         [staged], created_by="test", photo_ids=["pair-a", "pair-b"], selection_run_ids=[run_id],
@@ -316,8 +332,7 @@ def test_final_publication_keeps_cross_year_pair_priorities(app, tmp_path, monke
     root = tmp_path / "published-priorities"
     for identifier, captured in (("same-2012", "2012-10-22"), ("same-2019", "2019-10-22"),
                                 ("near-2012", "2012-10-21"), ("other-2012", "2012-10-20")):
-        _photo(app, root, identifier, 80, captured[5:])
-        Image.new("RGB", (600, 900), "white").save(root / f"{identifier}.jpg")
+        _photo(app, root, identifier, 80, captured[5:], size=(600, 900))
         with app.extensions["inktime_database"].transaction() as connection:
             connection.execute("UPDATE photos SET width=600,height=900,captured_date=?,captured_at=? WHERE id=?",
                                (captured, captured, identifier))

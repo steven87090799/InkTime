@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import calendar
 import json
 from pathlib import Path
 from typing import Any
@@ -110,11 +111,9 @@ class LocalSelectionPolicy:
                     other_dt = datetime.fromisoformat(str(other.get("captured_at") or "").replace("Z", "+00:00"))
                 except ValueError:
                     other_dt = None
-                if other_dt is not None:
-                    if candidate_dt.tzinfo is None and other_dt.tzinfo is not None:
-                        candidate_dt = candidate_dt.replace(tzinfo=other_dt.tzinfo)
-                    if other_dt.tzinfo is None and candidate_dt.tzinfo is not None:
-                        other_dt = other_dt.replace(tzinfo=candidate_dt.tzinfo)
+                # Two naive wall clocks or two absolute times are comparable.
+                # A missing timezone never borrows another photo's offset.
+                if other_dt is not None and (candidate_dt.tzinfo is None) == (other_dt.tzinfo is None):
                     if abs((candidate_dt - other_dt).total_seconds()) <= 120:
                         penalty = max(penalty, 6.0)
             candidate_lat = cls._coordinate(candidate.get("gps_lat"))
@@ -264,7 +263,7 @@ class LocalSelectionPolicy:
     @staticmethod
     def _effective_month_day(target: date, target_month_day: str | None) -> tuple[str, str | None]:
         requested = str(target_month_day or target.strftime("%m-%d"))
-        if requested == "02-29" and target.year % 4 != 0:
+        if requested == "02-29" and not calendar.isleap(target.year):
             return "02-28", "non_leap_year_fallback"
         return requested, None
 

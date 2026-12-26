@@ -77,8 +77,6 @@ class DeviceQueueManifestService:
                     reason="offline_schedule_separate_endpoint",
                 )
                 continue
-            if row["expires_at"] and str(row["expires_at"]) <= now:
-                continue
             if len(items) >= _GENERIC_QUEUE_MAX_ITEMS:
                 self._audit_skip(
                     device_id=device_id,
@@ -112,6 +110,7 @@ class DeviceQueueManifestService:
             items.append(
                 {
                     "queue_item_id": item_id,
+                    "queue_status": str(row["status"]),
                     "release_id": str(row["release_id"]),
                     "display_after": row["display_after"],
                     "expires_at": row["expires_at"],

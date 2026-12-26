@@ -318,7 +318,7 @@ def test_api_usage_retention_policy_is_exposed_and_preserves_current_budget_evid
     assert updated.get_json()["dry_run"] == 0
     costs_page = client.get("/costs")
     assert costs_page.status_code == 200
-    assert "目前 API 用量保留期間（1 天）".encode() in costs_page.data
+    assert "一般清理政策為 1 天，對帳紀錄可能保留更久。".encode() in costs_page.data
 
     now = datetime.now(timezone.utc)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)

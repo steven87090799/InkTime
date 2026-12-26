@@ -365,7 +365,7 @@ def test_empty_retry_after_real_finalizer_failure_preserves_terminal_job(client,
     service, repository, job_id = create_job(app, 1)
     service.start(job_id)
     item = repository.claim(job_id, "fixture-worker", 1)[0]
-    repository.complete_item(job_id, str(item["id"]), {"status": "completed"})
+    repository.complete_item(job_id, str(item["id"]), {"status": "completed"}, worker_id="fixture-worker")
     def broken_finalizer(connection, identifier, status):
         raise RuntimeError("fixture finalizer failure")
     assert repository.finalize_if_done(job_id, finalizer=broken_finalizer)
@@ -491,7 +491,7 @@ def test_explicit_analysis_idempotency_key_reuses_terminal_job(app):
         settings={},
         created_by="other-user",
         budget_limit=None,
-        photo_ids=[],
+        photo_ids=add_photos(app, 1),
         dedupe_key=other_actor_key,
         request_fingerprint=request_fp,
     )
@@ -544,6 +544,7 @@ def test_scheduled_retry_wait_is_persisted_and_not_claimed_early(app):
         "temporary outage",
         max_attempts=2,
         retry_interval_seconds=600,
+        worker_id="scheduled-worker",
     )
 
     item = repository.list_items(job_id)[0]
@@ -569,6 +570,7 @@ def test_structured_no_content_is_completed_without_failure_code(app):
             "error_code": "NO_CONTENT",
             "output_count": 0,
         },
+        worker_id="worker",
     )
     assert repository.finalize_if_done(job_id)
 
@@ -656,6 +658,24 @@ def test_provider_error_after_send_never_becomes_safe_queue_deferral(app, flags)
     item = repository.list_items(job_id)[0]
     assert item["status"] == "failed"
     assert item["attempts"] == 1
+
+
+@pytest.mark.parametrize("identity", [None, "", "   "])
+def test_item_writes_require_a_worker(app, identity):
+    service, repository, job_id = create_job(app, 1)
+    service.start(job_id)
+    item_id = repository.claim(job_id, "owner", 1)[0]["id"]
+    for method, args in (
+        (repository.defer_item, (item_id,)),
+        (repository.complete_item, (job_id, item_id, {})),
+        (repository.record_late_completion, (job_id, item_id, {})),
+        (repository.fail_item, (job_id, item_id, "TEST", "failure")),
+    ):
+        with pytest.raises(ValueError, match="worker_id"):
+            method(*args, worker_id=identity)
+        with pytest.raises(TypeError):
+            method(*args)
+    assert repository.complete_item(job_id, item_id, {}, worker_id="owner")
 
 
 def test_provider_deferral_obeys_worker_lease_ownership(app):

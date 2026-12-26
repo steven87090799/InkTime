@@ -187,7 +187,7 @@ def spearman_rank(expected: Any, predicted: Any) -> float | None:
     left_variance = sum((a - left_mean) ** 2 for a in left)
     right_variance = sum((b - right_mean) ** 2 for b in right)
     if left_variance == 0 or right_variance == 0:
-        return 1.0 if left == right else 0.0
+        return None
     return round(covariance / math.sqrt(left_variance * right_variance), 6)
 
 
@@ -255,10 +255,14 @@ def calculate_ranking_metrics(items: Sequence[Mapping[str, Any]], ks: Sequence[i
         expected.append((identifier, expected_value))
         predicted.append((identifier, predicted_value))
     count = len(set(identifier for identifier, _value in expected) & set(identifier for identifier, _value in predicted))
+    coefficient = spearman_rank(expected, predicted)
     return {
         "count": count,
-        "spearman": spearman_rank(expected, predicted),
-        "spearman_rank_correlation": spearman_rank(expected, predicted),
+        "spearman": coefficient,
+        "spearman_rank_correlation": coefficient,
+        "spearman_unavailable_reason": None if coefficient is not None else (
+            "insufficient_samples" if count < 2 else "constant_ranks"
+        ),
         "top_k_overlap": top_k_overlap(expected, predicted, ks),
     }
 

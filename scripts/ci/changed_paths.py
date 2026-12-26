@@ -74,6 +74,7 @@ def _changed_paths(base: str, head: str) -> list[str]:
             git_executable,
             "diff",
             "--name-only",
+            "--no-renames",
             f"{validated_base}...{validated_head}",
             "--",
         ],

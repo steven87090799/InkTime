@@ -132,6 +132,8 @@ def _verify_read_only_database(path: Path, *, integrity_check: bool) -> None:
         if query_only is None or int(query_only[0]) != 1:
             raise RuntimeError("NAS-RECOVERY-DB-001 SQLite query_only 驗證失敗")
         if integrity_check:
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("NAS-UPDATE-RECOVERY-DB-001 SQLite foreign key check failed")
             integrity = connection.execute("PRAGMA integrity_check").fetchone()
             if integrity is None or str(integrity[0]) != "ok":
                 raise RuntimeError("NAS-RECOVERY-DB-001 recovery SQLite snapshot 完整性檢查失敗")

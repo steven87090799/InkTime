@@ -170,6 +170,8 @@ class ScheduledTaskRepository:
         start_time = self._clock(str(payload.get("start_time", current["start_time"])))
         window_start = self._optional_clock(payload.get("window_start", current["window_start"]))
         window_end = self._optional_clock(payload.get("window_end", current["window_end"]))
+        if (window_start is None) != (window_end is None):
+            raise ValueError("時間窗起點與終點必須成對填寫或一起留空")
         enabled = json_bool(payload, "enabled", default=bool(current["enabled"]))
         config = self._config(current["kind"], current["config"], payload.get("config", {}))
         if current["kind"] == "render":
@@ -199,7 +201,7 @@ class ScheduledTaskRepository:
         with self.database.session() as connection:
             connection.execute(
                 """UPDATE scheduled_tasks SET enabled=?,cron=?,weekdays_json=?,start_time=?,window_start=?,window_end=?,
-                   timeout_seconds=?,retry_count=?,retry_interval_seconds=?,next_run=?,config_json=?,updated_at=? WHERE key=?""",
+                   timeout_seconds=?,retry_count=?,retry_interval_seconds=?,retry_occurrence_at=NULL,next_run=?,config_json=?,updated_at=? WHERE key=?""",
                 values,
             )
         return self.get(key) or current
@@ -240,7 +242,7 @@ class ScheduledTaskRepository:
             if str(row["next_run"] or "") == next_run:
                 continue
             connection.execute(
-                "UPDATE scheduled_tasks SET next_run=?,updated_at=? WHERE key=?",
+                "UPDATE scheduled_tasks SET retry_occurrence_at=NULL,next_run=?,updated_at=? WHERE key=?",
                 (next_run, changed_at, str(row["key"])),
             )
             updated += 1
@@ -250,7 +252,7 @@ class ScheduledTaskRepository:
         next_run = self._next_run(task["cron"], now, task["weekdays"], semantics=task.get("cron_semantics", "legacy_v1")).isoformat()
         with self.database.session() as connection:
             connection.execute(
-                "UPDATE scheduled_tasks SET next_run=?,error_status=NULL,updated_at=? WHERE key=?",
+                "UPDATE scheduled_tasks SET retry_occurrence_at=NULL,next_run=?,error_status=NULL,updated_at=? WHERE key=?",
                 (next_run, utc_now(), task["key"]),
             )
 
@@ -305,7 +307,7 @@ class ScheduledTaskRepository:
         with context as active_connection:
             active_connection.execute(
                 """UPDATE scheduled_tasks
-                   SET last_failure=NULL,error_status=NULL,next_run=?,updated_at=?
+                   SET last_failure=NULL,error_status=NULL,retry_occurrence_at=NULL,next_run=?,updated_at=?
                    WHERE key=?""",
                 (next_run, utc_now(), task["key"]),
             )
@@ -319,7 +321,7 @@ class ScheduledTaskRepository:
         context = nullcontext(connection) if connection is not None else self.database.session()
         with context as active_connection:
             active_connection.execute(
-                "UPDATE scheduled_tasks SET last_failure=?,error_status=?,next_run=?,updated_at=? WHERE key=?",
+                "UPDATE scheduled_tasks SET last_failure=?,error_status=?,retry_occurrence_at=NULL,next_run=?,updated_at=? WHERE key=?",
                 (utc_now(), message[:1000], next_run, utc_now(), task["key"]),
             )
 
@@ -327,7 +329,8 @@ class ScheduledTaskRepository:
         retry_at = now + timedelta(seconds=int(task["retry_interval_seconds"]))
         with self.database.session() as connection:
             connection.execute(
-                "UPDATE scheduled_tasks SET last_failure=?,error_status=?,next_run=?,updated_at=? WHERE key=?",
+                "UPDATE scheduled_tasks SET last_failure=?,error_status=?,retry_occurrence_at=COALESCE(retry_occurrence_at,next_run),"
+                "next_run=?,updated_at=? WHERE key=?",
                 (utc_now(), message[:1000], retry_at.isoformat(), utc_now(), task["key"]),
             )
 
@@ -346,7 +349,7 @@ class ScheduledTaskRepository:
         context = nullcontext(connection) if connection is not None else self.database.session()
         with context as active_connection:
             active_connection.execute(
-                "UPDATE scheduled_tasks SET last_failure=?,error_status=?,next_run=?,updated_at=? WHERE key=?",
+                "UPDATE scheduled_tasks SET last_failure=?,error_status=?,retry_occurrence_at=NULL,next_run=?,updated_at=? WHERE key=?",
                 (utc_now(), message[:1000], next_run, utc_now(), task["key"]),
             )
 
@@ -379,7 +382,7 @@ class ScheduledTaskRepository:
             or not 0 <= int(minute) <= 59
         ):
             raise ValueError("時間必須是 HH:MM")
-        return value
+        return f"{int(hour):02d}:{int(minute):02d}"
 
     def _optional_clock(self, value: Any) -> str | None:
         if value is None:
@@ -452,6 +455,9 @@ class ScheduledTaskRepository:
         unknown = sorted(set(updates) - allowed)
         if unknown:
             raise ValueError(f"排程 config 不支援欄位：{', '.join(unknown)}")
+        if kind == "analysis" and any(key in updates and updates[key] != current.get(key)
+                                      for key in ("fixed_times", "night_window")):
+            raise ValueError("請用頂層 Cron 與執行時窗調整排程，舊時間欄位僅供讀取")
         validated = dict(updates)
         for field in set(updates) & set(integer_fields):
             lower, upper = integer_fields[field]
@@ -517,55 +523,40 @@ class ScheduledTaskRepository:
                       zip((minute, hour, day, month, weekday), ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7)), strict=True)]
             if 7 in fields[4]:
                 fields[4].add(0)
-        if after.tzinfo is None:
-            candidate = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
-            candidates = (candidate + timedelta(minutes=offset) for offset in range(527041))
-        else:
+        # A Gregorian calendar repeats every 400 years. Reject impossible
+        # dates without visiting every minute in that cycle.
+        hours = sorted(fields[1]) if fields else [v for v in range(24) if self._matches(hour, v)]
+        minutes = sorted(fields[0]) if fields else [v for v in range(60) if self._matches(minute, v)]
+        wall = after.replace(tzinfo=None, second=0, microsecond=0)
+        for offset in range(min(146097, (datetime.max.date()-wall.date()).days) + 1):
+            date = wall + timedelta(days=offset)
+            if weekdays and date.weekday() not in weekdays:
+                continue
+            dow = (date.weekday()+1) % 7
+            if fields:
+                dom_ok, dow_ok = date.day in fields[2], dow in fields[4]
+                match = (dom_ok and dow_ok) if "*" in day or "*" in weekday else (dom_ok or dow_ok)
+                if date.month not in fields[3] or not match:
+                    continue
+            elif not (self._matches(day, date.day) and self._matches(month, date.month)
+                      and self._matches(weekday, dow)):
+                continue
             zone = after.tzinfo
-            candidate_utc = (
-                after.astimezone(timezone.utc).replace(second=0, microsecond=0)
-                + timedelta(minutes=1)
-            )
-            candidates = (
-                (candidate_utc + timedelta(minutes=offset)).astimezone(zone)
-                for offset in range(527041)
-            )
-        max_wall_minute = (
-            after.year,
-            after.month,
-            after.day,
-            after.hour,
-            after.minute,
-        )
-        for candidate in candidates:
-            wall_minute = (
-                candidate.year,
-                candidate.month,
-                candidate.day,
-                candidate.hour,
-                candidate.minute,
-            )
-            # A fall-back fold repeats local wall minutes.  Treat one wall
-            # minute as one cron occurrence so the same task is not enqueued
-            # twice; absolute-minute iteration naturally skips spring gaps.
-            if wall_minute <= max_wall_minute:
-                continue
-            max_wall_minute = wall_minute
-            cron_weekday = (candidate.weekday() + 1) % 7
-            if fields is not None:
-                day_match, weekday_match = candidate.day in fields[2], cron_weekday in fields[4]
-                date_match = (day_match and weekday_match) if "*" in day or "*" in weekday else (day_match or weekday_match)
-                if (candidate.minute in fields[0] and candidate.hour in fields[1] and candidate.month in fields[3]
-                        and date_match and (not weekdays or candidate.weekday() in weekdays)):
-                    return candidate
-                continue
-            if (
-                self._matches(minute, candidate.minute)
-                and self._matches(hour, candidate.hour)
-                and self._matches(day, candidate.day)
-                and self._matches(month, candidate.month)
-                and self._matches(weekday, cron_weekday)
-                and (not weekdays or candidate.weekday() in weekdays)
-            ):
-                return candidate
-        raise ValueError("Cron 一年內沒有可執行時間")
+            for h in hours:
+                for m in minutes:
+                    local = date.replace(hour=h, minute=m)
+                    # Never replay a wall minute already reached. For a future
+                    # wall minute in a repeated hour, the first occurrence may
+                    # already be past, so consider both absolute instants.
+                    if local <= wall:
+                        continue
+                    if zone is None:
+                        return local
+                    for fold in (0, 1):
+                        instant = local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                        if instant <= after.astimezone(timezone.utc):
+                            continue
+                        candidate = instant.astimezone(zone)
+                        if candidate.replace(tzinfo=None) == local:
+                            return candidate
+        raise ValueError("Cron 在完整曆法週期內沒有可執行時間")

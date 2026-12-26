@@ -48,7 +48,8 @@ def polygons(blob):
         xy = struct.unpack_from('<' + 'dd' * points, body, 44 + 4 * count)
         rings = [[[round(xy[i * 2], 6), round(xy[i * 2 + 1], 6)]
                   for i in range(starts[n], starts[n + 1])] for n in range(count)]
-        yield list(struct.unpack_from('<dddd', body, 4)), rings
+        xs, ys = zip(*(point for ring in rings for point in ring), strict=True)
+        yield [min(xs), min(ys), max(xs), max(ys)], rings
 
 
 def build(source: Path, target: Path):
@@ -69,7 +70,7 @@ def build(source: Path, target: Path):
                 out.writestr(name, json.dumps(rings, separators=(',', ':')))
                 index.append({'file': name, 'bounds': bounds, 'district': attributes['TOWNNAME'],
                               'city': attributes['COUNTYNAME'], 'code': code})
-        metadata = {'version': 'nlsc-1120317-sanhe', 'features': index,
+        metadata = {'version': 'nlsc-1120317-sanhe-v2', 'features': index,
                     'source': 'https://maps.nlsc.gov.tw/pro/download.jsp',
                     'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
                     'license': 'https://data.gov.tw/license', 'crs': 'TWD97[2020] geographic degrees'}

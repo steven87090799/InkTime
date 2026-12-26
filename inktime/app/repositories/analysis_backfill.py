@@ -39,10 +39,10 @@ class AnalysisBackfillRepository:
         return f"""WITH population AS {materialization} (
             SELECT p.id,p.sha256,p.relative_path,p.captured_at,p.created_at,{display}
               COALESCE((SELECT t.job_id FROM analysis_backfill_tasks t WHERE t.content_sha256=p.sha256 ORDER BY t.id DESC LIMIT 1),
-                (SELECT ji.job_id FROM job_items ji WHERE ji.photo_id=p.id ORDER BY ji.available_at DESC,ji.id DESC LIMIT 1)) AS last_job_id,
+                (SELECT ji.job_id FROM job_items ji WHERE ji.photo_id=p.id AND ji.analysis_content_sha256=p.sha256 ORDER BY ji.available_at DESC,ji.id DESC LIMIT 1)) AS last_job_id,
               CASE
                 WHEN EXISTS(SELECT 1 FROM job_items ri JOIN jobs rj ON rj.id=ri.job_id
-                  JOIN photos rp ON rp.id=ri.photo_id WHERE rp.sha256=p.sha256 AND ri.status='running'
+                  WHERE ri.analysis_content_sha256=p.sha256 AND ri.status='running'
                   AND rj.kind IN ('analysis','analysis_batch')) THEN 'running'
                 WHEN ({self.uncertain_sql()}) THEN 'unknown'
                 WHEN {saved_model_result_sql('p.sha256')} THEN 'completed'
@@ -53,14 +53,14 @@ class AnalysisBackfillRepository:
                 WHEN EXISTS(SELECT 1 FROM analysis_backfill_tasks t WHERE t.content_sha256=p.sha256
                   AND t.status IN ('failed','unknown') AND COALESCE(t.error_code,'')<>'DAILY-DEFERRED') OR EXISTS(
                   SELECT 1 FROM job_items fi JOIN jobs fj ON fj.id=fi.job_id
-                  WHERE fi.photo_id=p.id AND fi.status='failed' AND fj.kind IN ('analysis','analysis_batch')) THEN 'failed'
+                  WHERE fi.photo_id=p.id AND (fi.analysis_content_sha256=p.sha256 OR COALESCE(fi.analysis_content_sha256,'')='') AND fi.status='failed' AND fj.kind IN ('analysis','analysis_batch')) THEN 'failed'
                 WHEN COALESCE(p.sha256,'')='' OR p.local_features_status<>'complete' THEN 'preprocessing'
                 ELSE 'missing' END AS coverage_status
             FROM photos p JOIN libraries l ON l.id=p.library_id
             WHERE p.lifecycle_status='active' AND l.enabled=1 {cursor} {scope})
         """  # noqa: S608 -- fixed repository-owned SQL fragments.
 
-    def status(self, *, category: str = "", offset: int = 0) -> dict:
+    def status(self, *, category: str = "", offset: int = 0, openai_lane: bool = False) -> dict:
         query = self._population_sql(materialized=True)
         with self.database.session() as connection:
             # One evaluation of coverage, shared by counts and the bounded page.
@@ -81,9 +81,11 @@ class AnalysisBackfillRepository:
                     for row in result if row["id"] is not None]
             timing = connection.execute(
                 "SELECT COUNT(*) n,MIN(i.started_at) first_at,MAX(i.completed_at) last_at "
-                "FROM analysis_backfill_tasks t JOIN job_items i ON i.job_id=t.job_id AND i.photo_id=t.photo_id "
-                "WHERE i.status='completed' AND i.stage='single' AND i.completed_at>=?",
-                (datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00"),),
+                "FROM jobs j JOIN job_items i ON i.job_id=j.id "
+                "WHERE i.status='completed' AND i.stage='single' AND i.started_at>=? "
+                "AND CASE WHEN ? THEN json_extract(j.settings_json,'$.complementary_lane')='openai_backfill' "
+                "ELSE json_extract(j.settings_json,'$.missing_analysis_backfill')=1 END",
+                (datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00"), openai_lane),
             ).fetchone()
             active_jobs = [dict(row) for row in connection.execute(
                 "SELECT id,status,total_items,completed_items,failed_items FROM jobs "
@@ -109,7 +111,8 @@ class AnalysisBackfillRepository:
         return {**values, "total": total, "unprocessed": total - values["completed"] - values["excluded"],
                 "percent": round(100 * values["completed"] / total, 1) if total else 100.0,
                 "local_caption_only": int(result[0]["local_caption_only"]),
-                "photos_per_minute": rate,
+                "speed_source": "OpenAI 補齊" if openai_lane else "免費補齊",
+                "speed_samples": timing["n"], "photos_per_minute": rate,
                 "eta_minutes": round(values["missing"] / rate, 1) if rate else None,
                 "items": [dict(row) for row in rows], "active_jobs": active_jobs, "failed_jobs": failed_jobs,
                 "last_scan_at": scan[0] if scan else None, "control": self.control()}
@@ -132,7 +135,7 @@ class AnalysisBackfillRepository:
                 selected.append(dict(row))
         return selected
 
-    def claim_hook(self, rows: list[dict], provider_id: str):
+    def claim_hook(self, rows: list[dict], provider_id: str, *, advance_cursor=True):
         def claim(connection, job_id):
             control = connection.execute("SELECT * FROM analysis_backfill_control WHERE id=1").fetchone()
             if not control["enabled"] or control["pause_reason"] or control["provider_id"] != provider_id:
@@ -149,6 +152,8 @@ class AnalysisBackfillRepository:
                     "INSERT INTO analysis_backfill_tasks(content_sha256,photo_id,job_id,status,created_at,updated_at) "
                     "VALUES (?,?,?,'queued',?,?)", (row["sha256"], row["id"], job_id, utc_now(), utc_now()),
                 )
+            if not advance_cursor:
+                return
             last = rows[-1]
             connection.execute("UPDATE analysis_backfill_control SET cursor_date=?,cursor_id=? WHERE id=1",
                                (last["captured_at"] or last["created_at"], last["id"]))

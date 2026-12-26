@@ -36,6 +36,8 @@ def build_location_experiment(body: dict, *, region_hint: str = "", latitude=Non
     if response_format.get("type") != "json_schema":
         raise ValueError("地標原型需要支援 Structured Outputs 的 Provider")
     original = response_format["json_schema"]
+    if "landmark" in original["schema"]["properties"]:
+        raise ValueError("原請求已含地標，拒絕二次包裝")
     schema_version = original["schema"]["properties"]["schema_version"].get("const")
     if schema_version != 6:
         raise ValueError("地標原型只接受現有 v6 分析")
@@ -69,6 +71,8 @@ def validate_location_experiment(raw: str | dict) -> tuple[dict, dict]:
     value = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(value, dict) or set(value) != {"analysis", "landmark"}:
         raise ValueError("地標原型回應欄位無效")
+    if isinstance(value["analysis"], dict) and "landmark" in value["analysis"]:
+        raise ValueError("分析內層不得重複包含地標")
     analysis = validate_model_response(value["analysis"], schema_version=6)
     landmark = value["landmark"]
     if not isinstance(landmark, dict) or set(landmark) != {"name", "confidence"}:

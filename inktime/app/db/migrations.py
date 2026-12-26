@@ -2835,6 +2835,122 @@ MIGRATIONS = (
         "停用 Shadow 尚未支援的預覽產出",
         ("UPDATE shadow_config SET generate_preview=0 WHERE generate_preview<>0",),
     ),
+    Migration(
+        84,
+        "依原付費操作及預留補回可確定的 OpenAI 帳戶收據",
+        (
+            "DROP TRIGGER confirmed_photo_display_insert",
+            """CREATE TRIGGER confirmed_photo_display_insert AFTER INSERT ON display_history
+            WHEN NEW.selection_method='device_queue_ack' AND json_valid(NEW.metadata_json) BEGIN
+                UPDATE photos SET display_count=display_count+1,
+                last_displayed_at=CASE WHEN last_displayed_at IS NULL OR NEW.displayed_at>last_displayed_at
+                    THEN NEW.displayed_at ELSE last_displayed_at END
+                WHERE id=NEW.photo_id AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'
+                  AND sha256=json_extract(NEW.metadata_json,'$.content_sha256');
+                UPDATE display_history SET metadata_json=json_set(metadata_json,'$.identity_pending',1)
+                WHERE id=NEW.id AND (COALESCE(length(json_extract(NEW.metadata_json,'$.content_sha256')),0)<>64
+                   OR json_extract(NEW.metadata_json,'$.content_sha256') GLOB '*[^0-9a-f]*');
+            END""",
+            """CREATE TABLE revoked_web_sessions(
+                session_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL)""",
+            "ALTER TABLE device_notifications ADD COLUMN sending_owner TEXT",
+            "ALTER TABLE device_notifications ADD COLUMN sending_until TEXT",
+            "ALTER TABLE job_errors ADD COLUMN monitor_subject TEXT",
+            "CREATE TABLE provider_quota_routes(provider_id TEXT PRIMARY KEY,scope TEXT NOT NULL)",
+            "ALTER TABLE scheduled_tasks ADD COLUMN retry_occurrence_at TEXT",
+            "ALTER TABLE photos ADD COLUMN hold_checked_at TEXT",
+            """INSERT INTO data_retention_policies(data_type,enabled,retention_days,minimum_items_to_keep,
+                      cleanup_batch_size,dry_run,updated_at) VALUES
+                 ('maintenance_job',0,365,100,50,1,datetime('now')),
+                 ('scan_history',0,365,30,50,1,datetime('now')),
+                 ('idempotency_snapshot',0,365,100,50,1,datetime('now'))""",
+            "CREATE INDEX idx_jobs_retention ON jobs(status,completed_at,id)",
+            "CREATE INDEX idx_scans_retention ON scan_runs(status,completed_at,id)",
+            "ALTER TABLE job_errors ADD COLUMN activity_seq INTEGER",
+            "UPDATE job_errors SET activity_seq=id",
+            "CREATE INDEX idx_error_activity_seq ON job_errors(activity_seq)",
+            "CREATE TABLE error_activity_clock(seq INTEGER NOT NULL)",
+            "INSERT INTO error_activity_clock SELECT COALESCE(MAX(id),0) FROM job_errors",
+            """CREATE TRIGGER job_error_created AFTER INSERT ON job_errors BEGIN
+                 UPDATE error_activity_clock SET seq=seq+1;
+                 UPDATE job_errors SET activity_seq=(SELECT seq FROM error_activity_clock) WHERE id=NEW.id;
+               END""",
+            """CREATE TRIGGER job_error_changed AFTER UPDATE OF occurrences,last_seen_at,resolved_at,resolution_note,
+                 severity,message ON job_errors BEGIN
+                 UPDATE error_activity_clock SET seq=seq+1;
+                 UPDATE job_errors SET activity_seq=(SELECT seq FROM error_activity_clock) WHERE id=NEW.id;
+               END""",
+            """CREATE TABLE landmark_versions(content_sha256 TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL, evidence_json TEXT NOT NULL, updated_at TEXT NOT NULL)""",
+            """UPDATE photos SET review_taken_at=COALESCE(captured_at,created_at),
+                review_date_source=CASE WHEN captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END
+                WHERE review_taken_at IS NOT COALESCE(captured_at,created_at)
+                OR review_date_source IS NOT CASE WHEN captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END""",
+            """CREATE TRIGGER review_capture_change AFTER UPDATE OF captured_at ON photos BEGIN
+               UPDATE photos SET review_taken_at=COALESCE(NEW.captured_at,NEW.created_at),
+               review_date_source=CASE WHEN NEW.captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END
+               WHERE id=NEW.id;
+               END""",
+            """CREATE TRIGGER review_capture_insert AFTER INSERT ON photos BEGIN
+               UPDATE photos SET review_taken_at=COALESCE(NEW.captured_at,NEW.created_at),
+               review_date_source=CASE WHEN NEW.captured_at IS NULL THEN 'created_at' ELSE 'captured_at' END
+               WHERE id=NEW.id;
+               END""",
+            "ALTER TABLE device_content_queue_items ADD COLUMN request_depth INTEGER",
+            """WITH identities AS (
+                SELECT r.id release_id, json_extract(plan.value,'$.primary_photo_id') photo_id,
+                       json_extract(plan.value,'$.primary_sha256') digest
+                FROM releases r, json_each(CASE WHEN json_valid(r.manifest_json) THEN r.manifest_json ELSE '{}' END,
+                    '$.render_options.render_plans') plan WHERE plan.type='object'
+                UNION ALL
+                SELECT r.id,json_extract(plan.value,'$.secondary_photo_id'),json_extract(plan.value,'$.secondary_sha256')
+                FROM releases r, json_each(CASE WHEN json_valid(r.manifest_json) THEN r.manifest_json ELSE '{}' END,
+                    '$.render_options.render_plans') plan WHERE plan.type='object'
+            ), frozen AS (
+                SELECT release_id,photo_id,MIN(digest) digest FROM identities
+                WHERE length(digest)=64 AND digest NOT GLOB '*[^0-9a-f]*'
+                GROUP BY release_id,photo_id HAVING COUNT(DISTINCT digest)=1
+            )
+            UPDATE display_history AS h SET metadata_json=json_set(h.metadata_json,'$.content_sha256',f.digest)
+            FROM frozen f WHERE h.release_id=f.release_id AND h.photo_id=f.photo_id AND h.selection_method='device_queue_ack'
+            AND json_extract(CASE WHEN json_valid(h.metadata_json) THEN h.metadata_json ELSE '{}' END,'$.content_sha256') IS NULL
+            AND json_valid(h.metadata_json)""",
+            """UPDATE display_history SET metadata_json=json_set(metadata_json,'$.identity_pending',1)
+                WHERE selection_method='device_queue_ack' AND json_valid(metadata_json)
+                AND COALESCE(length(json_extract(metadata_json,'$.content_sha256')),0)<>64""",
+            """WITH counts AS (
+              SELECT p.id,COUNT(h.id) n,MAX(h.displayed_at) latest FROM photos p LEFT JOIN display_history h
+              ON p.id=h.photo_id AND h.selection_method='device_queue_ack' AND length(p.sha256)=64
+              AND p.sha256 NOT GLOB '*[^0-9a-f]*'
+              AND p.sha256=json_extract(CASE WHEN json_valid(h.metadata_json) THEN h.metadata_json ELSE '{}' END,'$.content_sha256')
+              GROUP BY p.id
+            ) UPDATE photos SET display_count=counts.n,last_displayed_at=counts.latest FROM counts
+              WHERE photos.id=counts.id AND (photos.display_count<>counts.n OR photos.last_displayed_at IS NOT counts.latest)""",
+            """CREATE TABLE test_assignment_commits(
+               sequence INTEGER PRIMARY KEY, item_id TEXT UNIQUE NOT NULL REFERENCES job_items(id) ON DELETE CASCADE,
+               device_id TEXT NOT NULL, release_id TEXT NOT NULL, operation_id TEXT NOT NULL, result_json TEXT)""",
+            "CREATE INDEX idx_test_assignment_device ON test_assignment_commits(device_id,sequence)",
+            """CREATE TABLE queue_depth_requests(
+               device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+               request_key TEXT NOT NULL, depth INTEGER, PRIMARY KEY(device_id,request_key))""",
+            "CREATE INDEX idx_api_usage_started_julian ON api_usage(julianday(started_at)) WHERE started_at GLOB '????-??-??*' ",
+            """UPDATE api_usage AS u SET provider_id=r.provider_id
+               FROM billable_operations o JOIN budget_reservations r ON r.id='vision:'||o.id
+               JOIN providers p ON p.id=r.provider_id
+               WHERE u.operation_id=o.id AND u.provider_id IS NULL AND r.provider_kind='openai'
+                 AND (p.kind='openai' OR p.base_url LIKE 'https://api.openai.com/%')
+                 AND u.photo_id=r.photo_id AND u.job_id=r.job_id
+                 AND json_extract(CASE WHEN json_valid(o.resolution_note) THEN o.resolution_note END,
+                                  '$.provider_id')=r.provider_id
+                 AND NOT EXISTS(SELECT 1 FROM openai_budget_receipts WHERE usage_id=u.id)""",
+            """CREATE VIEW openai_usage_pending_review AS
+               SELECT u.id AS usage_id, u.operation_id, u.started_at, r.provider_id AS reserved_provider_id
+               FROM api_usage u LEFT JOIN budget_reservations r ON r.id='vision:'||u.operation_id
+               WHERE u.provider_id IS NULL AND u.operation_id IS NOT NULL
+                 AND (r.provider_kind IS NULL OR r.provider_kind='openai')
+                 AND NOT EXISTS(SELECT 1 FROM openai_budget_receipts WHERE usage_id=u.id)""",
+        ),
+    ),
 )
 
 
@@ -3328,7 +3444,7 @@ def _apply_migration_64_contracts(connection: sqlite3.Connection) -> None:
         connection.execute(f"ALTER TABLE {quote(temporary)} RENAME TO {quote(table)}")  # noqa: S608
     for row in indexes:
         connection.execute(str(row[0]))
-    for row in objects:
+    for row in sorted(objects, key=lambda row: row["type"] != "view"):
         connection.execute(str(row["sql"]))
     connection.execute(
         "CREATE UNIQUE INDEX idx_queue_active_device_release_unique ON device_content_queue_items(device_id,release_id) "
@@ -3378,7 +3494,7 @@ def _apply_migration_66_contracts(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE devices_contract_v66 RENAME TO devices")
     for item in indexes:
         connection.execute(str(item[0]))
-    for item in objects:
+    for item in sorted(objects, key=lambda item: item["type"] != "view"):
         connection.execute(str(item["sql"]))
 
 
@@ -3553,38 +3669,14 @@ def _assert_no_unfinished_migration(database: Database) -> None:
         raise MigrationError(
             f"MIGRATION-002 無法安全復原{context}；SQLite recovery transaction 失敗"
         ) from exc
-    recovery = str(unfinished["backup_path"] or "最近一次 pre-migration SQLite 備份")
+    if not unfinished["backup_path"]:
+        raise MigrationError("MIGRATION-002 未完成的遷移沒有已記錄的備份。請停止寫入，保留資料庫並核對結構與歷史。")
+    recovery = str(unfinished["backup_path"])
     raise MigrationError(
         "MIGRATION-002 偵測到未完成 Migration "
         f"{unfinished['schema_version']}（{unfinished['migration_name']}）；平台已停止啟動，"
         f"不得繼續寫入。請停止所有 InkTime 程序後由 {recovery} 還原。"
     )
-
-
-def _start_history(
-    database: Database,
-    migration: Migration,
-    backup_path: Path | None,
-    *,
-    started_at: str,
-) -> int | None:
-    with database.session() as connection:
-        if not _table_exists(connection, "migration_history"):
-            return None
-        cursor = connection.execute(
-            """
-            INSERT INTO migration_history(
-                schema_version,migration_name,migration_started_at,migration_status,backup_path
-            ) VALUES (?,?,?,'running',?)
-            """,
-            (
-                migration.version,
-                migration.name,
-                started_at,
-                str(backup_path) if backup_path else None,
-            ),
-        )
-        return int(cursor.lastrowid) if cursor.lastrowid is not None else None
 
 
 def _finish_history(
@@ -3728,7 +3820,9 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
                     "migration_name": migration.name,
                 },
             )
-            history_id = _start_history(database, migration, backup_path, started_at=started_at)
+            # The completed history row commits with the DDL. A process exit
+            # before commit leaves neither a running row nor a schema change.
+            history_id = None
             history_completed_in_transaction = False
             try:
                 with database.transaction(operation="schema_migration", schema_rebuild=migration.version in {64, 66, 70}) as connection:

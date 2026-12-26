@@ -59,12 +59,19 @@ def _trusted_lan_hostname(hostname: str, *, allow_test_host: bool = False) -> bo
 
 
 def validate_public_url(config, *, mode: str | None = None, allow_test_host: bool = False):
-    parsed = urlparse(config.public_url)
+    try:
+        parsed = urlparse(config.public_url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        _fail("PREFLIGHT-URL-001", "INKTIME_PUBLIC_URL 主機或連接埠無效", "請輸入有效的 Origin")
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
-        or parsed.username
-        or parsed.password
+        or not host or any(c.isspace() or ord(c) < 32 or c == "\\" for c in config.public_url)
+        or parsed.netloc.endswith(":") or port == 0 or parsed.params
+        or parsed.username is not None
+        or parsed.password is not None
         or parsed.query
         or parsed.fragment
         or parsed.path not in {"", "/"}
@@ -192,8 +199,21 @@ def validate_lan_environment(environ: Mapping[str, str], compose_text: str) -> N
             "正式 LAN build 必須提供 Git revision",
             "將 INKTIME_GIT_REVISION 設為實際完整 Git SHA",
         )
-    compact_compose = compose_text.replace(" ", "")
-    if "target:/photos" not in compact_compose or "read_only:true" not in compact_compose:
+    try:
+        import yaml
+    except ImportError:
+        _fail("PREFLIGHT-LAN-MOUNT-001", "無法解析 Compose", "請在預檢環境安裝 PyYAML")
+    try:
+        services = yaml.safe_load(compose_text)["services"]
+        for name in ("inktime-web", "inktime-worker", "inktime-scheduler"):
+            volumes = services[name]["volumes"]
+            photos = [mount for mount in volumes if isinstance(mount, dict) and mount.get("target") == "/photos"]
+            if (len(photos) != 1 or photos[0].get("type") != "bind" or photos[0].get("read_only") is not True
+                    or any(isinstance(mount, str) and ":/photos" in mount for mount in volumes)
+                    or any(isinstance(mount, dict) and str(mount.get("target")).startswith("/photos/")
+                           and mount.get("read_only") is not True for mount in volumes)):
+                raise ValueError(name)
+    except (yaml.YAMLError, KeyError, TypeError, ValueError):
         _fail(
             "PREFLIGHT-LAN-MOUNT-001",
             "Compose 的 /photos mount 必須唯讀",

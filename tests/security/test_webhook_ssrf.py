@@ -57,6 +57,7 @@ def test_webhook_rejects_non_global_ipv4_ipv6_and_mapped_addresses(address):
         "https://user:secret@hooks.example.net/inktime",
         "file:///etc/passwd",
         "https://hooks.example.net/inktime#secret",
+        "https://hooks.example.net:0/inktime",
         "https://127.1/inktime",
     ],
 )

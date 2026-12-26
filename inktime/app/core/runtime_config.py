@@ -82,6 +82,8 @@ class RuntimeConfig:
             return False
         try:
             origin = urlsplit(self.public_url)
+            if origin.port == 0 or origin.netloc.endswith(":"):
+                return False
             address = IPv4Address(origin.hostname or "")
         except ValueError:
             return False

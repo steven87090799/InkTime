@@ -186,7 +186,8 @@ def test_prune_rechecks_and_commits_only_one_bounded_batch(tmp_path: Path, monke
     assert second["deleted_rows"] == 1 and second["complete"] is True
     assert third["deleted_rows"] == 0 and third["complete"] is True
     assert statements.count("BEGIN IMMEDIATE") == 4
-    assert statements.count("COMMIT") == 3
+    assert statements.count("BEGIN") == 4  # consistent read snapshots
+    assert statements.count("COMMIT") == 7
     assert statements.count("ROLLBACK") == 1
     assert all("VACUUM" not in statement.upper() for statement in statements)
 

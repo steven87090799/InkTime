@@ -13,7 +13,7 @@ from inktime.app.domain.analysis.seasonal import seasonal_month_days
 from inktime.app.domain.photos.quality_policy import is_confirmed_screenshot
 from inktime.app.repositories.analysis_history import historical_model_sql
 from inktime.app.repositories.analysis_reservations import AnalysisReservationConflict, reserved_analysis_sql
-from inktime.app.repositories.model_coverage import saved_model_evidence_sql
+from inktime.app.repositories.model_coverage import saved_model_evidence_sql, saved_model_result_sql
 
 
 def utc_now() -> str:
@@ -118,7 +118,7 @@ class SeasonalAnalysisRepository:
                  WHERE source.sha256=p.sha256 AND
                    ((a.score_kind='semantic' AND a.schema_version IN (4,5,6)) OR {historical_model_sql('a')})
                  ORDER BY a.id DESC LIMIT 1) AS existing_analysis_id,
-                EXISTS(SELECT 1 FROM model_analysis_results c WHERE c.content_sha256=p.sha256) AS content_covered,
+                {saved_model_result_sql('p.sha256')} AS content_covered,
                 {reserved_analysis_sql()} AS reserved,
                 (SELECT o.state FROM billable_operations o WHERE o.content_sha256=p.sha256
                  AND o.state NOT IN ('not_sent','approved') ORDER BY o.created_at DESC LIMIT 1) AS paid_state
@@ -321,9 +321,17 @@ class SeasonalAnalysisRepository:
         with self.database.session() as connection:
             for page in self.candidate_pages(target, window, connection=connection):
                 candidate_count += len(page)
+                task_status = dict(connection.execute(
+                    "SELECT id,status FROM seasonal_analysis_tasks WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([row["task_id"] for row in page if row["task_id"] is not None]),)
+                ))
                 for row in page:
-                    task = connection.execute("SELECT status FROM seasonal_analysis_tasks WHERE id=?", (row["task_id"],)).fetchone()
-                    state = task["status"] if task else "reserved" if row["reserved"] else "completed" if row["existing_analysis_id"] else "unknown" if row["paid_state"] else "unprocessed"
+                    state = task_status.get(row["task_id"]) or (
+                        "reserved" if row["reserved"] else
+                        "completed" if row["existing_analysis_id"] or row["content_covered"] else
+                        "unknown" if row["paid_state"] == "started" else
+                        "failed" if row["paid_state"] else "unprocessed"
+                    )
                     counts[state] += 1
             tasks = connection.execute(
                 f"""SELECT t.*,p.relative_path,a.provider,a.model,a.created_at AS analyzed_at,

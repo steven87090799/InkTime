@@ -115,6 +115,40 @@ def test_account_model_probe_is_read_only_and_never_returns_key(app, client, mon
     assert "sk-native-private" not in response.get_data(as_text=True)
 
 
+def test_native_router_uses_account_id_for_budget_receipt(app, tmp_path, monkeypatch):
+    direct_id = save_direct(app, name="Billing display name")
+    app.extensions["inktime_settings_repository"].update_many(
+        {"analysis.execution_mode": "automatic_ai", "analysis.prefilter_enabled": False},
+        changed_by="test", source_ip="local",
+    )
+    _, ids, _ = prepare(app, tmp_path)
+    service = app.extensions["inktime_analysis_service"]
+    # Keep the fake HTTP session attached, including the final provider call.
+    monkeypatch.setattr(service, "process_boundary", None)
+    router = app.extensions["inktime_provider_service"].build_router()
+    assert len(router.channels) == 1 and router.channels[0].provider.provider_id == direct_id
+    transport = Session()
+    provider = router.channels[0].provider
+    provider.session.close()
+    provider.session = transport
+    try:
+        service.analyze_photo(photo_id=ids[0], job_id=None, provider=router,
+                              strategy="high_quality", high_model="gpt-6-luna", force_ai=True)
+    finally:
+        router.close()
+    assert len(transport.calls) == 1
+    with app.extensions["inktime_database"].session() as connection:
+        rows = connection.execute(
+            "SELECT u.provider_id,r.provider_id,b.provider_id,b.cost,u.estimated_cost,r.state "
+            "FROM api_usage u JOIN budget_reservations r ON r.id='vision:'||u.operation_id "
+            "JOIN openai_budget_receipts b ON b.usage_id=u.id"
+        ).fetchall()
+        assert len(rows) == 1
+        assert tuple(rows[0][:3]) == (direct_id,) * 3
+        assert rows[0][3] == rows[0][4] and rows[0][3] > 0
+        assert rows[0][5] != "active"
+
+
 def test_responses_photo_pipeline_persists_original_contract_and_measured_cost(app, tmp_path):
     save_direct(app)
     _, ids, analysis = prepare(app, tmp_path)

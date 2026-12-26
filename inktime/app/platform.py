@@ -258,7 +258,7 @@ def configure_web_application(
         repository: AuthRepository = app.extensions["inktime_auth_repository"]
         user_id = session.get("user_id")
         g.user = (
-            repository.find_session_user(str(user_id), session.get("session_version")) if user_id else None
+            repository.find_session_user(str(user_id), session.get("session_version"), session.get("session_id")) if user_id else None
         )
         if user_id and g.user is None:
             session.clear()

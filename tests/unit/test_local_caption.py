@@ -60,7 +60,7 @@ def test_caption_source_distinguishes_manual_ai_and_unknown():
     assert manual["source"] == "manual_caption" and manual["is_ai_generated"] is False
 
 
-def test_caption_uses_requested_timezone_for_historical_today():
+def test_caption_preserves_camera_date_across_viewer_timezones():
     taipei = build_local_caption(
         photo_id="a",
         captured_at="2020-07-27T17:30:00Z",
@@ -73,8 +73,8 @@ def test_caption_uses_requested_timezone_for_historical_today():
         display_date="2026-07-28",
         timezone="America/Los_Angeles",
     )
-    assert taipei["source"] == "local_historical_today"
-    assert taipei["capture_date"] == "2020-07-28"
+    assert taipei["source"] == "local_capture_date"
+    assert taipei["capture_date"] == "2020-07-27"
     assert los_angeles["capture_date"] == "2020-07-27"
     assert los_angeles["source"] != "local_historical_today"
 

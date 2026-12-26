@@ -18,7 +18,7 @@ from inktime.app.core.security import redact
 from inktime.app.domain.analysis.plan import canonical_json, fingerprint
 from inktime.app.repositories.photo_analysis_retention import PhotoAnalysisRetentionConflictError
 
-from inktime.app.core.paths import safe_join
+from inktime.app.core.paths import UnsafePathError, safe_join
 from inktime.app.web.access import administrator_required, login_required
 from inktime.app.workers.scanner import SCAN_MODES
 from inktime.app.services.photo_scan_overview import photo_scan_overview
@@ -83,9 +83,11 @@ def _cache_cleanup_parameters(payload: dict) -> tuple[int, int]:
 
 def _current_analysis_retention_identity() -> tuple[tuple[str, ...], tuple[str, ...]]:
     settings = current_app.extensions["inktime_settings_repository"]
+    settings.invalidate_runtime_cache()
+    strategy = str(settings.get("analysis.strategy", "single"))
     plan = current_app.extensions["inktime_analysis_service"].build_plan(
-        strategy=str(settings.get("analysis.strategy", "single")),
-        provider_route=current_app.extensions["inktime_provider_service"].route_snapshot(),
+        strategy=strategy,
+        provider_route=[] if strategy == "local" else current_app.extensions["inktime_provider_service"].usable_route_snapshot(),
         scoring_profile_id=str(current_app.extensions["inktime_scoring_repository"].current()["id"]),
     )
     identity_plan = dict(plan)
@@ -103,7 +105,7 @@ def _activity_filters() -> ActivityFilter:
         "component": request.args.get("component", "")[:80],
         "job_id": request.args.get("job_id", "")[:64],
         "photo_id": request.args.get("photo_id", "")[:64],
-        "device_id": request.args.get("device_id", "")[:64],
+        "device_id": request.args.get("device_id", "")[:128],
         "query": request.args.get("query", "").strip()[:160],
     }
 
@@ -210,15 +212,16 @@ def _activity_source_order(cursor: int) -> str:
 
 
 def _timeline_rows(
-    connection, filters: ActivityFilter, after: dict[str, int]
+    connection, filters: ActivityFilter, after: dict[str, int], *, exporting: bool = False
 ) -> tuple[list[dict], str]:
     """Read every source with a bounded per-source incremental cursor."""
     source_limit = 50
+    order = (lambda _: 'ASC') if exporting else _activity_source_order
     cursor = {key: max(0, int(value)) for key, value in after.items()}
     rows: list[dict] = []
     activity_where, activity_parameters = _activity_source_filters(filters, "activity")
     for row in connection.execute(
-        f"SELECT id,source,source_id,severity,component,event,message,job_id,photo_id,device_id,stage,progress_done,progress_total,error_code,trace_id,details_json,created_at FROM activity_events WHERE id>?{activity_where} ORDER BY id {_activity_source_order(cursor['activity'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,source,source_id,severity,component,event,message,job_id,photo_id,device_id,stage,progress_done,progress_total,error_code,trace_id,details_json,created_at FROM activity_events WHERE id>?{activity_where} ORDER BY id {order(cursor['activity'])} LIMIT ?",  # noqa: S608
         (cursor["activity"], *activity_parameters, source_limit),
     ).fetchall():
         cursor["activity"] = max(cursor["activity"], int(row["id"]))
@@ -233,7 +236,7 @@ def _timeline_rows(
         rows.append(item)
     job_where, job_parameters = _activity_source_filters(filters, "job")
     for row in connection.execute(
-        f"SELECT id,job_id,event,message,details_json,created_at FROM job_events WHERE id>?{job_where} ORDER BY id {_activity_source_order(cursor['job'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,job_id,event,message,details_json,created_at FROM job_events WHERE id>?{job_where} ORDER BY id {order(cursor['job'])} LIMIT ?",  # noqa: S608
         (cursor["job"], *job_parameters, source_limit),
     ).fetchall():
         cursor["job"] = max(cursor["job"], int(row["id"]))
@@ -261,7 +264,7 @@ def _timeline_rows(
         )
     device_where, device_parameters = _activity_source_filters(filters, "device")
     for row in connection.execute(
-        f"SELECT id,device_id,level,event,error_code,message,details_json,created_at FROM device_events WHERE id>?{device_where} ORDER BY id {_activity_source_order(cursor['device'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,device_id,level,event,error_code,message,details_json,created_at FROM device_events WHERE id>?{device_where} ORDER BY id {order(cursor['device'])} LIMIT ?",  # noqa: S608
         (cursor["device"], *device_parameters, source_limit),
     ).fetchall():
         cursor["device"] = max(cursor["device"], int(row["id"]))
@@ -290,10 +293,10 @@ def _timeline_rows(
         )
     error_where, error_parameters = _activity_source_filters(filters, "error")
     for row in connection.execute(
-        f"SELECT id,job_id,photo_id,component,error_code,severity,message,occurrences,first_seen_at,last_seen_at,resolved_at,resolution_note FROM job_errors WHERE id>?{error_where} ORDER BY id {_activity_source_order(cursor['error'])} LIMIT ?",  # noqa: S608
+        f"SELECT id,job_id,photo_id,component,error_code,severity,message,occurrences,first_seen_at,last_seen_at,resolved_at,resolution_note,activity_seq FROM job_errors WHERE activity_seq>?{error_where} ORDER BY activity_seq {order(cursor['error'])} LIMIT ?",  # noqa: S608
         (cursor["error"], *error_parameters, source_limit),
     ).fetchall():
-        cursor["error"] = max(cursor["error"], int(row["id"]))
+        cursor["error"] = max(cursor["error"], int(row["activity_seq"]))
         rows.append(
             {
                 "id": f"error:{row['id']}",
@@ -312,8 +315,8 @@ def _timeline_rows(
                 "error_code": row["error_code"],
                 "trace_id": None,
                 "details_json": {"occurrences": row["occurrences"], "first_seen_at": row["first_seen_at"], "resolved_at": row["resolved_at"], "resolution_note": row["resolution_note"]},
-                "created_at": row["last_seen_at"],
-                "occurred_at": row["last_seen_at"],
+                "created_at": row["resolved_at"] or row["last_seen_at"],
+                "occurred_at": row["resolved_at"] or row["last_seen_at"],
             }
         )
     unique = {(item["source"], item["source_id"]): item for item in rows}
@@ -344,9 +347,14 @@ def activity_feed():
         summary = connection.execute(
             "SELECT COUNT(*) running_jobs FROM jobs WHERE status IN ('running','retrying','pausing')"
         ).fetchone()
-        queue = connection.execute(
-            "SELECT COUNT(*) FROM job_items WHERE status IN ('pending','running')"
-        ).fetchone()[0]
+        queue = {r[0]: int(r[1]) for r in connection.execute(
+            """SELECT CASE WHEN j.status NOT IN ('running','retrying') THEN 'blocked'
+                           WHEN i.status='running' THEN 'running'
+                           WHEN julianday(i.available_at)>julianday('now') THEN 'deferred'
+                           ELSE 'waiting' END bucket,COUNT(*)
+               FROM job_items i JOIN jobs j ON j.id=i.job_id
+               WHERE i.status IN ('pending','retrying','running') GROUP BY bucket"""
+        )}
         issues = connection.execute(
             "SELECT upper(severity) severity,COUNT(*) count FROM job_errors WHERE resolved_at IS NULL GROUP BY upper(severity)"
         ).fetchall()
@@ -366,7 +374,8 @@ def activity_feed():
         "summary": {
             "status": status,
             "running_jobs": int(summary["running_jobs"]),
-            "queue": int(queue),
+            "queue": queue.get("waiting", 0),
+            "queue_breakdown": queue,
             "issues": levels,
         },
     }
@@ -377,20 +386,38 @@ def activity_feed():
 def activity_download():
     import json
 
-    with current_app.extensions["inktime_database"].session() as connection:
-        rows, _next_cursor = _timeline_rows(connection, _activity_filters(), _activity_cursor(None))
-    return current_app.response_class(
-        json.dumps(rows, ensure_ascii=False),
-        mimetype="application/json",
-        headers={"Content-Disposition": "attachment; filename=inktime-activity.json"},
-    )
+    import tempfile
+
+    filters = _activity_filters()
+    cursor = _activity_cursor(None)
+    output = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    try:
+        output.write(b"[")
+        separator = b""
+        with current_app.extensions["inktime_database"].session() as connection:
+            connection.execute("BEGIN")
+            while True:
+                rows, next_cursor = _timeline_rows(connection, filters, cursor, exporting=True)
+                if not rows:
+                    break
+                for row in rows:
+                    output.write(separator + json.dumps(row, ensure_ascii=False).encode())
+                    separator = b","
+                cursor = _activity_cursor(next_cursor)
+        output.write(b"]")
+        output.seek(0)
+        return send_file(output, mimetype="application/json", as_attachment=True,
+                         download_name="inktime-activity.json", etag=False, conditional=False)
+    except BaseException:
+        output.close()
+        raise
 
 
 @bp.get("/diagnostics")
 @login_required
 def diagnostics_page():
     return render_template(
-        "diagnostics.html", diagnostics=current_app.extensions["inktime_diagnostics_service"].snapshot()
+        "diagnostics.html", diagnostics=current_app.extensions["inktime_diagnostics_service"].snapshot(force_backups=request.args.get("refresh") == "backups")
     )
 
 
@@ -408,11 +435,16 @@ def diagnostic_bundle():
 @bp.get("/errors")
 @login_required
 def errors_page():
+    page = request.args.get("page", 1, type=int)
+    if page is None or page < 1 or page > 10_000_000:
+        abort(400, description="頁碼不合法")
     with current_app.extensions["inktime_database"].session() as connection:
+        total = connection.execute("SELECT COUNT(*) FROM job_errors").fetchone()[0]
         errors = connection.execute(
-            "SELECT * FROM job_errors ORDER BY resolved_at IS NULL DESC,last_seen_at DESC LIMIT 500"
+            "SELECT * FROM job_errors ORDER BY resolved_at IS NULL DESC,last_seen_at DESC,id DESC LIMIT 100 OFFSET ?",
+            ((page - 1) * 100,),
         ).fetchall()
-    return render_template("errors.html", errors=errors)
+    return render_template("errors.html", errors=errors, page=page, total=total)
 
 
 @bp.post("/api/v1/errors/<int:error_id>/resolve")
@@ -423,11 +455,13 @@ def resolve_error(error_id: int):
     payload = _payload()
     with current_app.extensions["inktime_database"].session() as connection:
         cursor = connection.execute(
-            "UPDATE job_errors SET resolved_at=?,resolution_note=? WHERE id=?",
+            "UPDATE job_errors SET resolved_at=?,resolution_note=? WHERE id=? AND resolved_at IS NULL",
             (datetime.now(timezone.utc).isoformat(), str(payload.get("note", ""))[:1000], error_id),
         )
-    if cursor.rowcount != 1:
-        abort(404)
+        if cursor.rowcount != 1:
+            if connection.execute("SELECT 1 FROM job_errors WHERE id=?", (error_id,)).fetchone():
+                abort(409, description="錯誤已結案，請重新整理檢視備註")
+            abort(404)
     return {"status": "ok"}
 
 
@@ -471,7 +505,10 @@ def create_backup():
 @administrator_required
 def download_backup(name: str):
     root = current_app.extensions["inktime_backup_service"].backup_dir
-    path = safe_join(root, name)
+    try:
+        path = safe_join(root, name)
+    except UnsafePathError:
+        abort(404)
     if not path.is_file() or not path.name.startswith("inktime-backup-") or path.suffix != ".zip":
         abort(404)
     return send_file(path, mimetype="application/zip", as_attachment=True, download_name=path.name)
@@ -573,12 +610,17 @@ def run_schedule_now(key: str):
         ZoneInfo(str(current_app.extensions["inktime_settings_repository"].get("general.timezone")))
     )
     try:
-        SchedulerRunner(current_app)._enqueue_task(
-            task, now, force=True, trigger_source="manual"
+        request_key = scoped_idempotency_key(
+            f"manual-{key}", str(g.user["id"]), request.headers.get("Idempotency-Key")
+        )
+        result = SchedulerRunner(current_app)._enqueue_task(
+            task, now, force=True, trigger_source="manual", request_key=request_key
         )
     except Exception as exc:
         abort(409, description=f"SCHEDULE-003 {exc}")
-    return {"status": "enqueued"}, 202
+    if result and result.get("job_id"):
+        return dict(result, detail_url=f"/jobs/{result['job_id']}"), 202
+    return result or {"status": "no_work"}, 200
 
 
 def _active_thumbnail_hashes() -> set[str]:
@@ -615,6 +657,7 @@ def cleanup_cache():
     except JsonScalarError as exc:
         abort(400, description=str(exc))
     return cache.cleanup(
+        retained_lookup=current_app.extensions["inktime_photo_repository"].active_hashes_for,
         max_bytes=max_bytes, retention_days=retention_days, active_hashes=_active_thumbnail_hashes()
     )
 
@@ -647,6 +690,8 @@ def maintain_photo_analysis_retention():
             current_fingerprints=current_fingerprints,
             current_specs=current_specs,
         )
+        if _current_analysis_retention_identity() != (current_fingerprints, current_specs):
+            abort(409, description="RETENTION-002 設定已變更，請重新預覽")
         inventory["current_fingerprints"] = list(current_fingerprints)
         return inventory
     if str(payload.get("confirmation") or "") != PHOTO_ANALYSIS_RETENTION_CONFIRMATION:

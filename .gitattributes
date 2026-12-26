@@ -1,0 +1,2 @@
+# Original Waveshare driver headers use CRLF.
+esp32/ink-display-133C-photo/epd*.h whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

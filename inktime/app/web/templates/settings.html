@@ -331,9 +331,9 @@
   const esc = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[char]));
   const valueText = value => esc(typeof value === 'object' ? JSON.stringify(value) : value);
   const scopeText = scope => ({dynamic:'立即生效',next_job:'下次工作生效',next_render:'下次渲染生效',future_device_only:'只影響之後新增的裝置',restart:'需重新啟動',not_wired:'尚未支援'}[scope] || '未知生效範圍');
-  const validation = message => {
+  const validation = (message,tone="error") => {
     const box = document.getElementById('settings-validation-summary');
-    window.inktimeSetStatus(box, message, 'error'); box.hidden = !message;
+    box.classList.toggle('error',tone==='error');box.classList.toggle('success',tone==='success');box.setAttribute('role',tone==='error'?'alert':'status');window.inktimeSetStatus(box, message, tone); box.hidden = !message;
     if (message) box.focus();
   };
   const impactHtml = data => `
@@ -350,52 +350,65 @@
     ${data.warnings?.length ? `<h3>提醒</h3><ul>${data.warnings.map(item=>`<li>${esc(item)}</li>`).join('')}</ul>` : ''}
     ${data.release_notice ? `<p class="notice warning">${esc(data.release_notice)}</p>` : ''}
     <details><summary>技術變更 Key</summary><pre>${esc(JSON.stringify(data.changed_keys || [],null,2))}</pre></details>`;
-  const preview = async () => {
-    const data = await request('/api/v1/settings/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(dirty))});
+  let requestNumber = 0, prepared = null, saving = false;
+  const snapshot = () => ({
+    body: JSON.stringify(Object.fromEntries(dirty)),
+    revisions: JSON.stringify(Object.fromEntries(cards.filter(card=>dirty.has(card.dataset.key)).map(card=>[card.dataset.key,card.dataset.revision])))
+  });
+  const save = async confirmRisk => {
+    const batch = prepared;
+    if (saving) return;
+    if (!batch || !dirty.size || !equal(batch, snapshot())) throw Error('草稿已變更，請重新預覽。');
+    saving = true;
+    form.inert = true;
+    document.getElementById('preview-save').disabled = true;
+    validation('');
+    try {
+      await request('/api/v1/settings',{
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-InkTime-Change-Reason':encodeURIComponent(document.getElementById('change-reason').value),'X-InkTime-Change-Reason-Encoding':'percent-utf8','X-InkTime-Confirm-Risk':confirmRisk?'true':'false','X-InkTime-Setting-Revisions':batch.revisions},
+        body:batch.body
+      });
+      Object.entries(JSON.parse(batch.body)).forEach(([key,value]) => baseline.set(key,value));
+      document.getElementById('change-reason').value = '';
+      refresh();
+      document.getElementById('settings-preview-dialog').close();
+      if (!dirty.size) location.reload();
+      else validation('已儲存本次送出內容，仍有其他變更尚未儲存。');
+    } finally {
+      saving = false;
+      form.inert = false;
+      prepared = null;
+    }
+  };
+  const preview = async (submit = false) => {
+    if (saving) return;
+    const seq = ++requestNumber, batch = snapshot();
+    prepared = null;
+    document.getElementById('preview-save').disabled = true;
+    const data = await request('/api/v1/settings/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:batch.body});
+    if (seq !== requestNumber) return;
+    if (!equal(batch,snapshot())) throw Error('草稿已變更，請重新預覽。');
+    if (data.valid) prepared = batch;
+    if (submit && data.valid && !data.requires_confirmation) return save(false);
     document.getElementById('settings-preview-body').innerHTML = impactHtml(data);
     document.getElementById('preview-save').disabled = !data.valid;
     document.getElementById('settings-preview-dialog').showModal();
-    return data;
   };
   if (canEdit) document.getElementById('preview-settings').addEventListener('click', () => preview().catch(error => validation(error.message)));
-
-  const save = async confirmRisk => {
-    if (!dirty.size) return;
-    validation('');
-    const data = await request('/api/v1/settings',{
-      method:'POST',
-      headers:{'Content-Type':'application/json','X-InkTime-Change-Reason':encodeURIComponent(document.getElementById('change-reason').value),'X-InkTime-Change-Reason-Encoding':'percent-utf8','X-InkTime-Confirm-Risk':confirmRisk?'true':'false','X-InkTime-Setting-Revisions':JSON.stringify(Object.fromEntries(cards.filter(card=>dirty.has(card.dataset.key)).map(card=>[card.dataset.key,card.dataset.revision])))},
-      body:JSON.stringify(Object.fromEntries(dirty))
-    });
-    dirty.forEach((_value,key) => baseline.set(key,read(key)));
-    document.getElementById('change-reason').value = '';
-    refresh();
-    if (document.getElementById('settings-preview-dialog').open) document.getElementById('settings-preview-dialog').close();
-    location.reload();
-    return data;
-  };
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    try {
-      const data = await request('/api/v1/settings/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(dirty))});
-      if (!data.valid || data.requires_confirmation) {
-        document.getElementById('settings-preview-body').innerHTML = impactHtml(data);
-        document.getElementById('preview-save').disabled = !data.valid;
-        document.getElementById('settings-preview-dialog').showModal();
-        return;
-      }
-      await save(false);
-    } catch(error) { validation(error.message); }
-  });
+  form.addEventListener('submit', event => { event.preventDefault(); preview(true).catch(error => validation(error.message)); });
   if (canEdit) document.getElementById('preview-save').addEventListener('click', () => save(true).catch(error => validation(error.message)));
   addEventListener('beforeunload', event => { if (dirty.size) { event.preventDefault(); event.returnValue = ''; } });
 
-  let selectedSnapshot = null;
+  let selectedSnapshot = null, rollbackId = null, snapshotSequence = 0;
   const snapshotDialog = document.getElementById('snapshot-dialog');
   document.querySelectorAll('.view-snapshot').forEach(button => button.addEventListener('click', async () => {
     try {
+      const seq = ++snapshotSequence;
       selectedSnapshot = button.dataset.id;
+      rollbackId = null;
       const data = await request(`/api/v1/settings/snapshots/${selectedSnapshot}`);
+      if (seq !== snapshotSequence) return;
       document.getElementById('snapshot-body').innerHTML = `<p>${esc(data.created_at)}；${data.items.length} 項變更</p>${impactHtml(data.impact)}<div class="table-wrap"><table><thead><tr><th>設定</th><th>舊值</th><th>新值</th><th>治理影響</th></tr></thead><tbody>${data.items.map(item=>`<tr><td>${esc(item.metadata.label_zh_tw)}<small><code>${esc(item.key)}</code></small></td><td><code>${valueText(item.old_value)}</code></td><td><code>${valueText(item.new_value)}</code>${item.restored_default?'<small>恢復程式預設</small>':''}</td><td><small>${esc(scopeText(item.metadata.effective_scope))}<br>${item.metadata.cache_impact?'改變 Cache Fingerprint':'不影響 Cache'}<br>${item.metadata.reanalysis_impact?'需評估重分析':'不需重分析'}／${item.metadata.rerender_impact?'需重新渲染':'不需重新渲染'}</small></td></tr>`).join('')}</tbody></table></div>`;
       if (canEdit) document.getElementById('rollback-apply').hidden = true;
       snapshotDialog.showModal();
@@ -404,7 +417,12 @@
   if (canEdit) {
     document.getElementById('rollback-preview').addEventListener('click', async () => {
       try {
+        const seq = ++snapshotSequence;
+        rollbackId = null;
+        document.getElementById('rollback-apply').hidden = true;
         const data = await request(`/api/v1/settings/snapshots/${selectedSnapshot}/rollback-preview`,{method:'POST'});
+        if (seq !== snapshotSequence) return;
+        rollbackId = data.preview_id;
         const diffRows = data.diff.map(item=>`<tr><td>${esc(item.label_zh_tw)}<small><code>${esc(item.key)}</code></small></td><td><code>${valueText(item.current_value)}</code></td><td><code>${valueText(item.target_value)}</code></td><td>${item.changed_since_snapshot?'會覆蓋 Snapshot 建立後的其他變更':'目前仍是該 Snapshot 套用後的值'}</td></tr>`).join('');
         document.getElementById('snapshot-body').insertAdjacentHTML('beforeend',`<h3>Rollback 實際 Diff</h3><p>${esc(data.rollback_notice)}</p><p><strong>回復範圍：</strong>只回復該 Snapshot 的 changed_keys，不碰觸無關設定。</p>${data.overwrites_changes_after_snapshot?'<p class="notice warning">此 Rollback 會覆蓋 Snapshot 建立後的其他變更，請逐項確認。</p>':'<p class="notice">沒有偵測到會被覆蓋的 Snapshot 後續變更。</p>'}<div class="table-wrap"><table><thead><tr><th>設定</th><th>目前值</th><th>目標值</th><th>Snapshot 後變更</th></tr></thead><tbody>${diffRows||'<tr><td colspan="4">沒有可自動回復的值。</td></tr>'}</tbody></table></div>${impactHtml(data.impact)}${data.unknown_keys.length?`<p class="notice warning">已移除設定將安全跳過：${data.unknown_keys.map(esc).join('、')}</p>`:''}${data.unsupported_keys?.length?`<p class="notice warning">唯讀或尚未接上 Runtime，已跳過：${data.unsupported_keys.map(esc).join('、')}</p>`:''}${data.sensitive_unrestorable_keys?.length?`<p class="notice error"><strong>敏感設定無法自動 Rollback：</strong>${data.sensitive_unrestorable_keys.map(esc).join('、')}。Snapshot 未保存其值，請由管理員人工重新設定。</p>`:''}`);
         document.getElementById('rollback-apply').hidden = !data.changed_keys.length;
@@ -413,32 +431,42 @@
     document.getElementById('rollback-apply').addEventListener('click', async () => {
       if (!await window.inktimeConfirm('Rollback 會重新驗證並建立新的 Snapshot，確定繼續？', {title: '確認設定 Rollback'})) return;
       try {
-        await request(`/api/v1/settings/snapshots/${selectedSnapshot}/rollback`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{"confirm":true}'});
+        await request(`/api/v1/settings/snapshots/${selectedSnapshot}/rollback`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true,preview_id:rollbackId})});
         location.reload();
       } catch(error) { validation(error.message); }
     });
   }
 
   if (canEdit) {
-    let importDocument = null;
+    let importDocument = null, importSequence = 0;
     const importDialog = document.getElementById('import-dialog');
     document.getElementById('open-import').addEventListener('click', () => importDialog.showModal());
     document.getElementById('settings-import-file').addEventListener('change', async event => {
+      const seq = ++importSequence;
+      importDocument = null;
+      document.getElementById('import-apply').disabled = true;
+      document.getElementById('import-preview-body').textContent = '';
       const file = event.target.files[0];
       if (!file) return;
       try {
-        importDocument = JSON.parse(await file.text());
-        const data = await request('/api/v1/settings/import-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(importDocument)});
+        const candidate = JSON.parse(await file.text());
+        if (seq !== importSequence) return;
+        const data = await request('/api/v1/settings/import-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(candidate)});
+        if (seq !== importSequence) return;
+        importDocument = candidate;
         document.getElementById('import-preview-body').innerHTML = `${impactHtml(data.impact)}<p>未知 Key（跳過）：${data.unknown_keys.map(esc).join('、') || '無'}</p><p>禁止匯入：${data.blocked_keys.map(key=>`${esc(key)}（${esc(data.blocked_reasons[key])}）`).join('、') || '無'}</p>`;
         document.getElementById('import-apply').disabled = !Object.keys(data.changes).length;
       } catch(error) {
+        if (seq !== importSequence) return;
         document.getElementById('import-preview-body').textContent = error.message;
         document.getElementById('import-apply').disabled = true;
       }
     });
     document.getElementById('import-apply').addEventListener('click', async () => {
+      const confirmedDocument = importDocument;
       if (!await window.inktimeConfirm('確定套用已預覽的安全設定？', {title: '確認套用安全設定'})) return;
       try {
+        if (!confirmedDocument || importDocument !== confirmedDocument) return;
         await request('/api/v1/settings/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true,document:importDocument})});
         location.reload();
       } catch(error) { validation(error.message); }
@@ -449,7 +477,7 @@
   if (secretForm) {
     secretForm.addEventListener('submit',async event=>{event.preventDefault();try{const token=new FormData(event.target).get('token');await request('/api/v1/notifications/webhook-secret',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});location.reload();}catch(error){validation(error.message);}});
     document.getElementById('clear-webhook-token').addEventListener('click',async()=>{if(!await window.inktimeConfirm('確定清除 Webhook Token？',{title:'確認清除 Webhook Token'}))return;try{await request('/api/v1/notifications/webhook-secret',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"clear":true}'});location.reload();}catch(error){validation(error.message);}});
-    document.getElementById('test-webhook').addEventListener('click',async()=>{try{const data=await request('/api/v1/notifications/test',{method:'POST'});validation(`測試通知狀態：${data.webhook_status}`);}catch(error){validation(error.message);}});
+    document.getElementById('test-webhook').addEventListener('click',async()=>{try{const data=await request('/api/v1/notifications/test',{method:'POST'});const [message,tone]=({delivered:['測試通知已送達','success'],retrying:['傳送未完成，將自動重試','warning'],deferred:['通知已排程或傳送中','warning'],disabled:['Webhook 尚未啟用','warning']})[data.webhook_status]||['傳送失敗，請查看通知紀錄','error'];validation(message,tone);}catch(error){validation(error.message);}});
   }
   refresh();
 })();

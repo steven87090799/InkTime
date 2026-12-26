@@ -101,7 +101,7 @@ def resolve_webhook_destination(
 ) -> ResolvedWebhookTarget:
     try:
         parsed = urlsplit(url)
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError as exc:
         raise UnsafeWebhookURL("WEBHOOK-SSRF-001 Webhook Port 不合法") from exc
     if (

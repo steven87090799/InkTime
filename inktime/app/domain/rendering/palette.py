@@ -154,8 +154,7 @@ def profile_summaries() -> list[dict]:
             ],
             **{
                 f"{name}_lab": list(_color_lab(profile, name))
-                for name in ("black", "white", "red", "yellow", "blue", "green")
-                if any(color.name == name for color in profile.colors)
+                for name in (color.name for color in profile.colors)
             },
             "gooddisplay_colors": [
                 {"code": color.code, "name": color.name, "rgb": list(color.rgb)}
@@ -208,7 +207,8 @@ def _lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
         return value ** (1 / 3) if value > 0.008856 else 7.787 * value + 16 / 116
 
     fx, fy, fz = pivot(x), pivot(y), pivot(z)
-    return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+    # The rounded Y coefficients sum to 1.0000001 for white. Keep exported L* in range.
+    return (min(100.0, 116 * fy - 16), 500 * (fx - fy), 200 * (fy - fz))
 
 
 def _lab_to_rgb(lab: tuple[float, float, float]) -> tuple[int, int, int]:
@@ -234,6 +234,24 @@ def _lab_to_rgb(lab: tuple[float, float, float]) -> tuple[int, int, int]:
 def _color_lab(profile: DisplayProfile, name: str) -> tuple[float, float, float]:
     color = next(color for color in profile.colors if color.name == name)
     return color.lab or _lab(color.rgb)
+
+
+def quantization_parameters(profile: DisplayProfile, dither: str, distance: str, strength: float) -> dict:
+    fixed = dither in {"gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"}
+    version = profile.palette_version
+    if dither == "natural_d":
+        from .natural_d import VERSION
+        version = VERSION
+    elif fixed and profile.key == "gdep073e01_6c":
+        version = "waveshare-six-fixed-1"
+    return {
+        "requested_palette_version": profile.palette_version,
+        "requested_color_distance": distance,
+        "requested_dither_strength": strength,
+        "palette_version": version,
+        "color_distance": "rgb" if fixed else distance,
+        "dither_strength": 1.0 if fixed else float(strength),
+    }
 
 
 def palette_for_profile(
@@ -487,7 +505,11 @@ def _quantize_ordered(
     lookup: bytes,
     algorithm: str,
     strength: float,
+    protected_mask: Image.Image | None = None,
 ) -> tuple[bytearray, Image.Image]:
+    if protected_mask is not None and protected_mask.size != rgb.size:
+        raise ValueError("RENDER-007 保護區域尺寸不符")
+    mask = cast(Any, protected_mask.convert("1", dither=Image.Dither.NONE).load()) if protected_mask is not None else None
     source = cast(Any, rgb.load())
     preview = Image.new("RGB", rgb.size)
     target = cast(Any, preview.load())
@@ -499,7 +521,7 @@ def _quantize_ordered(
         for x in range(rgb.width):
             red, green, blue = cast(tuple[int, int, int], source[x, y])
             threshold = (matrix[y % matrix_size][x % matrix_size] + 0.5) / (matrix_size**2) - 0.5
-            perturbation = threshold * amplitude
+            perturbation = 0.0 if mask is not None and mask[x, y] else threshold * amplitude
             palette_index = _nearest(lookup, red + perturbation, green + perturbation, blue + perturbation)
             indexes[y * rgb.width + x] = palette_index
             target[x, y] = profile.colors[palette_index].rgb
@@ -640,11 +662,7 @@ def encode_image(
             )
         else:
             indexes, preview = _quantize_ordered(
-                rgb,
-                working_profile,
-                lookup,
-                working_dither,
-                float(strength),
+                rgb, working_profile, lookup, working_dither, float(strength), protected_mask=protected_mask,
             )
 
     if profile.pixel_format == "2bpp":

@@ -38,7 +38,7 @@
           <option value="nearest">Nearest Color</option>
           <option value="bayer_ordered">Bayer Ordered</option>
           <option value="atkinson">Atkinson</option>
-          <option value="gooddisplay">舊微雪算法</option>
+          <option value="gooddisplay">舊微雪算法（六色採固定色盤）</option>
         </select></label>
         <label class="range-field"><span>Error strength <output id="error-output">0.85</output></span><input id="error-strength" type="range" min="0" max="2" step="0.05" value="0.85"></label>
         <label><span>色彩距離</span><select id="color-distance"><option value="oklab">OKLab／感知色差</option><option value="rgb">RGB（相容）</option></select></label>
@@ -108,9 +108,9 @@
     <section class="test-release-panel">
       <div class="panel-head"><div><h2>傳送到墨水屏測試</h2><p>建立獨立測試 Release；預設不覆寫正式排程。</p></div></div>
       <div class="test-release-grid">
-        <label><span>裝置</span><select id="test-device"><option value="">選擇裝置</option>{% for device in devices %}<option value="{{ device.id }}" data-profile="{{ device.panel_profile }}" data-delivery-mode="{{ device.delivery_mode or '' }}" {% if not device.enabled %}disabled{% endif %}>{{ device.name }}／{{ device.panel_profile }}{% if not device.enabled %}（停用）{% endif %}</option>{% endfor %}</select></label>
+        <label><span>裝置</span><select id="test-device"><option value="">選擇裝置</option>{% for device in devices %}<option value="{{ device.id }}" data-profile="{{ device.panel_profile }}" data-config-version="{{ device.config_version }}" data-delivery-mode="{{ device.delivery_mode or '' }}" {% if not device.enabled %}disabled{% endif %}>{{ device.name }}／{{ device.panel_profile }}{% if not device.enabled %}（停用）{% endif %}</option>{% endfor %}</select></label>
         <label class="field-wide"><span>韌體／傳送邊界</span><select id="test-firmware-mode"><option value="custom">InkTime 自訂韌體（建立本次測試 Release）</option><option value="stock">微雪官方韌體（既有 Stock／/dataUP）</option></select><small id="test-firmware-note">瀏覽器只送到 InkTime 後端；自訂韌體保留 queue／delivery／一次性／恢復正式排程與 ACK 流程。</small></label>
-        <label><span>傳送時機</span><select id="test-delivery"><option value="next_wake">等待下一次喚醒</option><option value="immediate">立即顯示（下次輪詢）</option></select></label>
+        <label><span>傳送時機</span><select id="test-delivery"><option value="next_wake">等待下一次喚醒</option><option value="immediate">線上正式佇列優先，清空後於下次輪詢顯示</option></select></label>
         <label class="toggle-row"><input id="one-time" type="checkbox" checked><span>只傳送一次</span></label>
         <label class="toggle-row"><input id="restore-formal" type="checkbox" checked><span>測試後恢復正式排程</span></label>
         <label class="toggle-row"><input id="save-and-send" type="checkbox"><span>儲存自訂 Preset 並傳送</span></label>
@@ -202,6 +202,9 @@
       document.getElementById(`${key}-strength`).value = values[optionKey] ?? 0;
       setRangeOutput(key);
     }
+    if (selected?.profile && profileMap[selected.profile]) profile.value=selected.profile;
+    document.getElementById('palette-version').value=selected?.palette?.palette_version||'custom-1';
+    paletteMode.value='default';paletteValues.value='{}';
     if (selected?.palette) { paletteMode.value = selected.palette.mode || 'default'; paletteValues.value = JSON.stringify(selected.palette[paletteMode.value === 'custom_lab' ? 'lab' : 'rgb'] || {}, null, 2); }
   }
   function options() { return {
@@ -222,6 +225,7 @@
     color_distance: document.getElementById('color-distance').value
   }; }
   function palette() {
+    if (profile.value==='gdep073e01_6c' && ['gooddisplay','warm_vivid_c','natural_d','photo_smooth'].includes(dither.value) && paletteMode.value!=='default') throw new Error('此六色算法使用固定配方，請選預設色盤或更換算法。');
     if (paletteMode.value === 'default') return {mode:'default'};
     let values; try { values = JSON.parse(paletteValues.value || '{}'); } catch { throw new Error('Palette JSON 格式不合法'); }
     return {mode:paletteMode.value, palette_version:document.getElementById('palette-version').value, [paletteMode.value === 'custom_lab' ? 'lab' : 'rgb']:values};
@@ -259,6 +263,7 @@
     const item = profileMap[profile.value];
     const useLab = paletteMode.value === 'custom_lab';
     const values = Object.fromEntries(item.colors.map(color => [color.name, useLab ? item[`${color.name}_lab`] : color.rgb]));
+    if(Object.values(values).some(v=>!Array.isArray(v)||v.length!==3)){setStatus('內建色盤資料不完整，未複製。','error');return;}
     paletteMode.value = useLab ? 'custom_lab' : 'custom_rgb'; paletteValues.value = JSON.stringify(values, null, 2);
     refreshPreviewFromControls();
   }
@@ -326,7 +331,7 @@
       downloadResult.href=body.new;
       downloadResult.hidden=false;
       const rows=document.getElementById('palette-stat-body'); rows.replaceChildren(...body.palette.map(item=>{const row=document.createElement('tr');const color=document.createElement('td');const swatch=document.createElement('i');swatch.style.backgroundColor=`rgb(${item.rgb.join(',')})`;color.append(swatch,document.createTextNode(item.name));const pixels=document.createElement('td');pixels.textContent=item.pixels.toLocaleString();const ratio=document.createElement('td');ratio.textContent=`${(item.ratio*100).toFixed(2)}%`;row.append(color,pixels,ratio);return row;})); document.getElementById('palette-statistics').hidden=false;
-      document.getElementById('save-preset')?.removeAttribute('disabled'); document.getElementById('send-test')?.removeAttribute('disabled'); setStatus('A/B 預覽完成；下載檔為 Server 新算法結果。','success');
+      document.getElementById('save-preset')?.removeAttribute('disabled'); if(!sendingTest)document.getElementById('send-test')?.removeAttribute('disabled'); setStatus('A/B 預覽完成；下載檔為 Server 新算法結果。','success');
     } catch(error) {
       if (error?.name !== 'AbortError' && current()) setStatus(error.message || 'A/B 預覽失敗','error');
     } finally {
@@ -343,7 +348,7 @@
     const label=await window.inktimeConfirm('請輸入自訂 Preset 名稱。',{title:'儲存自訂 Preset',input:true,inputLabel:'Preset 名稱',defaultValue:'六色照片自訂'}); if(!label?.trim()) return;
     const source=customPresets[preset.value]?.source_preset || preset.value;
     try {
-      const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,source_preset:source,options:options(),palette:palette()})});
+      const response=await window.inktimeFetch('/api/v1/rendering/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,profile:profile.value,source_preset:source,options:options(),palette:palette()})});
       const body=await window.inktimeDecodeJson(response);
       if(!response.ok) throw Error(body.message||'儲存失敗');
       customPresets[body.id]=body;
@@ -356,31 +361,42 @@
   async function sendStockTest() {
     if (!ensureCurrentPreview()) return;
     const select=document.getElementById('test-device'),button=document.getElementById('send-test'),firmware=document.getElementById('test-firmware-mode'),transportStatus=document.getElementById('test-transport-status'); if(!select.value){setStatus('請選擇 Stock 測試裝置','error');return;} if(select.selectedOptions[0].dataset.deliveryMode!=='stock_compat'){setStatus('官方韌體模式只能選擇 Stock PhotoPainter 裝置','error');return;} if(select.selectedOptions[0].dataset.profile!==profile.value){setStatus('裝置 Profile 與目前面板不相容','error');return;}
-    const target=Object.freeze({deviceId:select.value,profileKey:profile.value,firmwareMode:firmware.value,deliveryMode:select.selectedOptions[0].dataset.deliveryMode,deviceLabel:select.selectedOptions[0].textContent.trim()}),lockedControls=[select,firmware,profile,button],disabledBefore=lockedControls.map(control=>control.disabled); for(const control of lockedControls)control.disabled=true;
+    const target=Object.freeze({deviceId:select.value,configVersion:Number(select.selectedOptions[0].dataset.configVersion),profileKey:profile.value,firmwareMode:firmware.value,deliveryMode:select.selectedOptions[0].dataset.deliveryMode,deviceLabel:select.selectedOptions[0].textContent.trim()}),lockedControls=[select,firmware,profile,button],disabledBefore=lockedControls.map(control=>control.disabled); for(const control of lockedControls)control.disabled=true;
     try {
-      if(!await window.inktimeConfirm(`微雪官方韌體模式會先以目前來源、Preset、縮放、短文案與字型建立獨立測試 Release，再透過既有 Stock /dataUP 邊界傳送到「${target.deviceLabel}」。瀏覽器不會直連裝置；Stock 端無法回報持久完成狀態。確定？`,{title:'確認 Stock 實機測試'}))return;
+      if(!await window.inktimeConfirm(`確認後立即嘗試傳送。微雪官方韌體模式會先以目前來源、Preset、縮放、短文案與字型建立獨立測試 Release，再透過既有 Stock /dataUP 邊界傳送到「${target.deviceLabel}」。瀏覽器不會直連裝置；Stock 端無法回報持久完成狀態。確定？`,{title:'確認 Stock 實機測試'}))return;
       transportStatus.hidden=false; transportStatus.className='simulator-status'; transportStatus.textContent='正在以目前來源建立獨立 Stock 測試 Release…';
       const data=formData(); data.set('device_id',target.deviceId); data.set('profile',target.profileKey); data.set('transport','stock_direct'); data.set('delivery','next_wake'); data.set('one_time','false'); data.set('restore_formal','false'); data.set('save_preset','false');
       const releaseResponse=await window.inktimeFetch('/api/v1/rendering/test-release',{method:'POST',body:data}); let created={}; try{created=await window.inktimeDecodeJson(releaseResponse);}catch{}
       if(!releaseResponse.ok)throw new Error(created.message||'Stock 測試 Release 建立失敗。');
       const body=await waitForJob(created); if(!body.release_id||!body.file_name)throw new Error('Stock 測試 Release Manifest 不完整，已停止傳送。');
       transportStatus.textContent=`目前來源已建立 Release ${body.release_id}；後端正在轉換並送往 Stock /dataUP…`;
-      const response=await window.inktimeFetch(`/api/v1/devices/${encodeURIComponent(target.deviceId)}/stock-photopainter/display`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({release_id:body.release_id,file_name:body.file_name,transport:'stock_direct'})}); let result={}; try{result=await window.inktimeDecodeJson(response);}catch{}
+      const response=await window.inktimeFetch(`/api/v1/devices/${encodeURIComponent(target.deviceId)}/stock-photopainter/display`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config_version:target.configVersion,release_id:body.release_id,file_name:body.file_name,transport:'stock_direct'})}); let result={}; try{result=await window.inktimeDecodeJson(response);}catch{}
       if(!response.ok)throw new Error(result.message||'Stock PhotoPainter 傳送失敗。');
+      if(result.warning){transportStatus.textContent=result.warning;return;}
       if(result.upload_accepted!==true)throw new Error('Stock PhotoPainter 未接受圖片，未判定為完成。');
       if(String(result.release_id)!==String(body.release_id))throw new Error('Stock 回應的 Release 與本次來源不一致，已停止判定。');
       const completion=result.display_completed===true?'裝置已回報完成刷新。':'裝置已接受圖片；Stock 韌體沒有持久完成回報，請查看實體相框。'; transportStatus.className='simulator-status success'; transportStatus.textContent=`${completion} Release：${body.release_id}／HTTP ${result.http_status||'—'}`; setStatus('Stock 官方韌體傳送已由後端接受。','success');
     } catch(error) { transportStatus.className='simulator-status error'; transportStatus.textContent=error.message||'Stock 傳送失敗。'; setStatus(transportStatus.textContent,'error'); } finally { lockedControls.forEach((control,index)=>{control.disabled=disabledBefore[index];}); button.disabled=!lastResult||lastResultRevision!==compareRevision; }
   }
+  let sendingTest=false;
   async function sendTest() {
-    if (!ensureCurrentPreview()) return;
+    if (sendingTest || !ensureCurrentPreview()) return;
+    sendingTest=true;
+    const submittedRevision=compareRevision;
+    try { await sendCurrentTest(submittedRevision); }
+    finally {
+      sendingTest=false;
+      document.getElementById('send-test').disabled=!lastResult||lastResultRevision!==compareRevision;
+    }
+  }
+  async function sendCurrentTest(submittedRevision) {
     const select=document.getElementById('test-device'); if(!select.value){setStatus('請選擇測試裝置','error');return;} if(select.selectedOptions[0].dataset.profile!==profile.value){setStatus('裝置 Profile 與目前面板不相容','error');return;}
     if(document.getElementById('test-firmware-mode').value==='stock'){await sendStockTest();return;}
     const button=document.getElementById('send-test'); button.disabled=true; setStatus('Server 正式渲染並建立獨立測試 Release…');
-    try { const data=formData(); data.set('device_id',select.value); data.set('transport','custom'); data.set('delivery',document.getElementById('test-delivery').value); data.set('one_time',document.getElementById('one-time').checked); data.set('restore_formal',document.getElementById('restore-formal').checked); data.set('save_preset',document.getElementById('save-and-send').checked); data.set('preset_label','測試後儲存'); const response=await window.inktimeFetch('/api/v1/rendering/test-release',{method:'POST',body:data}); const created=await window.inktimeDecodeJson(response); if(!response.ok)throw new Error(created.message||'測試 Release 建立失敗'); const body=await waitForJob(created); const preset=body.preset_saved===false?` Preset 未儲存（${body.preset_error||'RENDER-PRESET-WRITE'}）。`:body.preset_saved?' Preset 已儲存。':''; setStatus(`測試 Release ${body.release_id} 已指派；正式排程未覆寫。${preset}`,'success'); } catch(error){setStatus(error.message||'測試傳送失敗','error');} finally{button.disabled=!lastResult||lastResultRevision!==compareRevision;}
+    try { const data=formData(); data.set('device_id',select.value); data.set('transport','custom'); data.set('delivery',document.getElementById('test-delivery').value); data.set('one_time',document.getElementById('one-time').checked); data.set('restore_formal',document.getElementById('restore-formal').checked); data.set('save_preset',document.getElementById('save-and-send').checked); data.set('preset_label','測試後儲存'); const response=await window.inktimeFetch('/api/v1/rendering/test-release',{method:'POST',body:data}); const created=await window.inktimeDecodeJson(response); if(!response.ok)throw new Error(created.message||'測試 Release 建立失敗'); const body=await waitForJob(created); if(submittedRevision!==compareRevision)return; const preset=body.preset_saved===false?` Preset 未儲存（${body.preset_error||'RENDER-PRESET-WRITE'}）。`:body.preset_saved?' Preset 已儲存。':''; setStatus(`測試 Release ${body.release_id} 已指派；正式排程未覆寫。${preset}`,'success'); } catch(error){if(submittedRevision===compareRevision)setStatus(error.message||'測試傳送失敗','error');} finally{button.disabled=!lastResult||lastResultRevision!==compareRevision;}
   }
   const firmwareMode=document.getElementById('test-firmware-mode'),firmwareNote=document.getElementById('test-firmware-note');
-  function updateFirmwareNote(){const stock=firmwareMode?.value==='stock',select=document.getElementById('test-device');if(select){for(const option of select.options){if(option.value)option.hidden=stock&&option.dataset.deliveryMode!=='stock_compat';}if(stock&&select.selectedOptions[0]?.dataset.deliveryMode!=='stock_compat')select.value='';}if(firmwareNote)firmwareNote.textContent=stock?'瀏覽器只呼叫 InkTime 後端的既有 Stock 邊界；後端驗證 LAN Host、轉換 /dataUP Payload，HTTP 2xx 僅代表接受，不代表實體刷新完成。':'瀏覽器只送到 InkTime 後端；自訂韌體保留 queue／delivery／一次性／恢復正式排程與 ACK 流程。';if(document.getElementById('save-and-send'))document.getElementById('save-and-send').disabled=stock;}
+  function updateFirmwareNote(){const stock=firmwareMode?.value==='stock',select=document.getElementById('test-device');if(select){for(const option of select.options){if(option.value)option.hidden=option.dataset.deliveryMode!==(stock?'stock_compat':'legacy_online');}if(select.selectedOptions[0]?.hidden)select.value='';}for(const name of ['test-delivery','one-time','restore-formal','save-and-send']){const input=document.getElementById(name);if(input){input.closest('label').hidden=stock;input.disabled=stock;}}if(firmwareNote)firmwareNote.textContent=stock?'確認後立即嘗試傳送，不等待喚醒，也不變更排程。瀏覽器只呼叫 InkTime 後端的既有 Stock 邊界；後端驗證 LAN Host、轉換 /dataUP Payload，HTTP 2xx 僅代表接受，不代表實體刷新完成。':'瀏覽器只送到 InkTime 後端；自訂韌體保留 queue／delivery／一次性／恢復正式排程與 ACK 流程。';if(document.getElementById('save-and-send'))document.getElementById('save-and-send').disabled=stock;}
   firmwareMode?.addEventListener('change',updateFirmwareNote); updateFirmwareNote();
   photo.addEventListener('change',()=>{const file=photo.files[0];if(!file){setStatus('目前仍使用既有預覽來源。','ready');return;}setCurrentSource(file,'user_upload');setStatus(`已選擇 ${file.name}；正在重新產生 A/B 預覽…`,'ready');scheduleCompare();});
   document.getElementById('drop-zone').addEventListener('drop',event=>{event.preventDefault();const file=event.dataTransfer.files[0];if(file){setCurrentSource(file,'user_upload');photo.value='';setStatus(`已拖放 ${file.name}；正在重新產生 A/B 預覽…`,'ready');scheduleCompare();}}); document.getElementById('drop-zone').addEventListener('dragover',event=>event.preventDefault());

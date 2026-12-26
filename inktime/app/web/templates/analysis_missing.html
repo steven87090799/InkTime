@@ -13,7 +13,7 @@
     {% for key,label in labels.items() %}<article><a href="?status={{ key }}"><span>{{ label }}</span><strong id="count-{{ key }}">{{ state[key] }}</strong></a></article>{% endfor %}
   </div>
   <p class="muted">其中 <strong id="local-caption-only">{{ state.local_caption_only }}</strong> 張僅有本機短句，尚未取得模型短句，不列入模型完成數。失敗、待確認及預算／人工暫停不會為了達到 100% 而自動重送。</p>
-  <p id="speed">{% if state.photos_per_minute %}今天約 {{ state.photos_per_minute }} 張／分鐘；待處理部分約需 {{ state.eta_minutes }} 分鐘（額度、暫停與排程優先權會影響時間）。{% else %}累積實際補齊結果後顯示處理速度與粗略剩餘時間。{% endif %}</p>
+  <p id="speed">{{ state.speed_source }}（UTC 今日成功 {{ state.speed_samples }} 張）{% if state.photos_per_minute %}今天約 {{ state.photos_per_minute }} 張／分鐘；待處理部分約需 {{ state.eta_minutes }} 分鐘（額度、暫停與排程優先權會影響時間）。{% else %}累積實際補齊結果後顯示處理速度與粗略剩餘時間。{% endif %}</p>
   <p class="muted">拍攝日期不明的照片按加入日期排序。地標留空及模型判定排除都算有效完成；不因更換模型、Key 或提示詞重送。待確認項目請查看 <a href="/paid-operations">原始請求</a>，失敗項目請從原工作只重試失敗照片。</p>
 </section>
 <section class="panel">
@@ -100,7 +100,7 @@
   document.getElementById('check-free-quota').addEventListener('click', event => window.inktimeRunAction({button:event.currentTarget, status:dualMessage}, async () => {
     const response = await window.inktimeFetch('/api/v1/analysis/complementary/free-quota');
     const data = await response.json();
-    window.inktimeSetStatus(dualMessage, response.ok ? `OpenRouter 今日免費：已用 ${data.used}／${data.limit}，剩餘 ${data.remaining} 次（UTC 日重置）` : data.message, response.ok ? 'success' : 'error');
+    window.inktimeSetStatus(dualMessage, response.ok ? `OpenRouter 今日免費：已用 ${data.used}／${data.limit}，剩餘 ${data.remaining} 次（UTC 日重置，供應商回報時間 ${data.observed_at}，非預估）` : data.message, response.ok ? 'success' : 'error');
   }));
   async function change(button, path, payload) {
     return window.inktimeRunAction({button, status: message}, async () => {
@@ -145,7 +145,7 @@
       document.getElementById('percent').textContent = data.percent;
       document.getElementById('coverage-progress').value = data.percent;
       document.getElementById('backfill-state').textContent = data.complementary.settings['analysis.complementary_enabled'] ? '已啟用 OpenAI 補齊設定，原免費全庫補齊暫停。' : data.control.pause_reason ? '已自動暫停：' + data.control.pause_reason : data.control.enabled ? '補齊已開啟；相框及日常工作優先。' : '補齊已關閉；維持一般設定的歷年同期分析範圍。';
-      if (data.photos_per_minute) document.getElementById('speed').textContent = `今天約 ${data.photos_per_minute} 張／分鐘；待處理部分約需 ${data.eta_minutes} 分鐘（僅供參考）。`;
+      document.getElementById('speed').textContent = `${data.speed_source}（UTC 今日成功 ${data.speed_samples} 張）` + (data.photos_per_minute ? `今天約 ${data.photos_per_minute} 張／分鐘；待處理部分約需 ${data.eta_minutes} 分鐘（僅供參考）。` : '樣本不足，尚無估算。');
     } catch (_) { /* A status read never retries a model request. */ }
     finally { setTimeout(refresh, 10000); }
   }

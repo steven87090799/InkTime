@@ -489,6 +489,11 @@ class OpenAICompatibleProvider(VisionProvider):
         # Keys stay in memory, never enter logs, evidence or process specs.
         return (self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest(), resource)
 
+    def inspect_free_daily_quota(self) -> dict:
+        # Do not replenish or debit the dispatch cache from a dashboard read.
+        result = self._read_free_daily_quota()
+        return {**result, "observed_at": datetime.now(timezone.utc).isoformat(), "estimated": False}
+
     def free_daily_quota(self) -> dict[str, int]:
         with _FREE_METADATA_LOCK:
             key = self._free_metadata_key("quota:" + datetime.now(timezone.utc).date().isoformat())
@@ -730,6 +735,7 @@ class OpenAICompatibleProvider(VisionProvider):
     @staticmethod
     def _provider_request_id(response) -> str:
         headers = getattr(response, "headers", {}) or {}
+        headers = {str(key).lower(): value for key, value in headers.items()}
         value = str(headers.get("x-request-id") or headers.get("x-openrouter-request-id") or "").strip()
         return value if SAFE_REQUEST_ID.fullmatch(value) else ""
 
@@ -914,6 +920,13 @@ class OpenAICompatibleProvider(VisionProvider):
                     error = body.get("error") if isinstance(body.get("error"), dict) else body
                     if isinstance(error, dict):
                         provider_error_code = str(error.get("code") or error.get("type") or "") or None
+                        refusals = {400: {"invalid_request_error", "invalid_request"},
+                                    401: {"invalid_api_key", "authentication_error"},
+                                    429: {"rate_limit_exceeded", "insufficient_quota"}}
+                        if (str(provider_error_code) in refusals.get(status, set())
+                                and isinstance(body.get("error"), dict)
+                                and not any(k in body or k in error for k in ("usage", "choices", "cost", "output"))):
+                            response_info["pre_execution_refusal"] = True
                         if provider_error_code:
                             provider_error_code = bounded_text(
                                 self._redact(provider_error_code), maximum_bytes=120
@@ -1043,11 +1056,8 @@ class OpenAICompatibleProvider(VisionProvider):
             served_model: str | None = None,
         ) -> ProviderCallTrace | None:
             try:
-                headers = getattr(response, "headers", {}) or {} if response is not None else {}
-                request_id = (
-                    error.request_id
-                    if error is not None
-                    else headers.get("x-request-id") or headers.get("x-openrouter-request-id")
+                request_id = (error.request_id if error is not None else None) or (
+                    self._provider_request_id(response) if response is not None else None
                 )
                 try:
                     raw_response = getattr(response, "text", "") if response is not None else None
@@ -1058,7 +1068,7 @@ class OpenAICompatibleProvider(VisionProvider):
                     api_mode=self.api_mode,
                     http_status=(
                         error.http_status
-                        if error is not None
+                        if error is not None and error.http_status
                         else int(getattr(response, "status_code", 0) or 0)
                         if response is not None
                         else None
@@ -1188,6 +1198,8 @@ class OpenAICompatibleProvider(VisionProvider):
         except ProviderHTTPError as exc:
             exc.vision_started = True
             exc.request_started = True
+            exc.http_status = exc.http_status or int(getattr(response, "status_code", 0) or 0)
+            exc.request_id = exc.request_id or self._provider_request_id(response)
             if vision_attempt is not None:
                 vision_attempt.vision_started = True
             exc.call_trace = call_trace(

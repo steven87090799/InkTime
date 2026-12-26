@@ -44,12 +44,12 @@ class PhotoLocationRepository:
         return self._merge(photo_id, content_sha256, latitude, longitude, fields)
 
     def save_landmark(self, photo_id: str, content_sha256: str, latitude, longitude,
-                      *, name: str, confidence: float, connection=None) -> PhotoPlace:
+                      *, name: str, confidence: float, connection=None, inherited=False) -> PhotoPlace:
         return self._merge(photo_id, content_sha256, latitude, longitude,
                            {"landmark": name, "landmark_confidence": confidence, "landmark_source": "vision"},
-                           connection=connection)
+                           connection=connection, inherited=inherited)
 
-    def _merge(self, photo_id: str, content_sha256: str, latitude, longitude, fields: dict, *, connection=None) -> PhotoPlace:
+    def _merge(self, photo_id: str, content_sha256: str, latitude, longitude, fields: dict, *, connection=None, inherited=False) -> PhotoPlace:
         if not isinstance(content_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", content_sha256):
             raise ValueError("地點必須綁定照片 SHA-256")
         gps_key = coordinate_key(latitude, longitude)
@@ -67,7 +67,16 @@ class PhotoLocationRepository:
                 "SELECT place_json FROM photo_locations WHERE photo_id=? AND content_sha256=? AND gps_key=?",
                 (photo_id, content_sha256, gps_key),
             ).fetchone()
-            existing = PhotoPlace.from_dict(json.loads(row["place_json"])) if row else PhotoPlace()
+            try:
+                existing = PhotoPlace.from_dict(json.loads(row["place_json"])) if row else PhotoPlace()
+            except (ValueError, TypeError):
+                existing = PhotoPlace()
+            if inherited:
+                authoritative = connection.execute(
+                    "SELECT evidence_json FROM landmark_versions WHERE content_sha256=?", (content_sha256,)
+                ).fetchone()
+                if authoritative:
+                    updates = json.loads(authoritative[0])
             merged = replace(existing, **updates)
             now = datetime.now(timezone.utc).isoformat()
             connection.execute(
@@ -76,8 +85,13 @@ class PhotoLocationRepository:
                 "gps_key=excluded.gps_key,place_json=excluded.place_json,updated_at=excluded.updated_at",
                 (photo_id, content_sha256, gps_key, json.dumps(merged.as_dict(), ensure_ascii=False), now),
             )
-            if "landmark" in fields:
+            if "landmark" in fields and not inherited:
                 evidence = {key: merged.as_dict()[key] for key in self._LANDMARK_FIELDS}
+                connection.execute(
+                    "INSERT INTO landmark_versions VALUES (?,1,?,?) ON CONFLICT(content_sha256) DO UPDATE SET "
+                    "revision=revision+1,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at",
+                    (content_sha256, json.dumps(evidence, ensure_ascii=False), now),
+                )
                 connection.execute(
                     "UPDATE model_analysis_results SET analysis_snapshot_json=json_set("
                     "analysis_snapshot_json,'$.landmark_evidence',json(?)) WHERE content_sha256=?",
@@ -91,7 +105,10 @@ class PhotoLocationRepository:
                 "SELECT place_json FROM reverse_geocode_cache WHERE gps_key=? AND provider=? AND language=? AND version=?",
                 (coordinate_key(latitude, longitude), provider, language, PLACE_VERSION),
             ).fetchone()
-        return PhotoPlace.from_dict(json.loads(row["place_json"])) if row else None
+        try:
+            return PhotoPlace.from_dict(json.loads(row["place_json"])) if row else None
+        except (ValueError, TypeError):
+            return None
 
     def cache(self, latitude, longitude, place: PhotoPlace, *, provider: str, language: str) -> None:
         # Empty coverage is cached too; transient HTTP failures are never cached.

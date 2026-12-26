@@ -158,10 +158,13 @@ def evaluate_local_quality(
         _value(row, "exclusion_status", "")
     ) in {"manually_restored", "manually_excluded"}
     screenshot_threshold = {"conservative": 0.90, "balanced": 0.75, "aggressive": 0.60}.get(sensitivity, 0.90)
+    # A screen-shaped export is weak evidence. Require three independent
+    # families and a UI-like luminance distribution before applying sensitivity.
+    mixed_score = min(0.94, score + (0.12 if contrast >= 55 and exposure >= 0.30 else 0.0))
     checks = {
         "screenshot_strong": strong_screen,
         "screenshot_mixed_signal": (
-            not camera and family_count >= 3 and screenshot_score >= screenshot_threshold
+            not camera and family_count >= 3 and max(mixed_score, screenshot_score) >= screenshot_threshold
         ),
         "document_token_with_evidence": bool(document_token and (scanner_evidence or not camera)),
         # Laplacian variance alone can be low for intentionally smooth photos,
@@ -241,7 +244,7 @@ def evaluate_local_quality(
             "camera_metadata": camera,
             "software": software[:256],
             "screenshot_likelihood": screenshot_score,
-            "screenshot_signal_score": round(score, 2),
+            "screenshot_signal_score": round(mixed_score, 2),
             "screenshot_independent_signals": family_count,
             "blur": blur,
             "contrast": contrast,

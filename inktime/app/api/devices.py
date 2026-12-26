@@ -259,6 +259,12 @@ def _validated_device_fields(
 @login_required
 def devices_page():
     settings = current_app.extensions["inktime_settings_repository"]
+    # Expiring a re-pair request can revoke a device. Read the list afterwards.
+    pending_pairings = (
+        current_app.extensions["inktime_device_pairing_service"].pending_for_admin()
+        if getattr(g, "user", None) is not None and g.user["role"] == "administrator"
+        else []
+    )
     devices = [dict(device) for device in _repository().list()]
     schedules = current_app.extensions["inktime_offline_schedule_repository"]
     for device in devices:
@@ -267,11 +273,6 @@ def devices_page():
             device["offline_downloads"] = schedules.download_summary(
                 str(device["id"]), target_date=today, config_version=int(device["config_version"])
             )
-    pending_pairings = (
-        current_app.extensions["inktime_device_pairing_service"].pending_for_admin()
-        if getattr(g, "user", None) is not None and g.user["role"] == "administrator"
-        else []
-    )
     return render_template(
         "devices.html",
         devices=devices,
@@ -529,7 +530,10 @@ def update_device(device_id: str):
         abort(404)
     applied = int(updated["acked_config_version"]) >= int(updated["config_version"])
     recommended_action = None
-    if str(updated["delivery_mode"] or "legacy_online") != "stock_compat" and not applied:
+    if updated["offline_schedule_capability_state"] == "legacy_ambiguous" and updated["delivery_mode"] == "inktime_offline_schedule":
+        recommended_action = "confirm_capability_by_repairing"
+        applied = False
+    elif str(updated["delivery_mode"] or "legacy_online") != "stock_compat" and not applied:
         recommended_action = "hold_key1_for_sync"
     return {
         "status": "ok",
@@ -655,6 +659,7 @@ def latest_release():
         assignment = authorization.test_assignment
         manifest["test_delivery"] = {
             "mode": assignment["delivery"],
+            "assigned_at": assignment["assigned_at"],
             "one_time": bool(assignment["one_time"]),
             "restore_formal": bool(assignment["restore_formal"]),
         }
@@ -714,6 +719,9 @@ def stock_photopainter_display(device_id: str):
     if host is None:
         abort(409, description="DEVICE-009 尚未設定 Stock Host")
     payload = _json_payload("DEVICE-009", maximum_bytes=16 * 1024)
+    expected = payload.get("config_version")
+    if type(expected) is not int or expected != int(device["config_version"]):
+        abort(409, description="DEVICE-CONFIG-CONFLICT 請重新載入並確認 Stock 目標")
     release_id = str(payload.get("release_id", "")).strip()
     file_name = str(payload.get("file_name", "")).strip()
     transport = str(payload.get("transport", "formal")).strip()
@@ -765,24 +773,31 @@ def stock_photopainter_display(device_id: str):
         )
         abort(409, description=str(exc))
     except StockTransportError as exc:
-        _repository().record_stock_upload_event(
-            device_id,
-            release_id=release_id,
-            file_name=file_name,
-            payload_bytes=0,
-            status_code=None,
-            upload_accepted=False,
-            error_code=exc.code,
-        )
-        abort(502, description=str(exc))
-    _repository().record_stock_upload_event(
-        device_id,
-        release_id=release_id,
-        file_name=file_name,
-        payload_bytes=int(result["size"]),
-        status_code=int(result["http_status"]),
-        upload_accepted=bool(result["upload_accepted"]),
-    )
+        sent = exc.code not in {"connect_failed", "connect_timeout"}
+        accepted = (200 <= exc.status < 300) if exc.status else (None if sent else False)
+        message = ("傳送結果未知，請先查看裝置，勿直接重送。" if accepted is None else
+                   "裝置已接受，回應內容不完整，請查看裝置。" if accepted else
+                   f"裝置回拒 HTTP {exc.status}" if exc.status else "無法連線，尚未送出。")
+        try:
+            _repository().record_stock_upload_event(
+                device_id, release_id=release_id, file_name=file_name,
+                payload_bytes=0, status_code=exc.status, upload_accepted=accepted, error_code=exc.code,
+            )
+        except Exception:
+            current_app.logger.exception("Stock event missing device=%s release=%s status=%s code=%s",
+                                         device_id, release_id, exc.status, exc.code)
+        return {"message": message, "error_code": exc.code, "http_status": exc.status,
+                "upload_accepted": accepted, "display_completed": False, "release_id": release_id,
+                "warning": message}, 202 if accepted else 502
+    if not result["upload_accepted"]:
+        result = dict(result, message=f"裝置回拒 HTTP {result['http_status']}，請核對裝置。")
+    receipt: dict = dict(release_id=release_id, file_name=file_name, payload_bytes=int(result["size"]),
+                   status_code=int(result["http_status"]), upload_accepted=bool(result["upload_accepted"]))
+    try:
+        _repository().record_stock_upload_event(device_id, **receipt)
+    except Exception:
+        current_app.logger.exception("Stock event missing, replay event only device=%s receipt=%r", device_id, receipt)
+        result = dict(result, event_recorded=False, warning="圖片傳輸結果已知，事件未記錄。請依伺服器日誌補記，勿重傳圖片。")
     return result, 202 if result["upload_accepted"] else 502
 
 
@@ -811,11 +826,11 @@ def prepare_offline_schedule(device_id: str):
 def replace_offline_schedule_slot(device_id: str, schedule_id: str, slot_index: int):
     payload = _json_payload("DEVICE-008", maximum_bytes=32 * 1024)
     release_id = str(payload.get("release_id", "")).strip()
-    expected = payload.get("expected_config_version")
     try:
-        expected_version = None if expected is None else int(expected)
-    except (TypeError, ValueError):
-        abort(400, description="DEVICE-008 expected_config_version 必須是整數")
+        expected_version = optional_json_int(payload, "expected_config_version", minimum=0,
+                                             maximum=2_147_483_647, error_prefix="DEVICE-008")
+    except ValueError as exc:
+        abort(400, description=str(exc))
     try:
         return _offline_schedules().replace_slot(
             device_id=device_id,
@@ -1002,10 +1017,13 @@ def device_offline_schedule():
     next_target_day = target_day + timedelta(days=1)
     next_target_start = datetime.combine(next_target_day, time.min, tzinfo=snapshot_zone)
     next_target_start_epoch = int(next_target_start.astimezone(timezone.utc).timestamp())
-    first_next_slot = OfflineScheduleRepository._show_at(
-        next_target_day, schedule_times[0], timezone_name
-    )
-    next_first_slot_epoch = int(datetime.fromisoformat(first_next_slot).timestamp())
+    snapshot = device_projection.get("snapshot_json") or {}
+    next_first_slot_epoch = snapshot.get("next_first_slot_epoch")
+    if type(next_first_slot_epoch) is not int or next_first_slot_epoch < next_target_start_epoch:
+        # Pre-upgrade snapshots did not freeze the next day's effective clock.
+        next_times = _offline_schedules().times_for_date(next_target_day, schedule_times)
+        first_next_slot = OfflineScheduleRepository._show_at(next_target_day, next_times[0], timezone_name)
+        next_first_slot_epoch = int(datetime.fromisoformat(first_next_slot).timestamp())
     try:
         normalized_sync_strategy, normalized_sync_time = normalize_sync_strategy(
             str(sync_strategy), sync_time
@@ -1096,7 +1114,10 @@ def release_file(release_id: str, filename: str):
     _repository().record_download(device["id"], release_id, True)
     if filename.endswith(".bin") and authorization.source == "test_assignment":
         # 只前進到 payload_downloaded；不會在 HTTP 傳輸階段 consumed。
-        service.test_store.mark_downloaded(str(device["id"]), release_id)
+        service.test_store.mark_downloaded(
+            str(device["id"]), release_id,
+            assigned_at=(authorization.test_assignment or {}).get("assigned_at"), digest=entry["sha256"],
+        )
     log_event(
         LOGGER,
         logging.DEBUG,
@@ -1114,6 +1135,24 @@ def release_file(release_id: str, filename: str):
 def report_status():
     device = authenticate_device_request()
     payload = _json_payload("DEVICE-004")
+
+    if "test_display_result" in payload:
+        result = payload["test_display_result"]
+        if (not isinstance(result, dict)
+                or any(not isinstance(result.get(k), str) or len(result[k]) > limit for k, limit in
+                       (("assigned_at", 64), ("release_id", 128), ("sha256", 64), ("error_code", 64)))
+                or not result["assigned_at"] or not result["release_id"]
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", result["sha256"])
+                or type(result.get("display_updated")) is not bool
+                or bool(result["error_code"]) == result["display_updated"]):
+            abort(400, description="DEVICE-004 測試顯示結果不合法")
+        try:
+            disposition = DeviceTestReleaseStore(current_app.config["INKTIME_RELEASE_DIR"]).apply_display_result(
+                str(device["id"]), str(device["panel_profile"]), result,
+            )
+        except ValueError as exc:
+            abort(409, description=str(exc))
+        return {"status": disposition, "assigned_at": result["assigned_at"], "release_id": result["release_id"]}
 
     def optional_int(key: str, minimum: int, maximum: int) -> int | None:
         try:

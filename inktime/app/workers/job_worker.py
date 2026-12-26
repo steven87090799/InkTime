@@ -318,7 +318,7 @@ class BoundedJobWorker:
                             if self.result_callback:
                                 self.result_callback(result)
                             self.repository.complete_item(
-                                job_id, str(completed_id), dict(result), float(cost), self.worker_id
+                                job_id, str(completed_id), dict(result), float(cost), worker_id=self.worker_id
                             )
                         else:
                             self._record_failure(job_id, item_id, JobChildError(str(message[1])))
@@ -407,12 +407,12 @@ class BoundedJobWorker:
                 self._provider_rejection_streak = 0
                 if future in timed_out:
                     self.repository.record_late_completion(
-                        job_id, completed_id, result, cost, self.worker_id
+                        job_id, completed_id, result, cost, worker_id=self.worker_id
                     )
                 else:
                     if self.result_callback:
                         self.result_callback(result)
-                    self.repository.complete_item(job_id, completed_id, result, cost, self.worker_id)
+                    self.repository.complete_item(job_id, completed_id, result, cost, worker_id=self.worker_id)
             self._record_processed()
 
         try:
@@ -436,14 +436,17 @@ class BoundedJobWorker:
                     break
 
                 budget = job["budget_limit"]
-                if budget is not None and float(budget) > 0 and float(job["spent"]) >= float(budget):
+                at_limit = budget is not None and float(budget) > 0 and float(job["spent"]) >= float(budget)
+                if at_limit and not futures:
+                    if self._finalize_if_done(job_id):
+                        break
                     self.repository.transition(
                         job_id, {"running", "retrying"}, "budget_exceeded", "budget_exceeded"
                     )
                     break
 
                 if (
-                    not timeout_triggered
+                    not timeout_triggered and not at_limit
                     and not self.stop_event.is_set()
                     and job["status"] in {"running", "retrying"}
                     and len(futures) < dispatch_capacity

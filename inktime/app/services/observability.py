@@ -180,8 +180,14 @@ class ObservabilityService:
         cutoff = (now - self._PROVIDER_WINDOW).isoformat()
         with self.database.session() as c:
             rows = c.execute(
-                "SELECT provider,status,error_code,completed_at,started_at FROM api_usage WHERE COALESCE(completed_at,started_at)>=? ORDER BY id DESC LIMIT 200",
-                (cutoff,),
+                """WITH recent AS (
+                   SELECT provider,status,error_code,completed_at,started_at,
+                          row_number() OVER (PARTITION BY provider ORDER BY
+                            julianday(COALESCE(completed_at,started_at)) DESC,id DESC) position
+                   FROM api_usage WHERE julianday(COALESCE(completed_at,started_at))
+                     BETWEEN julianday(?) AND julianday(?)
+                   ) SELECT * FROM recent WHERE position<=200 ORDER BY provider,position""",
+                (cutoff, now.isoformat()),
             ).fetchall()
         by_provider: dict[str, list] = {}
         for row in rows:
@@ -221,15 +227,20 @@ class ObservabilityService:
                         "recommended_page": "/providers",
                     },
                 )
-        # A pending queue with a recently failing provider is a cooldown symptom, not a second state machine.
         with self.database.session() as c:
-            pending = int(
-                c.execute(
-                    "SELECT COUNT(*) FROM job_items WHERE status='pending' AND available_at<?",
-                    ((now - timedelta(minutes=15)).isoformat(),),
-                ).fetchone()[0]
-            )
-        if pending and active:
+            pending = c.execute(
+                """SELECT j.id FROM jobs j JOIN json_each(
+                     CASE WHEN json_valid(j.analysis_spec_json) THEN j.analysis_spec_json ELSE '{}' END,'$.provider_route'
+                   ) r LEFT JOIN provider_quota_routes m ON m.provider_id=CASE WHEN r.type='object'
+                     THEN COALESCE(json_extract(r.value,'$.provider_id'),json_extract(r.value,'$.id')) END
+                   LEFT JOIN provider_quota_state s ON s.scope=m.scope
+                   WHERE j.kind='analysis' AND j.status IN ('running','retrying') AND j.strategy!='local'
+                   AND EXISTS (SELECT 1 FROM job_items i WHERE i.job_id=j.id AND i.status='pending'
+                               AND julianday(i.available_at)<julianday(?))
+                   GROUP BY j.id HAVING MIN(COALESCE(s.circuit_until,0))>? LIMIT 1""",
+                ((now - timedelta(minutes=15)).isoformat(), now.timestamp()),
+            ).fetchone()
+        if pending:
             self.alert(
                 "provider",
                 "AI-PROVIDER-COOLDOWN-STUCK",
@@ -241,19 +252,25 @@ class ObservabilityService:
             self.recover("provider", "AI-PROVIDER-COOLDOWN-STUCK", "Provider 冷卻等待已結束")
         with self.database.session() as c:
             unresolved = c.execute(
-                "SELECT fingerprint FROM job_errors WHERE component='provider' AND error_code LIKE 'AI-PROVIDER-%' AND resolved_at IS NULL"
+                "SELECT fingerprint,last_seen_at FROM job_errors WHERE component='provider' AND error_code LIKE 'AI-PROVIDER-%' AND resolved_at IS NULL"
             ).fetchall()
         for row in unresolved:
             for provider, code in list(active):
                 if hashlib.sha256(f"provider:{code}:{provider}".encode()).hexdigest() == row["fingerprint"]:
                     break
             else:
-                # Success after the failing window or a healthy test arriving later is recovery.
+                # Neither an empty window nor an expired failure is evidence of recovery.
+                seen = self._parse(row["last_seen_at"])
+                if seen is None:
+                    continue
                 for provider in by_provider:
                     for code in ("AI-PROVIDER-TIMEOUT", "AI-PROVIDER-RATE-LIMIT", "AI-PROVIDER-UNAVAILABLE"):
                         if (
                             hashlib.sha256(f"provider:{code}:{provider}".encode()).hexdigest()
                             == row["fingerprint"]
+                            and any(str(event["status"]).lower() in {"ok", "success", "completed"}
+                                    and (self._parse(event["completed_at"] or event["started_at"]) or seen) > seen
+                                    for event in by_provider[provider])
                         ):
                             self.recover(
                                 "provider", code, f"Provider {provider} 已恢復成功請求", subject=provider
@@ -262,16 +279,39 @@ class ObservabilityService:
     def _check_releases(self, now: datetime) -> None:
         staged_cutoff = (now - timedelta(minutes=20)).isoformat()
         with self.database.session() as c:
+            cursor = c.execute("SELECT value_json FROM observability_state WHERE key='release_cursor'").fetchone()
+            after = json.loads(cursor[0]) if cursor else ""
             rows = c.execute(
-                "SELECT id,status,created_at,failure_reason,reconciliation_status FROM releases WHERE status IN ('staged','staged_failed') OR reconciliation_status NOT IN ('ok','payload_pruned') ORDER BY created_at DESC LIMIT 100"
+                """SELECT id,status,created_at,failure_reason,reconciliation_status FROM releases
+                   WHERE status IN ('staged','staged_failed') OR lower(failure_reason) LIKE '%rollback%'
+                      OR reconciliation_status NOT IN ('ok','applied','skipped','payload_pruned')
+                   ORDER BY id<=?,id LIMIT 100""", (after,),
             ).fetchall()
-            known_ids = [
-                str(row[0])
-                for row in c.execute("SELECT id FROM releases WHERE status IN ('published','superseded') "
-                    "AND reconciliation_status IN ('ok','applied','skipped','payload_pruned') "
-                    "AND COALESCE(failure_reason,'')='' ORDER BY created_at DESC LIMIT 1000").fetchall()
-            ]
-        known_ids = list(dict.fromkeys([*known_ids, *(str(row["id"]) for row in rows)]))
+            if rows:
+                c.execute(
+                    """INSERT INTO observability_state(key,value_json,updated_at) VALUES ('release_cursor',?,?)
+                       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                    (json.dumps(rows[-1]["id"]), now.isoformat()),
+                )
+            unresolved = c.execute(
+                "SELECT fingerprint,error_code,monitor_subject FROM job_errors "
+                "WHERE component='release' AND resolved_at IS NULL"
+            ).fetchall()
+            known_ids = {str(r["id"]) for r in rows}
+            subjects = {r["monitor_subject"] for r in unresolved if r["monitor_subject"]}
+            legacy = {r["fingerprint"] for r in unresolved if not r["monitor_subject"]}
+            codes = ("RELEASE-STUCK", "RELEASE-VALIDATION-FAILED", "RELEASE-POINTER-DRIFT", "RELEASE-ROLLBACK-FAILED")
+            if legacy:
+                for rid, in c.execute("SELECT id FROM releases"):
+                    if any(hashlib.sha256(f"release:{code}:{rid}".encode()).hexdigest() in legacy for code in codes):
+                        subjects.add(rid)
+            if subjects - known_ids:
+                rows.extend(c.execute(
+                    """SELECT id,status,created_at,failure_reason,reconciliation_status FROM releases
+                       WHERE id IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(list(subjects - known_ids)),),
+                ))
+            known_ids = {str(r["id"]) for r in rows}
         active: set[tuple[str, str]] = set()
         for row in rows:
             release_id, status = str(row["id"]), str(row["status"])
@@ -324,22 +364,12 @@ class ObservabilityService:
                     subject=release_id,
                     details={"retryable": False, "recommended_page": "/errors"},
                 )
-        with self.database.session() as c:
-            errors = c.execute(
-                "SELECT fingerprint FROM job_errors WHERE component='release' AND resolved_at IS NULL"
-            ).fetchall()
-        for row in errors:
-            for release_id in known_ids:
-                for code in (
-                    "RELEASE-STUCK",
-                    "RELEASE-VALIDATION-FAILED",
-                    "RELEASE-POINTER-DRIFT",
-                    "RELEASE-ROLLBACK-FAILED",
-                ):
-                    if (release_id, code) not in active and hashlib.sha256(
-                        f"release:{code}:{release_id}".encode()
-                    ).hexdigest() == row["fingerprint"]:
-                        self.recover("release", code, "Release 已發布、修復或安全回滾", subject=release_id)
+        fingerprints = {r["fingerprint"] for r in unresolved}
+        for release_id in known_ids:
+            for code in codes:
+                if ((release_id, code) not in active and
+                        hashlib.sha256(f"release:{code}:{release_id}".encode()).hexdigest() in fingerprints):
+                    self.recover("release", code, "Release 已發布、修復或安全回滾", subject=release_id)
 
     def _check_schedules(self, now: datetime) -> None:
         with self.database.session() as c:
@@ -405,9 +435,17 @@ class ObservabilityService:
             return now >= assigned + timedelta(hours=30)
 
     def _check_devices(self, now: datetime) -> None:
+        cursor = ""
+        while True:
+            cursor = self._check_device_page(now, cursor)
+            if not cursor:
+                break
+
+    def _check_device_page(self, now: datetime, cursor: str) -> str:
         with self.database.session() as c:
             rows = c.execute(
-                "SELECT d.id,d.enabled,d.schedule,d.timezone,d.last_download_at,d.last_seen_at,d.last_release_id,d.download_failure_count,d.config_version,d.acked_config_version,d.delivery_mode,r.release_id,r.assigned_at FROM device_render_releases r JOIN devices d ON d.id=r.device_id WHERE d.enabled=1 LIMIT 200"
+                "SELECT d.id,d.enabled,d.schedule,d.timezone,d.last_download_at,d.last_seen_at,d.last_release_id,d.download_failure_count,d.config_version,d.acked_config_version,d.delivery_mode,r.release_id,r.assigned_at FROM device_render_releases r JOIN devices d ON d.id=r.device_id WHERE d.enabled=1 AND d.id>? ORDER BY d.id LIMIT 200",
+                (cursor,),
             ).fetchall()
             due_rows = [
                 row
@@ -534,6 +572,8 @@ class ObservabilityService:
             elif downloaded:
                 self.recover("device", "DEVICE-DISPLAY-FAILED", "裝置下載已恢復", subject=device)
 
+        return str(rows[-1]["id"]) if len(rows) == 200 else ""
+
     def alert(self, component, code, message, *, job_id=None, severity="WARNING", subject="", details=None):
         severity = str(severity).upper()
         priorities = {"DEBUG": 0, "INFO": 1, "WARNING": 2, "ERROR": 3, "CRITICAL": 4}
@@ -559,8 +599,9 @@ class ObservabilityService:
                     recorded = True
             else:
                 c.execute(
-                    "INSERT INTO job_errors(job_id,component,error_code,fingerprint,severity,message,first_seen_at,last_seen_at) VALUES (?,?,?,?,?,?,?,?)",
-                    (job_id, component, code, fp, severity.lower(), redact_text(message)[:1000], now, now),
+                    "INSERT INTO job_errors(job_id,component,error_code,fingerprint,severity,message,first_seen_at,last_seen_at,monitor_subject) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (job_id, component, code, fp, severity.lower(), redact_text(message)[:1000], now, now,
+                     subject if component == "release" else None),
                 )
                 recorded = True
         if recorded:
@@ -576,10 +617,10 @@ class ObservabilityService:
                 "SELECT id FROM job_errors WHERE fingerprint=? AND resolved_at IS NULL", (fp,)
             ).fetchone()
             if row:
-                c.execute(
-                    "UPDATE job_errors SET resolved_at=?,resolution_note=? WHERE id=?",
+                row = c.execute(
+                    "UPDATE job_errors SET resolved_at=?,resolution_note=? WHERE id=? AND resolved_at IS NULL",
                     (now, resolution_note, row["id"]),
-                )
+                ).rowcount
         if row:
             self.record("INFO", component, "recovered", message, error_code=code)
 
@@ -625,7 +666,9 @@ class ObservabilityService:
                         (budget - deleted,),
                     )
                 remaining = int(c.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0])
-                capacity_blocked = remaining > max_rows
+                capacity_blocked = remaining > max_rows and not c.execute(
+                    "SELECT 1 FROM activity_events WHERE severity COLLATE NOCASE IN ('DEBUG','INFO') LIMIT 1"
+                ).fetchone()
             c.execute(
                 "INSERT INTO observability_state(key,value_json,updated_at) VALUES ('cleanup','{}',?) ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at",
                 (now.isoformat(),),
@@ -637,3 +680,5 @@ class ObservabilityService:
                 "Activity 已達上限，但未解決的重要事件受到保留保護",
                 details={"retryable": False, "recommended_page": "/activity"},
             )
+        else:
+            self.recover("observability", "ACTIVITY-CAPACITY-PROTECTED", "容量已恢復或可於後續批次繼續清理")

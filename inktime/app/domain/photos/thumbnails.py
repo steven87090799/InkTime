@@ -20,6 +20,16 @@ from inktime.app.domain.photos.formats import (
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_atime_ns, stat.st_ctime_ns
+
+
+class _Inventory(list):
+    def __init__(self):
+        super().__init__()
+        self.identity = {}
+
+
 class ThumbnailCache:
     ALLOWED_SIZES = DERIVATIVE_SIZES
     LOCK_SHARDS = 256
@@ -73,6 +83,8 @@ class ThumbnailCache:
 
     @staticmethod
     def _validate(path: Path, size: int) -> bool:
+        if path.is_symlink():
+            return False
         try:
             with Image.open(path) as image:
                 if image.format != "JPEG":
@@ -113,8 +125,7 @@ class ThumbnailCache:
         temporary: Path | None = None
         if destination.is_file() and self._validate(destination, size):
             # Cache hits refresh recency for cleanup without rewriting the generated thumbnail.
-            cached_stat = destination.stat()
-            os.utime(destination, ns=(time.time_ns(), cached_stat.st_mtime_ns))
+            os.utime(destination, None)
             return destination
         if destination.exists():
             destination.unlink()
@@ -127,7 +138,7 @@ class ThumbnailCache:
         temporary = Path(handle.name)
         handle.close()
         try:
-            with load_rgb(source, size) as image:
+            with load_rgb(source, size, expected_content_sha256=normalized_hash) as image:
                 image.save(temporary, format=DERIVATIVE_FORMAT, quality=AI_IMAGE_JPEG_QUALITY, optimize=True)
             if self._content_sha256(source) != normalized_hash:
                 raise ImageSourceError("THUMB-004", "原始照片內容已在縮圖建立期間改變", 409)
@@ -165,14 +176,27 @@ class ThumbnailCache:
     @contextmanager
     def acquire_existing(self, content_hash: str, size: int):
         """Read a retained preview without requiring or recreating the original."""
-        for candidate_size in sorted(self.ALLOWED_SIZES, reverse=True):
-            if candidate_size > size:
-                continue
-            _, destination = self._destination(content_hash, candidate_size)
-            with self._generation_lock(destination.stem) as acquired:
-                assert acquired
-                if destination.is_file() and self._validate(destination, candidate_size):
-                    yield destination
+        normalized, _ = self._destination(content_hash, size)
+        sizes = sorted(self.ALLOWED_SIZES, key=lambda n: (n > size, abs(size - n)))
+        for version in (f"-{DERIVATIVE_VERSION}", "-v1", ""):
+            for candidate_size in sizes:
+                destination = self.root / f"{normalized}{version}-{candidate_size}.jpg"
+                with self._generation_lock(destination.stem) as acquired:
+                    assert acquired
+                    if (destination.is_symlink() or not destination.is_file()
+                            or not self._validate(destination, candidate_size)):
+                        continue
+                    os.utime(destination, None)
+                    if candidate_size <= size:
+                        yield destination
+                    else:
+                        # Only a bounded, validated retained JPEG is decoded.
+                        with tempfile.TemporaryDirectory(dir=self.root) as work:
+                            small = Path(work) / "thumbnail.jpg"
+                            with Image.open(destination) as image:
+                                image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                                image.convert("RGB").save(small, format="JPEG", quality=AI_IMAGE_JPEG_QUALITY)
+                            yield small
                     return
         yield None
 
@@ -194,101 +218,127 @@ class ThumbnailCache:
 
     def inventory(self, *, limit: int | None = None) -> list[tuple[Path, int, float, int, str]]:
         """Read cache metadata once so callers can bound their DB lookup."""
-        entries: list[tuple[Path, int, float, int, str]] = []
+        entries = _Inventory()
         maximum = None if limit is None else max(1, int(limit))
         for path in self.root.glob("*.jpg"):
-            if not path.is_file():
+            try:
+                if not path.is_file() or path.is_symlink():
+                    continue
+                stat = path.stat()
+            except FileNotFoundError:
                 continue
-            stat = path.stat()
+            entries.identity[path] = _identity(stat)
             stem = path.stem.split("-", 1)[0].casefold()
-            size_text = path.stem.rsplit("-", 1)[-1]
-            size = int(size_text) if size_text.isdigit() else 0
-            entries.append((path, stat.st_size, stat.st_atime, size, stem))
+            parsed = re.fullmatch(r"[a-f0-9]{64}(?:-v[12])?-(512|1024|1600)", path.stem)
+            size = int(parsed[1]) if parsed else 0
+            # Only generation and real use touch mtime. Maintenance JPEG
+            # validation can change atime even on a read-only descriptor.
+            entries.append((path, stat.st_size, stat.st_mtime, size, stem))
             if maximum is not None and len(entries) >= maximum:
                 break
         return entries
 
+    def _keep_preview(self, path: Path, stem: str) -> bool:
+        # Keep one readable 512px copy, preferring the same versions as
+        # acquire_existing. Without a valid basic copy preserve larger previews.
+        for suffix in (f"-{DERIVATIVE_VERSION}", "-v1", ""):
+            candidate = self.root / f"{stem}{suffix}-512.jpg"
+            if candidate == path:
+                return True
+            if self._validate(candidate, 512):
+                return False
+        return True
+
     def estimate_cleanup(self, *, max_bytes: int, retention_days: int, active_hashes: set[str]) -> dict:
-        candidates = self._cleanup_candidates(max_bytes, retention_days, active_hashes)
-        return {
-            "files": len(candidates),
-            "bytes": sum(path.stat().st_size for path in candidates if path.exists()),
-        }
+        inventory = self.inventory()
+        candidates, checked = self._cleanup_candidates(
+            max_bytes, retention_days, active_hashes, inventory, 500, "estimate"
+        )
+        return {"files": len(candidates), "bytes": sum(row[1] for row in candidates),
+                "checked": checked, "inventory": len(inventory)}
 
     def cleanup(
-        self,
-        *,
-        max_bytes: int,
-        retention_days: int,
-        active_hashes: set[str],
-        max_files_per_run: int = 500,
-        max_bytes_per_run: int = 512 * 1024 * 1024,
+        self, *, max_bytes: int, retention_days: int, active_hashes: set[str],
+        max_files_per_run: int = 500, max_bytes_per_run: int = 512 * 1024 * 1024,
         inventory: list[tuple[Path, int, float, int, str]] | None = None,
+        retained_lookup=None,
     ) -> dict:
         with self._cleanup_lock() as acquired:
             if not acquired:
                 return {"files": 0, "bytes": 0, "skipped": "cleanup_locked"}
-            candidates = self._cleanup_candidates(
-                max_bytes, retention_days, active_hashes, inventory=inventory
-            )
-            removed = 0
-            released = 0
-            for path in candidates:
-                if removed >= max(1, int(max_files_per_run)) or released >= max(1, int(max_bytes_per_run)):
-                    break
+            entries = inventory if inventory is not None else self.inventory()
+            limit = max(1, int(max_files_per_run))
+            candidates, _ = self._cleanup_candidates(max_bytes, retention_days, active_hashes, entries, limit, "cleanup")
+            removed = released = 0
+            for path, length, _, size, stem, identity in candidates[:limit]:
+                if released + length > max(1, int(max_bytes_per_run)):
+                    continue
                 try:
-                    cache_key = path.stem
-                    with self._generation_lock(cache_key, blocking=False) as acquired:
-                        if not acquired:
+                    with self._generation_lock(path.stem, blocking=False) as acquired:
+                        if not acquired or path.is_symlink() or _identity(path.stat()) != identity:
                             continue
-                        released += path.stat().st_size
+                        retained = retained_lookup([stem]) if retained_lookup else active_hashes
+                        if stem in retained and size in self.ALLOWED_SIZES:
+                            if self._validate(path, size) and self._keep_preview(path, stem):
+                                continue
                         path.unlink()
+                        released += length
                         removed += 1
                 except FileNotFoundError:
                     continue
             return {"files": removed, "bytes": released}
 
-    def _cleanup_candidates(
-        self,
-        max_bytes: int,
-        retention_days: int,
-        active_hashes: set[str],
-        *,
-        inventory: list[tuple[Path, int, float, int, str]] | None = None,
-    ) -> list[Path]:
-        max_bytes = max(0, int(max_bytes))
+    def _cleanup_candidates(self, max_bytes, retention_days, active_hashes, inventory, limit, mode):
         retention_seconds = max(0, int(retention_days)) * 86400
         now = time.time()
-        entries: list[tuple[Path, int, float, int, bool]] = []
-        for path, bytes_used, accessed, size, stem in (
-            inventory if inventory is not None else self.inventory()
-        ):
-            orphan = (
-                not _SHA256.fullmatch(stem)
-                or stem not in active_hashes
-                or size not in self.ALLOWED_SIZES
-                or not self._validate(path, size)
-            )
-            entries.append((path, bytes_used, accessed, size, orphan))
-        selected: list[Path] = []
-        total = sum(bytes_used for _, bytes_used, _, _, _ in entries)
-        # Preserve the basic 512px preview for every retained photo record,
-        # including missing sources. Other derivatives remain an evictable
-        # cache; the configured capacity is a soft limit for retained previews.
-        for path, bytes_used, accessed, _size, orphan in entries:
-            if not orphan and _size == 512:
-                continue  # Keep a basic preview while its photo record exists.
-            if orphan or (retention_seconds and now - accessed > retention_seconds):
-                selected.append(path)
-                total -= bytes_used
-        for path, bytes_used, _accessed, _size, _orphan in sorted(
-            entries, key=lambda entry: (-entry[3], entry[2])
-        ):
-            if total <= max_bytes:
-                break
-            if not _orphan and _size == 512:
+        # Persist a separate cursor across worker restarts. A preview never
+        # advances the real cleanup pass. Concurrent estimates are advisory.
+        cursor = self.lock_root / (mode + ".cursor")
+        try:
+            previous = cursor.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            previous = ""
+        ordered = sorted(inventory, key=lambda row: row[0].name)
+        start = next((i for i, row in enumerate(ordered) if row[0].name > previous), 0)
+        window = (ordered[start:] + ordered[:start])[:limit]
+        validate = {row[0] for row in window}
+        if window:
+            cursor.write_text(window[-1][0].name, encoding="utf-8")
+        entries = []
+        total = sum(row[1] for row in inventory)
+        selected = {}
+        checked = 0
+        for row in inventory:
+            path, length, accessed, size, stem = row
+            try:
+                stat = path.stat()
+                identity = getattr(inventory, "identity", {}).get(path, _identity(stat))
+                if identity != _identity(stat) or length != stat.st_size or accessed != stat.st_mtime:
+                    continue
+                orphan = not _SHA256.fullmatch(stem) or stem not in active_hashes or size not in self.ALLOWED_SIZES
+                if not orphan and path in validate:
+                    checked += 1
+                    orphan = not self._validate(path, size)
+                    after = _identity(path.stat())
+                    if identity[:4] != after[:4] or identity[-1] != after[-1]:
+                        continue
+                    identity = after
+                if not orphan:
+                    if path not in validate or self._keep_preview(path, stem):
+                        continue
+                    if size == 512:
+                        orphan = True
+                candidate = (*row, identity)
+                if orphan or (retention_seconds and now - accessed > retention_seconds):
+                    selected[path] = candidate
+                    total -= length
+                else:
+                    entries.append(candidate)
+            except FileNotFoundError:
                 continue
-            if path not in selected:
-                selected.append(path)
-                total -= bytes_used
-        return selected
+        for candidate in sorted(entries, key=lambda row: (-row[3], row[2])):
+            if total <= max(0, int(max_bytes)):
+                break
+            selected[candidate[0]] = candidate
+            total -= candidate[1]
+        return list(selected.values()), checked

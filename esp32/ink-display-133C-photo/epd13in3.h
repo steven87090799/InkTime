@@ -156,7 +156,7 @@ int EPD_13in3E_init()
 {
     Serial.print("\r\nEPD13in3E6");
     EPD_Reset();
-    EPD_WaitUntilIdle();
+    if (!EPD_WaitUntilIdle()) return -1;
 
     digitalWrite(PIN_SPI_CS_M, 0);
     EPD_SendCommand_13in3E6(0x74);
@@ -277,7 +277,7 @@ void EPD_13in3E_Show(void)
     EPD_CS_ALL(0);
     EPD_SendCommand_13in3E6(0x04); // POWER_ON
     EPD_CS_ALL(1);
-    EPD_WaitUntilIdle();
+    if (!EPD_WaitUntilIdle()) return;
 
     Serial.print("Write DRF \r\n");
     delay(50);
@@ -285,7 +285,7 @@ void EPD_13in3E_Show(void)
     EPD_SendCommand_13in3E6(0x12);
 	EPD_SendData_13in3E6(0x00);
     EPD_CS_ALL(1);
-    EPD_WaitUntilIdle();
+    if (!EPD_WaitUntilIdle()) return;
 
     Serial.print("Write POF \r\n");
     EPD_CS_ALL(0);

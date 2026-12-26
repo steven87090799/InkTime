@@ -12,6 +12,12 @@ from inktime.app.domain.analysis.scoring import SEMANTIC_SCORE_KIND
 from tests.unit.test_analysis_schema import valid_result
 
 
+@pytest.mark.parametrize("year", [2000, 2100, 2400])
+def test_explicit_leap_day_in_century_year(year):
+    expected = ("02-28", "non_leap_year_fallback") if year == 2100 else ("02-29", None)
+    assert LocalSelectionPolicy._effective_month_day(date(year, 2, 28), "02-29") == expected
+
+
 @pytest.mark.parametrize("mode", ["local_only", "local_with_manual_ai", "disabled"])
 def test_local_candidate_years_filter_before_the_bounded_pool(app, tmp_path, mode):
     root = tmp_path / "year-photos"
