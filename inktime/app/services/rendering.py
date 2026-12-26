@@ -23,7 +23,7 @@ from inktime.app.core.logging import log_event, should_log_rate_limited
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from inktime.app.core.paths import safe_join
-from inktime.app.domain.photos.formats import assert_source_content, load_rgb
+from inktime.app.domain.photos.formats import ImageSourceError, assert_source_content, load_rgb
 from inktime.app.db import Database
 from inktime.app.domain.photos import LocationResolver, parse_photo_date
 from inktime.app.domain.photos.places import place_date_label

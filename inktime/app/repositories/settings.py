@@ -5,6 +5,7 @@ from inktime.app.domain.photos.formats import MAX_FILE_BYTES, MAX_SOURCE_PIXELS,
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import base64
+import builtins
 from hashlib import sha256
 import json
 import math
@@ -2477,7 +2478,7 @@ class SecretStore:
             return None
         return self._decrypt(row["encrypted_value"])
 
-    def configured_keys(self, keys) -> set[str]:
+    def configured_keys(self, keys) -> builtins.set[str]:
         """Check the same decryption contract as get() in one bounded query."""
         with self.database.session() as connection:
             rows = connection.execute(
