@@ -25,7 +25,7 @@ UTIL_PACKAGES = {
     )
 } | {"bsdutils": "1:2.42.4-1", "login": "1:4.16.0-2+really2.42.4-1"}
 # DSA-6682-1: binary and source versions verified for amd64 and arm64
-# in the signed trixie-security snapshot 20261204T053000Z.
+# in the signed trixie-security snapshot 20261225T000000Z.
 OPENSSL_CVES = {"CVE-2026-107494", "CVE-2026-124709"}
 OPENSSL_FIXED_VERSION = "3.5.10-1~deb13u1"
 OPENSSL_PACKAGES = {
@@ -125,7 +125,7 @@ def build_vex(report: dict, image_id: str) -> dict:
             "Vendor fix: https://bugs.debian.org/1153063; "
             "https://security-tracker.debian.org/tracker/CVE-2026-76844"
             if code == "CVE-2026-76844" else
-            f"Exact signed Debian trixie-security 20261204T053000Z OpenSSL {OPENSSL_FIXED_VERSION} "
+            f"Exact signed Debian trixie-security 20261225T000000Z OpenSSL {OPENSSL_FIXED_VERSION} "
             f"source/binary versions; image {image_id}. "
             "Vendor fix: https://security-tracker.debian.org/tracker/DSA-6682-1; "
             f"https://security-tracker.debian.org/tracker/{code}"

@@ -20,7 +20,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 ROOT_DIR = Path(__file__).resolve().parents[1]
 # CI-only fixture; the production application never imports this module.
 sys.path.insert(0, str(ROOT_DIR / "scripts" / "ci"))
-from scheduler_heartbeat import fresh_scheduler
+from scheduler_heartbeat import SCHEDULER_WAIT_SECONDS, fresh_scheduler
 from persistence_fixture import (
     LAN_SOURCE_BYTES, LAN_SOURCE_ID, seed_lan_release_source,
     seed as seed_paid_state, verify as verify_paid_state,
@@ -279,12 +279,12 @@ def _initialize(state_path: Path) -> None:
     else:
         raise RuntimeError("LAN worker job timed out")
     heartbeat_start = datetime.now(timezone.utc)
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + SCHEDULER_WAIT_SECONDS
     while time.monotonic() < deadline:
         with browser.request("/health/detail") as response:
             if fresh_scheduler(json.load(response), heartbeat_start):
                 break
-        time.sleep(1)
+        time.sleep(5)
     else:
         raise RuntimeError("LAN scheduler heartbeat was not observed")
     logout_csrf = browser.csrf("/dashboard")

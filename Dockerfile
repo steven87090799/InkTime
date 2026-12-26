@@ -31,9 +31,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Runtime/upgrade acceptance remains covered by hosted image and NAS tests.
 ARG DEBIAN_SNAPSHOT=20261012T000000Z
 ARG DEBIAN_RUNTIME_SNAPSHOT=20261012T000000Z
-# DSA-6607-1 / DSA-6657-1 / DSA-6682-1: signed trixie-security
-# snapshot with APT, Zstandard and OpenSSL fixes for both target architectures.
-ARG DEBIAN_SECURITY_SNAPSHOT=20261204T053000Z
+# Signed trixie-security snapshot for APT, Zstandard, OpenSSL and
+# shadow (DSA-6714-1) on both target architectures.
+ARG DEBIAN_SECURITY_SNAPSHOT=20261225T000000Z
 # Keep the other reviewed package families on their original snapshot.
 # SQLite and fixed zlib share this reviewed, signed sid snapshot.
 ARG DEBIAN_SQLITE_SNAPSHOT=20261103T023120Z
@@ -106,6 +106,8 @@ RUN set -eux; \
         libuuid1 \
         libzstd1=1.5.7+dfsg-1+deb13u1 \
         login \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
         mount \
         ncurses-base \
         ncurses-bin \

@@ -14,7 +14,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
-from scheduler_heartbeat import fresh_scheduler
+from scheduler_heartbeat import SCHEDULER_WAIT_SECONDS, fresh_scheduler
 
 BASE_URL = os.environ.get("INKTIME_SMOKE_URL", "http://127.0.0.1:8765").rstrip("/")
 USERNAME = "compose-admin"
@@ -120,7 +120,7 @@ def main() -> int:
         raise RuntimeError("worker did not complete background scan before timeout")
 
     heartbeat_start = datetime.now(timezone.utc)
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + SCHEDULER_WAIT_SECONDS
     scheduler_seen = False
     while time.monotonic() < deadline:
         with request("/health/detail") as response:
@@ -128,7 +128,7 @@ def main() -> int:
         if fresh_scheduler(detail, heartbeat_start):
             scheduler_seen = True
             break
-        time.sleep(1)
+        time.sleep(5)
     if not scheduler_seen:
         raise RuntimeError("scheduler heartbeat was not observed")
     print("production compose smoke passed")

@@ -166,6 +166,6 @@ def test_openssl_attests_only_signed_debian_security_build(arch, name, code, ver
         assert statements[0]["status"] == "fixed"
         assert statements[0]["products"] == [{"@id": purl}]
         assert "DSA-6682-1" in statements[0]["status_notes"]
-        assert "20261204T053000Z" in statements[0]["status_notes"]
+        assert "20261225T000000Z" in statements[0]["status_notes"]
     package["SrcRelease"] = "1~deb13u0"
     assert build_vex(report, IMAGE)["statements"] == []
