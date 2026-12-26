@@ -324,6 +324,39 @@ def test_decode_rechecks_ctime_against_the_original_bytes(tmp_path, monkeypatch,
     assert len(set(reads)) == 1
 
 
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_unindexed_rgb_decode_verifies_bytes_on_ctime_drift(tmp_path, monkeypatch, rewrite):
+    source = tmp_path / "legacy.jpg"
+    make_image(source)
+    original = source.stat()
+    real_signature = formats._signature
+    real_decode = formats.bounded_rgb
+    tick = 0
+
+    def signature(info):
+        return (*real_signature(info)[:4], tick)
+
+    def decode(opened, size):
+        nonlocal tick
+        result = real_decode(opened, size)
+        if rewrite:
+            data = bytearray(source.read_bytes())
+            data[-3] ^= 1
+            source.write_bytes(data)
+            os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        tick += 1
+        return result
+
+    monkeypatch.setattr(formats, "_signature", signature)
+    monkeypatch.setattr(formats, "bounded_rgb", decode)
+    if rewrite:
+        with pytest.raises(formats.ImageSourceError, match="THUMB-004"):
+            formats.load_rgb(source)
+    else:
+        with formats.load_rgb(source) as image:
+            assert image.mode == "RGB"
+
+
 def test_scan_checks_dimensions_and_hashes_on_one_verified_open(tmp_path, monkeypatch):
     from inktime.app.workers.scanner import DiskPhoto, PhotoScanner
 

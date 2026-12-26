@@ -289,7 +289,9 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
 
 def load_rgb(path: Path, max_side: int | tuple[int, int] = 1600, *, expected_content_sha256: str | None = None) -> Image.Image:
     expected = str(expected_content_sha256 or "").casefold()
-    with safe_image_open(path, hash_source=bool(expected)) as opened:
+    # Legacy photos lack an indexed SHA. They still need a pre-decode digest
+    # to distinguish a metadata-only ctime change from a concurrent rewrite.
+    with safe_image_open(path, hash_source=True) as opened:
         if expected and opened.info["inktime_source_sha256"] != expected:
             raise ImageSourceError("THUMB-004", "原始照片內容與分析紀錄不符；請重新掃描", 409)
         return bounded_rgb(opened, max_side)
