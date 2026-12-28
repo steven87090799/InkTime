@@ -26,7 +26,7 @@
   <tr><th>照片資料夾</th><td>{{ diagnostics.libraries.readable }}／{{ diagnostics.libraries.configured }} 可讀</td></tr>
   <tr><th>Provider</th><td>{{ diagnostics.providers_enabled }} 個已啟用（連線測試請到模型頁）</td></tr>
   <tr><th>字型／發布</th><td>{{ diagnostics.fonts }} 個字型；latest {{ '存在' if diagnostics.release_latest else '尚未發布' }}</td></tr>
-  <tr><th>最後備份</th><td>{{ diagnostics.last_backup or '尚未備份' }}</td></tr>
+  <tr><th>最後備份</th><td>{{ diagnostics.last_backup or '尚未備份' }}<small>上次檢查 {{ diagnostics.backup_checked_at|human_datetime }} · <a href="?refresh=backups">重新檢查備份</a></small></td></tr>
   <tr><th>Docker</th><td>{{ '是；唯讀 Root 狀態由部署驗收確認' if diagnostics.docker else '否' }}</td></tr>
   <tr><th>Python</th><td>{{ diagnostics.python_version }}</td></tr>
   <tr><th>應用程式</th><td>{{ diagnostics.application_version }}／Git {{ diagnostics.git_revision }}／Build {{ diagnostics.build_time }}</td></tr>

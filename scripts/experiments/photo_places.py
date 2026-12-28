@@ -1,11 +1,12 @@
 """Offline feasibility/cost probe and explicit single-photo address experiment.
 
 Normal analysis, scanner and renderer never submit extra requests. Use a
-disposable copy of the database with Migration 71 for enrich/import-landmark.
+disposable copy of the database with Migration 71 for enrich, 84 for import-landmark (model results and landmark revisions).
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -44,13 +45,26 @@ def save_json(path, value):
         json.dump(value, stream, ensure_ascii=False, indent=2)
 
 
-def photo_row(database_path, photo_id):
+def photo_row(database_path, photo_id, *, landmark=False):
     if not database_path.is_file():
         raise ValueError("請指定已遷移到 71 的測試資料庫副本")
     with sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True) as connection:
         connection.row_factory = sqlite3.Row
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='photo_locations'").fetchone() is None:
-            raise ValueError("測試資料庫尚未完成 Migration 71；本工具不會自動遷移")
+        requirements = {
+            "photos": {"id", "sha256", "gps_lat", "gps_lon"},
+            "photo_locations": {"photo_id", "content_sha256", "gps_key", "place_json", "updated_at"},
+        }
+        if landmark:
+            requirements.update({
+                "model_analysis_results": {"analysis_snapshot_json", "content_sha256"},
+                "landmark_versions": {"content_sha256", "revision", "evidence_json", "updated_at"},
+            })
+        else:
+            requirements["reverse_geocode_cache"] = {"gps_key", "provider", "language", "version", "place_json", "updated_at"}
+        for table, columns in requirements.items():
+            present = {r[0] for r in connection.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+            if columns - present:
+                raise ValueError(f"請用已遷移至 {84 if landmark else 71} 的測試副本，缺少 {table} 必要欄位。本工具不會自動遷移")
         row = connection.execute("SELECT * FROM photos WHERE id=?", (photo_id,)).fetchone()
     if row is None:
         raise ValueError("找不到照片")
@@ -78,7 +92,7 @@ def enrich(args):
 def import_landmark(args):
     from inktime.app.domain.photos.places import coordinate_key
 
-    photo = photo_row(args.database, args.photo_id)
+    photo = photo_row(args.database, args.photo_id, landmark=True)
     if photo["sha256"] != args.expected_sha256 or coordinate_key(photo["gps_lat"], photo["gps_lon"]) != coordinate_key(args.latitude, args.longitude):
         raise ValueError("結果所屬的照片內容或 GPS 與目前照片不同")
     _, landmark = validate_location_experiment(read_json(args.result))
@@ -101,8 +115,9 @@ def probe(args):
     Image.new("RGB", (1024, 768), "#668e91").save(image)
     provider = OpenAICompatibleProvider(name="offline-place-probe", base_url="https://openrouter.ai/api/v1",
                                         api_key="", kind="openrouter", options={"require_parameters": True})
+    sample_version = "photo-analysis-v6-baseline-20261022"
     baseline = provider.build_analysis_request_body(image_path=image, model="openai/gpt-6-luna", detail="high", stage="single",
-                                                    max_tokens=1536, reasoning_effort="none")
+                                                    max_tokens=1536, reasoning_effort="none", prompt_version=sample_version)
     variants = {"no_hint": build_location_experiment(baseline),
                 "region_only": build_location_experiment(baseline, region_hint="臺北市信義區"),
                 "region_and_gps": build_location_experiment(baseline, region_hint="臺北市信義區", latitude=25.0330, longitude=121.5654)}
@@ -129,7 +144,8 @@ def probe(args):
                                                             reasoning_tokens=reasoning, input_rate=rates[0], output_rate=rates[1]), 4)
                         for reasoning in (0, 128, 512, 2000)}
                  for name, rates in RATES.items()}
-    result = {"date": "2026-10-22", "photos": 100_000, "measurements": measurements,
+    result = {"rates_date": "2026-10-22", "sample_version": sample_version,
+              "measured_at": datetime.now(timezone.utc).isoformat(), "max_tokens": 1536, "photos": 100_000, "measurements": measurements,
               "assumption": "new analysis already needed; same image and call; no extra reasoning measured; no cache discount",
               "image_requests_added": 0, "image_decodes_added": 0, "actual_api_calls": 0,
               "usd_rates_per_million": RATES, "usd_by_added_reasoning_tokens": estimates}

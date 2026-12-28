@@ -7,3 +7,6 @@
 衍生方式：scripts/build_taiwan_districts.py；保留多環孔洞，座標四捨五入至小數六位。
 授權：政府資料開放授權條款第1版 https://data.gov.tw/license
 本索引僅含公開行政區界線，不含使用者照片、GPS 或私人資料。
+
+衍生索引 nlsc-1120317-sanhe-v2 由封存的六位小數頂點重算外框，圖層與原始資料版本不變。
+衍生 ZIP SHA-256 為 671a3a71d48899f7a83710723342301c7c30e4f716ac83e0cb67cd9674187804

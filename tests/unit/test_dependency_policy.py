@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_dependency_policy import (
+    exact_requirement,
     pyproject_errors,
     requires_python_accepts_312,
 )
@@ -49,6 +50,9 @@ def test_requires_python_semantically_accepts_python_312(specifier):
 @pytest.mark.parametrize(
     "specifier",
     [
+        ">=3.11.9,<3.13",
+        ">=3.12,!=3.12.7,<3.13",
+        ">=3.12,!=3.13",
         ">=3.11",
         ">=3.100",
         ">=3.12,<3.12",
@@ -158,3 +162,9 @@ def test_runtime_locks_require_hashes_and_matching_direct_versions(tmp_path):
     assert runtime_lock_errors(lock, direct)
     lock.write_text("requests==2.33.0 --hash=sha256:" + "a" * 64 + "\n")
     assert runtime_lock_errors(lock, direct)
+
+
+@pytest.mark.parametrize("line", ["pkg==1.*", "pkg==1,!=1.2", "pkg===1", "pkg @ https://example.test"])
+def test_pin_must_be_one_exact_version(line):
+    assert exact_requirement(line) is None
+    assert exact_requirement('pkg[extra]==1.2.3; python_version >= "3.12"') is not None

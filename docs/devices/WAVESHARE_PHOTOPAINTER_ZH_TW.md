@@ -7,7 +7,9 @@
 
 ## 支援狀態
 
-InkTime 韌體 2.8.7 可用單一 compile-time Profile 切換既有 PCB 與 Waveshare
+InkTime 韌體 2.8.11 可用單一 compile-time Profile 切換既有 PCB 與 Waveshare
+
+[版本依據與實機驗收表](ESP32_GUIDE_ZH_TW.md#原始碼與實機驗收)
 ESP32-S3-PhotoPainter。使用者實際板與 Waveshare Rev2.0 原理圖都確認 PMIC 為 TG28；
 Enhanced runtime 不要求 microSD；這仍不代表 GPIO 喚醒、面板、電池或睡眠電流已完成
 InkTime 實機驗證。

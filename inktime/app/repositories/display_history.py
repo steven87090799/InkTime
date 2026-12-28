@@ -34,7 +34,7 @@ class DisplayHistoryRepository:
             )
             for rank, row in enumerate(candidates, 1):
                 snapshot = {key: row.get(key) for key in (
-                    "id", "relative_path", "captured_date", "captured_month_day", "display_count",
+                    "id", "sha256", "relative_path", "captured_date", "captured_month_day", "display_count",
                     "last_displayed_at", "selection_count", "last_selected_at", "match_type", "day_distance", "selection_score", "score_kind",
                     "seasonal_priority", "exposure_count", "content_last_exposure_at",
                 )}
@@ -101,7 +101,7 @@ class DisplayHistoryRepository:
                         """INSERT INTO photo_selection_candidates(run_id,photo_id,rank,selected,snapshot_json)
                         VALUES (?,?,?,1,?)""",
                         (run_id, identifier, next_rank, json.dumps({key: photo[key] for key in (
-                            "id", "relative_path", "captured_date", "display_count", "selection_count",
+                            "id", "sha256", "relative_path", "captured_date", "display_count", "selection_count",
                             "last_displayed_at", "last_selected_at", "captured_month_day",
                         )}, ensure_ascii=False)),
                     )
@@ -196,12 +196,13 @@ class DisplayHistoryRepository:
             if run is None:
                 return None
             rows = connection.execute(
-                "SELECT * FROM photo_selection_candidates WHERE run_id=? ORDER BY rank LIMIT ? OFFSET ?",
+                "SELECT c.*,p.sha256 current_sha FROM photo_selection_candidates c LEFT JOIN photos p ON p.id=c.photo_id "
+                "WHERE c.run_id=? ORDER BY c.rank LIMIT ? OFFSET ?",
                 (run_id, size, (number - 1) * size),
             ).fetchall()
             published_rows = connection.execute(
-                """SELECT photo_id,snapshot_json FROM photo_selection_candidates
-                WHERE run_id=? AND json_extract(snapshot_json,'$.id') IN (SELECT value FROM json_each(?))
+                """SELECT c.photo_id,c.snapshot_json,p.sha256 current_sha FROM photo_selection_candidates c LEFT JOIN photos p ON p.id=c.photo_id
+                WHERE c.run_id=? AND json_extract(snapshot_json,'$.id') IN (SELECT value FROM json_each(?))
                 ORDER BY rank""", (run_id, run["published_photo_ids_json"]),
             ).fetchall()
             releases = connection.execute(
@@ -213,10 +214,14 @@ class DisplayHistoryRepository:
                 LEFT JOIN devices d ON d.id=x.device_id WHERE x.run_id=?""", (run_id,),
             ).fetchall()
         published = json.loads(run["published_photo_ids_json"])
+
+        def same_content(row):
+            return len(str(row["current_sha"] or "")) == 64 and row["current_sha"] == json.loads(row["snapshot_json"]).get("sha256")
+
         return {
             **dict(run), "context": json.loads(run["context_json"]), "published_photo_ids": published,
-            "published_photos": [{"photo_id": row["photo_id"], **json.loads(row["snapshot_json"])} for row in published_rows],
-            "candidates": [{**dict(row), "snapshot": json.loads(row["snapshot_json"]),
+            "published_photos": [{"photo_id": row["photo_id"], **json.loads(row["snapshot_json"]), "same_content": same_content(row)} for row in published_rows],
+            "candidates": [{**dict(row), "snapshot": json.loads(row["snapshot_json"]), "same_content": same_content(row),
                             "published": json.loads(row["snapshot_json"]).get("id") in published} for row in rows],
             "releases": [dict(row) for row in releases], "page": number, "page_size": size,
         }

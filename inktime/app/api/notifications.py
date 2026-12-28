@@ -30,9 +30,15 @@ def unread_analysis():
 @bp.post("/notifications/<int:notification_id>/read")
 @administrator_required
 def mark_read(notification_id: int):
+    try:
+        page = int(request.form.get("page", "1"))
+    except ValueError:
+        abort(400, description="頁碼必須是整數")
+    if not 1 <= page <= 100000:
+        abort(400, description="頁碼超出範圍")
     if not current_app.extensions["inktime_notification_service"].mark_read(notification_id):
         abort(404)
-    return redirect(url_for("notifications.notifications_page"))
+    return redirect(url_for("notifications.notifications_page", page=page))
 
 
 @bp.get("/api/v1/notifications")
@@ -54,7 +60,9 @@ def save_webhook_secret():
     if clear:
         secret_store.delete(WEBHOOK_SECRET_KEY)
         return {"status": "ok", "configured": False}
-    token = str(payload.get("token", "")).strip()
+    if not isinstance(payload.get("token"), str):
+        abort(400, description="NOTIFY-001 Token 必須是非空文字")
+    token = payload["token"].strip()
     if not token:
         abort(400, description="NOTIFY-001 Token 不可空白；若要移除請使用清除操作")
     if len(token) > 4096:

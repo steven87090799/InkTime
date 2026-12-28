@@ -208,6 +208,19 @@ def should_log_rate_limited(
     return True
 
 
+def _safe_stack(value: Any) -> str:
+    text = str(value or "")
+    truncated = len(text) > MAX_PRE_REDACTION_LENGTH
+    if truncated:
+        # Drop a potentially partial line before redacting the retained frames.
+        text = text[-MAX_PRE_REDACTION_LENGTH:].partition("\n")[2]
+    clean = redact_text(text)
+    if truncated or len(clean) > MAX_STACK_TRACE_LENGTH:
+        marker = "[stack truncated]\n"
+        return marker + clean[-(MAX_STACK_TRACE_LENGTH - len(marker)):]
+    return clean
+
+
 def _safe_exception(record: logging.LogRecord) -> tuple[str, str, str]:
     if not record.exc_info:
         return "", "", ""
@@ -215,12 +228,12 @@ def _safe_exception(record: logging.LogRecord) -> tuple[str, str, str]:
     type_name = getattr(exc_type, "__name__", type(exc).__name__ if exc else "Exception")
     message = _safe_text(exc or "", MAX_EXCEPTION_LENGTH)
     try:
-        frames = traceback.extract_tb(tb, limit=50) if tb is not None else []
-        rendered = "".join(traceback.format_list(frames))
+        frames = traceback.extract_tb(tb, limit=-51) if tb is not None else []
+        rendered = ("[stack truncated]\n" if len(frames) > 50 else "") + "".join(traceback.format_list(frames[-50:]))
         rendered += f"{type_name}: {message}"
     except Exception:
         rendered = f"{type_name}: {message}"
-    return _safe_text(type_name, 256), message, _safe_text(rendered, MAX_STACK_TRACE_LENGTH)
+    return _safe_text(type_name, 256), message, _safe_stack(rendered)
 
 
 class JsonFormatter(logging.Formatter):
@@ -250,7 +263,10 @@ class JsonFormatter(logging.Formatter):
                     continue
                 if hasattr(record, key):
                     payload[key] = getattr(record, key)
-            return json.dumps(_bounded(payload), ensure_ascii=False, default=str)
+            bounded = _bounded(payload)
+            bounded["stack_trace"] = _safe_stack(payload.get("stack_trace"))
+            bounded["exception_message"] = _safe_text(payload.get("exception_message") or "", MAX_EXCEPTION_LENGTH)
+            return json.dumps(bounded, ensure_ascii=False, default=str)
         except Exception:
             return '{"level":"error","event":"logging_format_failed","message":"[unavailable]"}'
 

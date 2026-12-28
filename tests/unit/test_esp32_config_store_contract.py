@@ -98,7 +98,7 @@ def test_config_load_and_legacy_migration_are_pointer_first_and_fail_closed():
     firmware = FIRMWARE.read_text(encoding="utf-8")
     assert "pointed.generation == pointer_generation" in store
     assert "findNewest(store, value, error)" in store
-    assert "candidateA.generation <= candidateB.generation" in store
+    assert "ignoredA.length() || ignoredB.length() || (validA && validB)" in store
     assert "loadLegacy(payload, legacy_present, error)" in store
     assert "if (!save(payload, migration_error))" in store
     assert "removeLegacyFormalKeys(cleanup_error)" in store
@@ -238,10 +238,10 @@ def test_committed_journal_finishes_candidate_activation():
     assert "clearJournal(clear_error)" in store
 
 
-def test_pointer_corruption_without_journal_fails_safe_to_older_slot():
+def test_pointer_corruption_without_journal_rejects_ambiguous_slots():
     store = STORE.read_text(encoding="utf-8")
     core = CORE.read_text(encoding="utf-8")
     assert "findNewest(store, value, error)" in store
-    assert "candidateA.generation <= candidateB.generation" in store
-    assert "Without a valid pointer or recovery journal, the older complete slot" in store
+    assert "ignoredA.length() || ignoredB.length() || (validA && validB)" in store
+    assert "Only a single, unambiguous legacy slot can be recovered without a pointer" in store
     assert "phase > static_cast<uint8_t>(JournalPhase::Aborted)" in core

@@ -248,10 +248,19 @@ void EPD_SendData_13in3E6(byte data)
 }
 
 /* Waiting the e-Paper is ready for further instructions ---------------------*/
-void EPD_WaitUntilIdle() 
+static bool epdBusyTimeout = false;
+bool EPD_WaitUntilIdle()
 {
     //0: busy, 1: idle
-    while(digitalRead(PIN_SPI_BUSY) == 0) delay(100);    
+    const uint32_t start = millis();
+    while (digitalRead(PIN_SPI_BUSY) == 0) {
+        if (millis() - start >= 120000UL) {
+            epdBusyTimeout = true;
+            return false;
+        }
+        delay(100);
+    }
+    return true;
 }
 
 /* Waiting the e-Paper is ready for further instructions ---------------------*/
@@ -437,6 +446,7 @@ void EPD_loadB(const uint8_t* s, size_t bytes)
 /* Image data loading function for 2.13 e-Paper ------------------------------*/
 void EPD_loadC(const uint8_t* s, size_t bytes)
 {
+    if (EPD_dispY >= 250) return;
     EPD_Send_2(0x44, 0, 15);        //SET_RAM_X_ADDRESS_START_END_POSITION LO(x >> 3), LO((w - 1) >> 3)
     EPD_Send_4(0x45, 0, 0, 249, 0); //SET_RAM_Y_ADDRESS_START_END_POSITION LO(y), HI(y), LO(h - 1), HI(h - 1)
 
@@ -462,7 +472,7 @@ void EPD_loadC(const uint8_t* s, size_t bytes)
             EPD_dispX = 0;
 
             // If the client's browser sends more bits, than it needs, then exit the function
-            if (++EPD_dispY > 250) return;
+            if (++EPD_dispY >= 250) return;
         }
     }
 }

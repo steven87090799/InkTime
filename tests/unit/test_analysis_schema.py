@@ -270,7 +270,23 @@ def test_sixteen_character_requests_preserve_stored_twenty_character_results():
     )['side_caption'] == '山' * 16
 
 
-def test_v5_exact_fields_and_legacy_v4_remains_readable():
+def test_historical_v5_has_independent_contract_and_fixed_ranking():
+    from inktime.app.domain.analysis.schema import V5_ANALYSIS_JSON_SCHEMA
+    from inktime.app.domain.analysis.scoring import calculate_ranking_score
+
+    historical = {
+        "schema_version": 5, "types": ["日常"], "memory_score": 80, "visual_score": 60,
+        "special_level": 0, "side_caption": "晨光照進安靜的廚房。", "content_filter": content_filter_result(),
+        "visual_orientation": {"rotation_cw": 0, "confidence": 0.9,
+                               "ambiguous": False, "evidence": ["horizon_level"]},
+    }
+    assert set(historical) == set(V5_ANALYSIS_JSON_SCHEMA["schema"]["properties"])
+    assert calculate_ranking_score(validate_analysis_result(historical)) == 73.4
+    with pytest.raises(AnalysisValidationError):
+        validate_model_response(historical)
+
+
+def test_v6_exact_fields_and_legacy_v4_remains_readable():
     assert set(ANALYSIS_JSON_SCHEMA["schema"]["properties"]) == REQUIRED_FIELDS
     assert "display_exclusion" not in LEGACY_V4_JSON_SCHEMA["schema"]["properties"]
     assert {"caption", "people_count", "special_codes"} <= set(LEGACY_V4_JSON_SCHEMA["schema"]["properties"])

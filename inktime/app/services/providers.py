@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from typing import Any
-from inktime.app.domain.analysis.plan import analysis_output_token_cap
+from inktime.app.domain.analysis.plan import effective_analysis_model, request_token_reserve
 
 from inktime.app.domain.analysis.scoring import normalize_scoring_rules
 from inktime.app.domain.jobs.failure_policy import JobConfigurationError
@@ -47,10 +47,10 @@ class ProviderService:
             if scoring_rules is None
             else str(scoring_rules)
         )
-        summaries = {str(item["id"]): item for item in self.repository.list()}
+        token_reserve = request_token_reserve(self.settings)
         for snapshot in requested:
             provider_id = str(snapshot.get("provider_id") or snapshot.get("id") or "")
-            summary = summaries.get(provider_id)
+            summary = self.repository.get(provider_id, include_secret=True)
             if summary is None:
                 raise ValueError(f"VLM-008 Job 指定的 Provider 已刪除：{provider_id}")
             if not summary["enabled"]:
@@ -60,9 +60,9 @@ class ProviderService:
             revision = str(snapshot.get("config_revision") or "")
             if revision and batch_result_owner is None and revision != self.config_revision(summary):
                 raise ValueError(f"VLM-008 Job 指定的 Provider 設定已變更：{provider_id}")
-            config = self.repository.get(provider_id, include_secret=True)
-            if config is None:
-                raise ValueError(f"VLM-008 找不到 Job 指定的 Provider：{provider_id}")
+            config = summary
+            if batch_result_owner is None and config.get("token_limit_tpm") and config["token_limit_tpm"] < token_reserve:
+                raise ValueError(f"CONFIG_INVALID TPM 至少需要 {token_reserve} 才能容納一次請求")
             if batch_result_owner is not None:
                 actual_identity = self._identity_for_config(config)
                 if any(actual_identity[key] != value for key, value in batch_result_owner.items()):
@@ -109,7 +109,7 @@ class ProviderService:
                         self.repository.database,
                         sha256(quota_identity.encode()).hexdigest(),
                     ),
-                    request_token_reserve=max(8000, int(self.settings.get("budget.max_tokens", 8000))) + analysis_output_token_cap(self.settings),
+                    request_token_reserve=token_reserve,
                     priority=int(snapshot.get("priority", config["priority"])),
                     max_concurrency=(1 if options.get("daily_free_first")
                                      else config["max_concurrency"]),
@@ -152,7 +152,7 @@ class ProviderService:
     def operational_revision(provider: dict[str, Any]) -> str:
         return provider_revision(provider)
 
-    def route_snapshot(self) -> list[dict]:
+    def route_snapshot(self, *, rows=None) -> list[dict]:
         """Allowlisted ordered routing identity for an Analysis Plan."""
         return [
             {
@@ -165,17 +165,18 @@ class ProviderService:
                    if row.get("kind") == "openai" and row.get("options", {}).get("api_mode") == "responses" else {}),
             }
             for row in sorted(
-                (row for row in self.repository.list() if row["enabled"] and row.get("usage_scope", "normal") == "normal"),
+                (row for row in (self.repository.list() if rows is None else rows) if row["enabled"] and row.get("usage_scope", "normal") == "normal"),
                 key=lambda row: (int(row.get("priority") or 100), str(row.get("name") or row["id"])),
             )
         ]
 
-    def usable_route_snapshot(self) -> list[dict]:
+    def usable_route_snapshot(self, *, rows=None) -> list[dict]:
         """Return enabled, configured Vision routes without making paid/network calls."""
 
-        analysis_model = str(self.settings.get("model.analysis_model", "gpt-4o") or "").strip()
+        analysis_model = effective_analysis_model(self.settings).strip()
         usable_ids: set[str] = set()
-        for row in self.repository.list():
+        rows = self.repository.list() if rows is None else rows
+        for row in rows:
             if not (
                 bool(row.get("enabled"))
                 and bool(row.get("supports_vision"))
@@ -199,7 +200,7 @@ class ProviderService:
             except ValueError:
                 continue
             usable_ids.add(str(row["id"]))
-        return [item for item in self.route_snapshot() if str(item["provider_id"]) in usable_ids]
+        return [item for item in self.route_snapshot(rows=rows) if str(item["provider_id"]) in usable_ids]
 
     def complementary_route(self, lane: str, provider_id: str | None = None) -> list[dict]:
         """An explicit single-provider lane never inherits the normal failover route."""

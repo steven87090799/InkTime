@@ -11,8 +11,229 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
+
+RUNNER_SUITE_TEST_PATHS: dict[str, tuple[str, ...]] = {
+    "ci_planner_contracts": (
+        "tests/unit/test_ci_changed_paths.py",
+        "tests/unit/test_ci_test_plan.py",
+        "tests/unit/test_ci_selected_suites.py",
+        "tests/unit/test_ci_execution_attestation.py",
+        "tests/unit/test_ci_planner_hardening.py",
+        "tests/unit/test_ci_workflow_events.py",
+        "tests/unit/test_ci_maintenance.py",
+        "tests/unit/test_container_release_workflow.py",
+    ),
+    "ci_routing_contracts": (
+        "tests/unit/test_ci_changed_paths.py",
+        "tests/unit/test_ci_test_plan.py",
+        "tests/unit/test_ci_selected_suites.py",
+        "tests/unit/test_ci_execution_attestation.py",
+        "tests/unit/test_ci_planner_hardening.py",
+        "tests/unit/test_ci_workflow_events.py",
+        "tests/unit/test_ci_maintenance.py",
+        "tests/unit/test_container_release_workflow.py",
+    ),
+    "python_application_owner": (
+        "tests/unit",
+        "tests/integration/test_application_factory.py",
+    ),
+    "web_ui_owner": (
+        "tests/integration/test_offline_download_display.py",
+        "tests/integration/test_management_ui.py",
+        "tests/integration/test_photo_scan_ui.py",
+    ),
+    "web_api_owner": (
+        "tests/integration/test_analysis_backfill.py",
+        "tests/integration/test_photo_display_history.py",
+        "tests/integration/test_analysis_failure_notifications.py",
+        "tests/integration/test_seasonal_analysis.py",
+        "tests/integration/test_photo_places.py",
+        "tests/integration/test_auto_photo_review_regressions.py",
+        "tests/integration/test_photo_crop_state.py",
+        "tests/integration/test_management_ui.py",
+        "tests/integration/test_activity_console.py",
+        "tests/integration/test_deployment_modes.py",
+        "tests/integration/test_photopainter_stock_api.py",
+        "tests/integration/test_review_workbench.py",
+        "tests/integration/test_photo_scan_ui.py",
+    ),
+    "auth_security_owner": (
+        "tests/security",
+        "tests/integration/test_deployment_modes.py",
+    ),
+    "runtime_scheduler_owner": (
+        "tests/integration/test_complementary_analysis.py",
+        "tests/integration/test_analysis_backfill.py",
+        "tests/integration/test_seasonal_analysis.py",
+        "tests/integration/test_auto_publish_pool_regression.py",
+        "tests/unit/test_runtime_concurrency.py",
+        "tests/unit/test_runtime_config.py",
+        "tests/integration/test_jobs.py",
+        "tests/integration/test_scheduler.py",
+        "tests/integration/test_worker_runner.py",
+        "tests/integration/test_worker_timeout.py",
+        "tests/integration/test_offline_schedule_runtime.py",
+        "tests/integration/test_frame_content_notice.py",
+        "tests/integration/test_application_factory.py",
+        "tests/integration/test_runtime_soak_cli.py",
+        "tests/integration/test_health_readiness.py",
+    ),
+    "queue_resilience_owner": (
+        "tests/unit/test_device_delivery_contract.py",
+        "tests/unit/test_offline_retry_contract.py",
+        "tests/unit/test_resilience_repository.py",
+        "tests/integration/test_device_test_ack.py",
+        "tests/integration/test_offline_queue_ack.py",
+        "tests/integration/test_resilience_runtime.py",
+        "tests/integration/test_v6_display_safety.py",
+    ),
+    "persistence_owner": (
+        "tests/integration/test_complementary_analysis.py",
+        "tests/integration/test_analysis_backfill.py",
+        "tests/integration/test_automatic_photo_locations.py",
+        "tests/unit/test_offline_districts.py",
+        "tests/integration/test_seasonal_analysis.py",
+        "tests/integration/test_photo_places.py",
+        "tests/integration/test_auto_photo_selection_regressions.py",
+        "tests/unit/test_backups.py",
+        "tests/unit/test_photo_analysis_retention.py",
+        "tests/integration/test_sqlite_concurrency.py",
+        "tests/integration/test_final_review_history.py",
+    ),
+    "device_api_contract_owner": (
+        "tests/integration/test_device_layout_delivery.py",
+        "tests/unit/test_device_delivery_contract.py",
+        "tests/security/test_device_pairing.py",
+        "tests/security/test_device_release_authorization.py",
+        "tests/security/test_device_tokens.py",
+        "tests/integration/test_device_notifications.py",
+        "tests/integration/test_device_test_ack.py",
+        "tests/integration/test_adaptive_frame_devices.py",
+        "tests/integration/test_photopainter_stock_api.py",
+    ),
+    "device_delivery_owner": (
+        "tests/integration/test_photo_display_history.py",
+        "tests/integration/test_offline_download_display.py",
+        "tests/integration/test_auto_photo_review_boundaries.py",
+        "tests/unit/test_device_delivery_contract.py",
+        "tests/integration/test_offline_queue_ack.py",
+        "tests/integration/test_device_test_ack.py",
+    ),
+    "render_release_owner": (
+        "tests/integration/test_seasonal_analysis.py",
+        "tests/unit/test_nas_resource_bounds.py",
+        "tests/integration/test_photo_display_history.py",
+        "tests/integration/test_photo_places.py",
+        "tests/unit/test_compact_pair_geometry.py",
+        "tests/unit/test_natural_d.py",
+        "tests/unit/test_palette.py",
+        "tests/unit/test_photo_pair_matching.py",
+        "tests/integration/test_auto_publish_pool_regression.py",
+        "tests/integration/test_auto_photo_review_boundaries.py",
+        "tests/integration/test_auto_photo_selection_regressions.py",
+        "tests/integration/test_auto_photo_review_regressions.py",
+        "tests/unit/test_composition.py",
+        "tests/unit/test_display_prepare_contract.py",
+        "tests/unit/test_photo_renderer.py",
+        "tests/unit/test_photopainter_stock.py",
+        "tests/unit/test_releases.py",
+        "tests/integration/test_release_recovery.py",
+        "tests/integration/test_renderer_device_test.py",
+        "tests/integration/test_adaptive_frame_renderer.py",
+        "tests/integration/test_dual_photo_caption_layout.py",
+        "tests/integration/test_render_candidate_contract.py",
+        "tests/integration/test_photo_only_presentation.py",
+        "tests/integration/test_v6_display_safety.py",
+        "tests/integration/test_device_layout_delivery.py",
+        "tests/integration/test_photo_crop_state.py",
+    ),
+    "scanner_photos_owner": (
+        "tests/integration/test_automatic_photo_locations.py",
+        "tests/unit/test_offline_districts.py",
+        "tests/unit/test_photo_place_domain.py",
+        "tests/unit/test_local_selection.py",
+        "tests/unit/test_photo_dates.py",
+        "tests/unit/test_preprocessing.py",
+        "tests/unit/test_image_format_contract.py",
+        "tests/integration/test_image_format_pipeline.py",
+        "tests/integration/test_incremental_scan.py",
+        "tests/integration/test_safe_scanner.py",
+        "tests/integration/test_photo_quality_ai.py",
+        "tests/integration/test_vision_v4.py",
+    ),
+    "notifications_observability_owner": (
+        "tests/integration/test_analysis_failure_notifications.py",
+        "tests/unit/test_observability.py",
+        "tests/unit/test_webhook_retry.py",
+        "tests/integration/test_device_notifications.py",
+        "tests/integration/test_activity_console.py",
+    ),
+    "settings_governance_owner": (
+        "tests/integration/test_complementary_analysis.py",
+        "tests/integration/test_budget_offset_regressions.py",
+        "tests/integration/test_auto_photo_review_boundaries.py",
+        "tests/unit/test_settings_repository_governance.py",
+        "tests/integration/test_settings_governance.py",
+        "tests/integration/test_budget_calendar.py",
+    ),
+    "provider_analysis_owner": (
+        "tests/unit/test_openai_responses.py",
+        "tests/integration/test_openai_direct.py",
+        "tests/integration/test_complementary_analysis.py",
+        "tests/integration/test_analysis_backfill.py",
+        "tests/integration/test_automatic_photo_locations.py",
+        "tests/unit/test_offline_districts.py",
+        "tests/unit/test_batch_multipart.py",
+        "tests/integration/test_seasonal_analysis.py",
+        "tests/integration/test_budget_offset_regressions.py",
+        "tests/unit/test_analysis_plan.py",
+        "tests/unit/test_analysis_schema.py",
+        "tests/unit/test_usage_periods.py",
+        "tests/unit/test_batch_analysis_lifecycle.py",
+        "tests/unit/test_photo_analysis_retention.py",
+        "tests/unit/test_provider_batch.py",
+        "tests/unit/test_provider_config.py",
+        "tests/unit/test_photo_place_domain.py",
+        "tests/unit/test_provider_contracts.py",
+        "tests/unit/test_provider_router.py",
+        "tests/unit/test_provider_quota.py",
+        "tests/unit/test_openrouter_free_first.py",
+        "tests/unit/test_openrouter_request_policy.py",
+        "tests/unit/test_scoring.py",
+        "tests/unit/test_scoring_rules.py",
+        "tests/integration/test_ai_cache_singleflight.py",
+        "tests/integration/test_analysis_pipeline.py",
+        "tests/integration/test_audit_remediation.py",
+        "tests/integration/test_budget_calendar.py",
+        "tests/integration/test_local_only_mode.py",
+        "tests/integration/test_local_scoring_semantics.py",
+        "tests/integration/test_photo_quality_ai.py",
+        "tests/integration/test_photo_analysis_retention_api.py",
+        "tests/integration/test_review_workbench.py",
+        "tests/integration/test_vision_v4.py",
+        "tests/integration/test_v6_display_safety.py",
+    ),
+    "backup_restore_owner": ("tests/unit/test_backups.py",),
+    "unit_owner": ("tests/unit",),
+}
+
+# Keep exact-file ownership in sync with the targets executed by the runner.
+TEST_FILE_SUITES: dict[str, set[str]] = {}
+for _suite, _targets in RUNNER_SUITE_TEST_PATHS.items():
+    for _target in _targets:
+        if _target.endswith(".py"):
+            TEST_FILE_SUITES.setdefault(_target, set()).add(_suite)
+
+
+def _covers_test(path: str, suites: set[str]) -> bool:
+    return any(
+        path == target or path.startswith(target.rstrip("/") + "/")
+        for suite in suites for target in RUNNER_SUITE_TEST_PATHS.get(suite, ())
+    )
+
 
 IMPACT_MODE = "impact"
 FULL_MODE = "full"
@@ -524,6 +745,11 @@ IMPACT_TO_FULL_EXECUTION = {
     }.items()
 }
 
+def overlapping_executions(impact, full) -> list[str]:
+    equivalent = {IMPACT_TO_FULL_EXECUTION.get(task, task) for task in impact}
+    return sorted(equivalent.intersection(full))
+
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off", ""})
 
@@ -651,7 +877,9 @@ def _test_path_plan(path: str) -> tuple[set[str], set[str], set[str]]:
         domains.add("runtime")
         suites.add("runtime_scheduler_owner")
         gates.add("runtime_soak")
-    if any(token in lower_path for token in ("resilience", "queue", "ack", "device")):
+    if any(token in lower_path for token in ("resilience", "queue", "device")) or re.search(
+        r"(?:^|[^a-z0-9])acks?(?:$|[^a-z0-9])", filename
+    ):
         domains.update({"queue_resilience", "device"})
         suites.update({"queue_resilience_owner", "device_delivery_owner"})
         gates.add("runtime_soak")
@@ -692,6 +920,7 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
     suites: set[str] = set()
     gates: set[str] = set()
     lower_path = path.casefold()
+    device_ack = bool(re.search(r"(?<![a-z0-9])acks?(?![a-z0-9])", lower_path))
 
     if path in {
         "docker-compose.nas.yml",
@@ -843,6 +1072,17 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
         gates.add("benchmark")
         return domains, suites, gates, False
 
+    if path in {
+        "scripts/ci/fetch_debian_packages.py", "scripts/ci/persistence_fixture.py",
+        "scripts/container_health.py", "scripts/migrate.py", "scripts/restore_backup.py",
+    }:
+        domains.add("docker")
+        suites.update({"docker_runtime_owner", "container_configuration_owner"})
+        gates.update({"container_security", "nas_update_e2e"})
+        if path == "scripts/ci/persistence_fixture.py":
+            domains.add("persistence")
+            suites.add("persistence_owner")
+            gates.add("docker_lan_persistence")
     if path.startswith("scripts/"):
         if path.startswith("scripts/ci/"):
             domains.add("ci_config")
@@ -859,7 +1099,7 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
             suites.add("tls_configuration_owner")
             gates.add("tls_smoke")
             return domains, suites, gates, False
-        if path in {"scripts/lan_production_gate.py", "scripts/production_compose_smoke.py"}:
+        if path in {"scripts/lan_production_gate.py", "scripts/production_compose_smoke.py", "scripts/ci/scheduler_heartbeat.py"}:
             domains.update({"docker", "persistence", "runtime"})
             suites.update(
                 {
@@ -907,6 +1147,9 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
         else:
             return {"unknown"}, set(), set(), True
 
+        if path == "inktime/app/api/photos.py":
+            domains.update({"scanner_photos", "web_ui", "render_release"})
+            suites.update({"web_api_owner", "scanner_photos_owner", "render_release_owner"})
         if path.startswith("inktime/app/web/"):
             domains.add("web_ui")
             suites.add("web_api_owner")
@@ -1003,10 +1246,10 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
                 "inktime/app/services/device",
                 "inktime/app/repositories/devices",
             )
-        ) or any(token in lower_path for token in ("manifest", "ack", "device_delivery", "device_token")):
+        ) or device_ack or any(token in lower_path for token in ("manifest", "device_delivery", "device_token")):
             domains.add("device")
             suites.update({"device_api_contract_owner", "device_delivery_owner"})
-            if any(token in lower_path for token in ("manifest", "ack", "delivery")):
+            if device_ack or any(token in lower_path for token in ("manifest", "delivery")):
                 domains.add("queue_resilience")
                 suites.add("queue_resilience_owner")
             if (
@@ -1018,9 +1261,10 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
                         "inktime/app/repositories/devices",
                     )
                 )
+                or device_ack
                 or any(
                     token in lower_path
-                    for token in ("manifest", "ack", "device_delivery", "device_token", "pairing")
+                    for token in ("manifest", "device_delivery", "device_token", "pairing")
                 )
             ):
                 domains.add("firmware")
@@ -1125,6 +1369,13 @@ def classify_paths(paths: Iterable[str]) -> dict[str, Any]:
             unknown_paths.append(path)
         if path in FULL_ONLY_TEST_PATH_REASONS:
             full_only_test_paths.append(path)
+        elif path.startswith(("tests/unit/", "tests/integration/")) and path.endswith(".py"):
+            if not _covers_test(path, path_suites):
+                suites.update(TEST_FILE_SUITES.get(path, ()))
+            if not _covers_test(path, suites) and path.startswith("tests/unit/"):
+                suites.add("unit_owner")
+            if not _covers_test(path, suites):
+                full_only_test_paths.append(path)
 
     owner_suite_gaps: dict[str, list[str]] = {}
     for domain in _ordered(production_domains, DOMAIN_ORDER):
@@ -1316,9 +1567,7 @@ def build_test_plan(
         for execution_id in selected_execution_ids
         if execution_id.startswith("full:")
     ]
-    execution_overlap = sorted(
-        set(impact_execution_ids) & set(full_execution_ids)
-    )
+    execution_overlap = overlapping_executions(impact_execution_ids, full_execution_ids)
     suite_gate_name_collisions = sorted(
         set(selected_suites) & set(selected_gates_with_tier_zero)
     )

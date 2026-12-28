@@ -118,7 +118,7 @@ def _persistent_secret(runtime_config: RuntimeConfig, lock_provider: LockProvide
     import sqlite3
 
     if (runtime_config.data_dir / ".secret-recovery-in-progress").exists():
-        raise RuntimeError("SESSION-003 主密鑰恢復尚未完成；請使用原 Recovery Bundle 完成恢復後再啟動")
+        raise RuntimeError("SESSION-004 主密鑰恢復尚未完成；請使用原 Recovery Bundle 完成恢復後再啟動")
     configured = os.environ.get("INKTIME_SECRET_KEY", "").strip()
     if configured:
         return configured
@@ -294,6 +294,7 @@ def _build_service_graph(
         database,
         config.data_dir,
         config.cache_dir / "thumbnails",
+        backup_dir=config.backup_dir, release_dir=config.release_dir,
         settings_repository=settings_repository,
     )
     notification_service = DeviceNotificationService(database, settings_repository, secret_store)

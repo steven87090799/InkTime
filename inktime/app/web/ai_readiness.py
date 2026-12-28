@@ -90,6 +90,7 @@ def ai_readiness_snapshot(settings, provider_repository, provider_service) -> di
     ready_count = sum(1 for check in checks if check["ready"])
     return {
         "ready": ready_count == len(checks),
+        "single_available": mode == "automatic_ai" and ready_count == len(checks),
         "ready_count": ready_count,
         "required_count": len(checks),
         "checks": checks,

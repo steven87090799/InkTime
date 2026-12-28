@@ -166,7 +166,7 @@ jobs:
             --tested-ref-kind "${tested_ref_kind}")"
           jq -e . >/dev/null <<<"${provenance_json}"
           head_sha="${source_head_sha}"
-          git diff --name-only "${base_sha}...${head_sha}" -- > .ci-changed-paths.txt
+          git diff --name-only --no-renames "${base_sha}...${head_sha}" -- > .ci-changed-paths.txt
           draft_args=()
           if [ -n "${PR_DRAFT}" ]; then draft_args+=(--draft "${PR_DRAFT}"); fi
           full_suite_args=()
@@ -394,7 +394,25 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24)
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements-dev.txt
-      - run: pip-audit -r requirements.txt
+      - name: Audit runtime dependencies and verify the shipped Pillow backport
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          pip-audit -r requirements.txt --format json --output pip-audit.json || status=$?
+          native=scripts/ci/native
+          sh "$native/build.sh" pillow "$RUNNER_TEMP/pillow"
+          binary="$RUNNER_TEMP/pillow/_imagingmath.so"
+          python "$native/install_pillow.py" "$binary"
+          python "$native/verify_pillow.py" "$binary"
+          python "$native/check_audit.py" pip-audit.json "$status"
+      - name: Preserve unmodified pip-audit findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pip-audit-${{ github.run_id }}
+          path: pip-audit.json
+          if-no-files-found: error
 
   migration-contract:
     name: Migration contract

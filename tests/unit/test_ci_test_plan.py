@@ -12,6 +12,8 @@ from scripts.ci.test_plan import (
     FULL_SUITE_EXECUTION_OWNERS,
     FULL_TEST_SUITES,
     IMPACT_MODE,
+    IMPACT_TO_FULL_EXECUTION,
+    overlapping_executions,
     PRODUCTION_DOMAINS,
     build_test_plan,
     resolve_ci_mode,
@@ -621,6 +623,12 @@ def test_execution_contract_exposes_non_overlapping_impact_and_full_ids():
     assert impact["execution_id_duplicates"] == []
     assert full["execution_id_duplicates"] == []
     assert impact["suite_gate_name_collisions"] == []
+
+
+def test_mixed_execution_overlap_uses_equivalence():
+    impact, full = next(iter(IMPACT_TO_FULL_EXECUTION.items()))
+    assert overlapping_executions([impact], [full]) == [full]
+    assert overlapping_executions([impact], []) == []
 
 
 def test_every_production_domain_has_an_owner_or_conservative_full_fallback():

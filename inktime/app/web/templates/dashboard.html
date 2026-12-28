@@ -9,7 +9,7 @@
     <dl class="dashboard-summary-list">
       <div><dt>照片總數</dt><dd>{{ counts.photos }}</dd></div>
       <div><dt>已完成分析（含本機）</dt><dd>{{ counts.analyzed }}</dd></div>
-      <div><dt>有模型分析<small>有效 v4/v5 {{ counts.current_model_analyzed }}／歷史 {{ counts.historical_model_analyzed }}</small></dt><dd>{{ counts.model_analyzed }}</dd></div>
+      <div><dt>有模型分析<small>有效 v4/v5/v6 {{ counts.current_model_analyzed }}／歷史 {{ counts.historical_model_analyzed }}</small></dt><dd>{{ counts.model_analyzed }}</dd></div>
       <div><dt>重複照片</dt><dd>{{ counts.duplicates }}</dd></div>
     </dl>
   </article>
@@ -54,7 +54,7 @@
   <div class="setup-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="{{ setup.total }}" aria-valuenow="{{ setup.completed }}"><span style="width: {{ setup.percent }}%"></span></div>
   <p class="setup-overview-status">{% if setup.missing %}還有 {{ setup.missing }} 項必要設定尚未完成。{% else %}所有必要設定都已填妥。{% endif %}{% if setup.attention %}另有 {{ setup.attention }} 項已設定但需要注意。{% endif %}僅本機模式不要求模型服務與付費預算；切換 AI 模式後會列為必要設定。</p>
   <p><a href="/help/controls">查看操作說明</a>；NAS 部署、十萬張處理及重裝步驟見專案的首次使用 Checklist。</p>
-  <div class="setup-runtime-strip"><span>環境 <strong>{{ setup.environment }}</strong></span><span>照片 <code>{{ setup.photo_dir }}</code></span><span>資料 <code>{{ setup.data_dir }}</code></span><span>時區 <strong>{{ setup.timezone }}</strong></span></div>
+  <div class="setup-runtime-strip"><span>環境 <strong>{{ setup.environment }}</strong></span><span>照片 <code>{{ setup.photo_dir }}</code></span><span>資料 <code>{{ setup.data_dir }}</code></span><span>計費與排程時區 <strong>{{ setup.timezone }}</strong>，執行環境 <strong>{{ setup.runtime_timezone }}</strong></span></div>
   {% for group in setup.groups %}
   <h3>{{ group.title }}</h3>
   <ol class="setup-step-list" aria-label="{{ group.title }}">

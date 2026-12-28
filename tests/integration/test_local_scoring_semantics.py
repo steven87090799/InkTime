@@ -567,7 +567,7 @@ def test_preserved_model_history_survives_newer_local_rows_in_browse_and_search(
         assert "美觀 81" in detail
     dashboard = client.get("/dashboard").get_data(as_text=True)
     assert "已完成分析（含本機）" in dashboard
-    assert "有效 v4/v5 0／歷史 2" in dashboard
+    assert "有效 v4/v5/v6 0／歷史 2" in dashboard
     with repo.database.session() as connection:
         after = [dict(row) for row in connection.execute("SELECT * FROM photo_analysis ORDER BY id")]
     assert before == after
@@ -598,7 +598,7 @@ def test_current_model_precedes_history_and_model_counts_do_not_include_local(
     create_admin(app)
     login(client)
     dashboard = client.get("/dashboard").get_data(as_text=True)
-    assert "有效 v4/v5 1／歷史 0" in dashboard
+    assert "有效 v4/v5/v6 1／歷史 0" in dashboard
 
 
 @pytest.mark.parametrize("status", ["pending", "failed", "complete"])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 import math
 from copy import deepcopy
 from typing import Any
@@ -380,6 +381,12 @@ def _validate(value: Any, schema: dict[str, Any], path: str) -> None:
         raise AnalysisValidationError(f"{path} 長度不合法")
 
 
+def visible_caption(value: str) -> str:
+    if any(ch in value for ch in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        return ""
+    return value.strip() if any(unicodedata.category(ch)[0] in "LNPS" for ch in value) else ""
+
+
 def validate_model_response(raw: str | dict, *, caption_controls: dict[str, Any] | None = None,
                             schema_version: int = SCHEMA_VERSION) -> dict:
     """Normalize conservative category duplicates and orientation contradictions.
@@ -398,7 +405,7 @@ def validate_model_response(raw: str | dict, *, caption_controls: dict[str, Any]
         if isinstance(caption, str):
             text = caption.strip()
             quoted = len(text) >= 2 and (text[0], text[-1]) in {('"', '"'), ("'", "'"), ("「", "」"), ("“", "”")}
-            if "\n" in caption or "\r" in caption or text.startswith(("*", "#", "```", "> ")) or quoted:
+            if not visible_caption(caption) or text.startswith(("*", "#", "```", "> ")) or quoted:
                 raise AnalysisValidationError("side_caption 必須是無外層引號或 Markdown 的單行句子")
     # Landmark is optional wire evidence, stored independently of v4/v5/v6 scores.
     if schema_version == SCHEMA_VERSION and isinstance(raw, dict):

@@ -59,12 +59,14 @@ Quality metrics 使用 [`benchmarks/golden/manifest.schema.json`](../../benchmar
 
 ## Live 模式：必須明確開啟
 
-Live benchmark 不在 CI，也不應在未核准的正式照片庫上執行：
+Live benchmark 僅在取得付費測試授權後執行。`PROVIDER_UUID` 必須是安裝中已存在且啟用、端點相符的供應商帳戶。`LEDGER_DB` 指向該安裝既有的帳務資料庫，執行會預留額度並寫入用量。
 
 ```bash
 INKTIME_BENCHMARK_API_KEY='只在受控 shell 注入' \
 python scripts/benchmark_models.py \
   --live \
+  --provider-id "$PROVIDER_UUID" \
+  --database "$LEDGER_DB" \
   --provider openrouter \
   --models 'openai/<完整模型 ID>' \
   --sample-count 20 \

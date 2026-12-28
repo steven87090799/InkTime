@@ -126,11 +126,27 @@ def test_photo_history_is_bounded_and_older_receipts_remain_accessible(app, clie
                      request_type=f"page-marker-{index:03}", input_tokens=1, output_tokens=1, cached_tokens=0,
                      estimated_cost=0, actual_cost=0, started_at="2026-10-28T00:00:00+00:00", latency_ms=0,
                      status="completed", cost_source="provider_reported")
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.executemany(
+            "INSERT INTO photo_events(photo_id,event,changes_json,created_at) VALUES (?,?,?,?)",
+            [(photo, f"event-marker-{i:03}", "{}", "2026-10-28T00:00:00+00:00") for i in range(101)],
+        )
     first = client.get(f"/photos/{photo}").get_data(as_text=True)
     second = client.get(f"/photos/{photo}?history_page=2").get_data(as_text=True)
     assert "page-marker-101" in first and "page-marker-000" not in first
     assert "page-marker-000" in second and "page-marker-101" not in second
     assert "history_page=2" in first
+    assert "共 101 筆" in first
+    assert "history_page=2&amp;event_page=2#photo-events" in second
+    older = client.get(f"/photos/{photo}?event_page=2&history_page=2").get_data(as_text=True)
+    assert "history_page=1&amp;event_page=2#photo-ledger" in older
+    assert "history_page=2&amp;event_page=1#photo-events" in older
+    assert "page-marker-000" in older
+    import re
+
+    assert re.findall(r"event-marker-\d{3}", first + older) == [f"event-marker-{i:03}" for i in range(100, -1, -1)]
+    for invalid in ("0", "-1", "100001", "oops"):
+        assert client.get(f"/photos/{photo}?event_page={invalid}").status_code == 400
 
 
 def test_backup_retention_continues_after_one_unremovable_file(app, tmp_path, monkeypatch, caplog):

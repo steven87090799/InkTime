@@ -218,9 +218,7 @@ GxEPD2_7C<
 static constexpr uint8_t kQueueAckBatchMaxEvents = 8U;
 static constexpr size_t kQueueAckBatchMaxBodyBytes = 12U * 1024U;
 
-// Transport defaults are centralized in device_http_transport.h: PhotoPainter
-// accepts only literal RFC1918 HTTP targets, while other profiles stay
-// HTTPS-only unless an explicit build override is supplied.
+// All boards default to HTTPS. A trusted LAN build can opt into private IPv4 HTTP.
 
 // =======================
 //  配置存储 / WiFi / WebServer
@@ -459,17 +457,16 @@ static DeserializationError readDeviceHttpJson(
   return deserializeJson(document, body);
 }
 
-#if INKTIME_PHOTOPAINTER_ENABLED
-const uint16_t DEFAULT_PREFETCH_LEAD_MINUTES = 5;
-
 static bool parseOfflineClock(const String &value, inktime::OfflineSlot &slot) {
-  if (value.length() != 5 || value[2] != ':') return false;
-  if (value[0] < '0' || value[0] > '9' || value[1] < '0' || value[1] > '9'
-      || value[3] < '0' || value[3] > '9' || value[4] < '0' || value[4] > '9') return false;
+  if (value.length() != 5U || value[2] != ':') return false;
+  for (int pos : {0, 1, 3, 4}) if (value[pos] < '0' || value[pos] > '9') return false;
   slot.hour = static_cast<uint8_t>((value[0] - '0') * 10 + value[1] - '0');
   slot.minute = static_cast<uint8_t>((value[3] - '0') * 10 + value[4] - '0');
   return inktime::validOfflineSlot(slot);
 }
+
+#if INKTIME_PHOTOPAINTER_ENABLED
+const uint16_t DEFAULT_PREFETCH_LEAD_MINUTES = 5;
 
 static bool nextIsoLocalDate(const String &value, String &output) {
   output = "";
@@ -558,6 +555,7 @@ bool serverConfigChanged = false;
 bool currentPayloadShaVerified = false;
 bool currentDisplaySkipped = false;
 bool currentFromQueue = false;
+bool currentFormalSlot = false;
 bool currentPrefetchOnly = false;
 bool enhancedNetworkWakeRequested = false;
 bool enhancedOfflineRetryWakeRequested = false;
@@ -578,6 +576,7 @@ String portalApPassword;
 uint8_t portalSaveAttempts = 0;
 bool portalSaveAllowed = false;
 String currentReleaseId;
+String currentTestAssignment;
 String currentRenderProfile;
 String currentPayloadSha256;
 String currentQueueItemId;
@@ -664,7 +663,7 @@ static void clearConfigNVS() {
     if (legacyCleared) recordNvsWrite();
     if (legacyCleared && prefs.begin("dashcfg", true)) {
       const char* keys[] = {
-        "last_epoch", "last_ntp", "clock_floor", "wifi_bssid", "wifi_channel",
+        "preview_v1", "preview_sched", "preview_idx", "last_epoch", "last_ntp", "clock_floor", "wifi_bssid", "wifi_channel",
         "offretry_try", "offretry_epoch", "offretry_next", "pwr_retry", "refresh_ms",
         "ack_item", "ack_version", "ack_event", "ack_attempt", "ack_next",
         "ssid", "pass", "hostport", "ca_pem", "devtoken", "tzmin", "tz",
@@ -746,15 +745,29 @@ static void clearPowerRecoveryAttempt() {
   prefs.end();
 }
 
-// NVS keys are limited to 15 characters (NVS_KEY_NAME_MAX_SIZE is 16 including
-// the terminator).  The previous key "offretry_attempt" was 16 characters, so
-// every put/get silently failed: the attempt counter always read back as 0 and
-// the offline retry backoff never escalated past the first 15-minute tier,
-// retrying every 15 minutes for the whole outage instead of backing off to
-// 30 and then 60 minutes.  "offretry_try" is 12 characters.
+struct OfflineRetryRecord {
+  int64_t epoch;
+  int64_t next;
+  uint32_t attempt;
+  uint32_t checksum;
+};
+static bool offlineRetryStored = false;
+
 static bool loadOfflineRetryState(
   uint8_t &attemptOut, int64_t &epochOut, int64_t &nextSlotOut) {
-  prefs.begin("dashcfg", true);
+  if (!prefs.begin("dashcfg", true)) return false;
+  if (prefs.isKey("retry_v2")) {
+    OfflineRetryRecord record{};
+    const bool valid = prefs.getBytes("retry_v2", &record, sizeof(record)) == sizeof(record)
+      && record.checksum == inktime::crc32(reinterpret_cast<const uint8_t*>(&record),
+          offsetof(OfflineRetryRecord, checksum)) && record.attempt <= 2U;
+    prefs.end();
+    if (!valid) return false;
+    attemptOut = record.attempt;
+    epochOut = record.epoch;
+    nextSlotOut = record.next;
+    return record.epoch > 0;
+  }
   const uint8_t storedAttempt = prefs.getUChar("offretry_try", 0U);
   const int64_t storedEpoch = prefs.getLong64("offretry_epoch", 0);
   const int64_t storedNextSlot = prefs.getLong64("offretry_next", 0);
@@ -765,21 +778,23 @@ static bool loadOfflineRetryState(
   return storedEpoch > 0;
 }
 
-static void saveOfflineRetryState(uint8_t attempt, int64_t epoch, int64_t nextSlotEpoch) {
-  prefs.begin("dashcfg", false);
-  const size_t attemptWritten = prefs.putUChar(
-    "offretry_try", attempt > 2U ? 2U : attempt);
-  const size_t epochWritten = prefs.putLong64("offretry_epoch", epoch);
-  const size_t nextWritten = prefs.putLong64(
-    "offretry_next", nextSlotEpoch > 0 ? nextSlotEpoch : 0);
+static bool saveOfflineRetryState(uint8_t attempt, int64_t epoch, int64_t nextSlotEpoch) {
+  if (!prefs.begin("dashcfg", false)) return false;
+  OfflineRetryRecord record{epoch, nextSlotEpoch, attempt > 2U ? 2U : attempt, 0};
+  record.checksum = inktime::crc32(reinterpret_cast<const uint8_t*>(&record),
+    offsetof(OfflineRetryRecord, checksum));
+  OfflineRetryRecord check{};
+  const bool saved = prefs.putBytes("retry_v2", &record, sizeof(record)) == sizeof(record)
+    && prefs.getBytes("retry_v2", &check, sizeof(check)) == sizeof(check)
+    && memcmp(&record, &check, sizeof(record)) == 0;
   prefs.end();
-  if (attemptWritten > 0U) recordNvsWrite();
-  if (epochWritten > 0U) recordNvsWrite();
-  if (nextWritten > 0U) recordNvsWrite();
+  if (saved) recordNvsWrite();
+  return saved;
 }
 
 static void clearOfflineRetryState() {
-  prefs.begin("dashcfg", false);
+  // A durable tombstone also masks any interrupted legacy cleanup.
+  if (!saveOfflineRetryState(0, 0, 0) || !prefs.begin("dashcfg", false)) return;
   if (prefs.remove("offretry_try")) recordNvsWrite();
   if (prefs.remove("offretry_epoch")) recordNvsWrite();
   if (prefs.remove("offretry_next")) recordNvsWrite();
@@ -789,6 +804,7 @@ static void clearOfflineRetryState() {
 static time_t scheduleOfflineRecovery(
   time_t nowEpoch, int64_t serverRetryEpoch = 0, int64_t nextSlotEpoch = 0,
   bool persist = true) {
+  offlineRetryStored = false;
   if (nowEpoch <= 0) return 0;
   uint8_t attempt = 0U;
   int64_t storedEpoch = 0;
@@ -800,42 +816,81 @@ static time_t scheduleOfflineRecovery(
     ? nextSlotEpoch : (storedNextSlot > nowEpoch ? storedNextSlot : 0);
   if (serverRetryEpoch <= 0 && inktime::validStoredOfflineRetryEpoch(
         static_cast<uint64_t>(nowEpoch), storedEpoch, slotBound)) {
+    offlineRetryStored = true;
     return static_cast<time_t>(storedEpoch);
   }
   const inktime::OfflineRetryPlan plan = inktime::buildOfflineRetryPlan(
     static_cast<uint64_t>(nowEpoch), attempt, serverRetryEpoch, slotBound);
-  if (persist) saveOfflineRetryState(plan.nextAttempt, static_cast<int64_t>(plan.sleepUntilEpoch), slotBound);
+  if (persist) {
+    offlineRetryStored = saveOfflineRetryState(
+      plan.nextAttempt, static_cast<int64_t>(plan.sleepUntilEpoch), slotBound);
+    if (!offlineRetryStored) {
+      lastDeviceWarningCode = "DEVICE-OFFLINE-RETRY-NVS";
+      lastDeviceWarningMessage = "重試時間未保存，僅使用本次喚醒計時";
+    }
+  }
   return static_cast<time_t>(plan.sleepUntilEpoch);
 }
 #endif
 
 #if INKTIME_PHOTOPAINTER_ENABLED
-// Preferences keys are kept under the ESP32 NVS key-size limit; these two
-// bounded keys represent preview_schedule_id and preview_slot_index.
+// V1 binds the schedule and slot in one NVS value. Only fall back to the
+// legacy pair if the new key has never been written.
+struct PreviewCursorRecord {
+  uint8_t version;
+  int8_t index;
+  char schedule[129];
+  uint32_t checksum;
+};
+
+RTC_DATA_ATTR static bool previewWriteFailed = false;
+
 static int16_t loadPreviewCursorForSchedule(const String &scheduleId) {
-  prefs.begin("dashcfg", true);
-  const String storedScheduleId = prefs.getString("preview_sched", "");
-  const int32_t storedIndex = prefs.getInt("preview_idx", -1);
-  prefs.end();
-  if (storedScheduleId != scheduleId) {
-    prefs.begin("dashcfg", false);
-    const size_t scheduleWritten = prefs.putString("preview_sched", scheduleId);
-    const size_t indexWritten = prefs.putInt("preview_idx", -1);
+  if (previewWriteFailed || scheduleId.isEmpty()) return -1;
+  if (!prefs.begin("dashcfg", true)) return -1;
+  if (!prefs.isKey("preview_v1")) {
+    // The two legacy keys could come from different schedules after power loss.
+    // Start at the next future slot until a checksummed record is written.
     prefs.end();
-    if (scheduleWritten > 0U) recordNvsWrite();
-    if (indexWritten > 0U) recordNvsWrite();
     return -1;
   }
-  return storedIndex < 0 || storedIndex > 127 ? -1 : static_cast<int16_t>(storedIndex);
+  PreviewCursorRecord record = {};
+  const size_t read = prefs.getBytes("preview_v1", &record, sizeof(record));
+  prefs.end();
+  if (read != sizeof(record) || record.version != 1U || record.index < 0
+      || record.index >= inktime::kMaxOfflineSlots || record.schedule[128] != 0
+      || scheduleId.isEmpty() || scheduleId != record.schedule
+      || record.checksum != inktime::crc32(reinterpret_cast<const uint8_t*>(&record),
+                                           offsetof(PreviewCursorRecord, checksum))) return -1;
+  return record.index;
 }
 
 static void savePreviewCursor(const String &scheduleId, int16_t slotIndex) {
-  prefs.begin("dashcfg", false);
-  const size_t scheduleWritten = prefs.putString("preview_sched", scheduleId);
-  const size_t indexWritten = prefs.putInt("preview_idx", slotIndex);
-  prefs.end();
-  if (scheduleWritten > 0U) recordNvsWrite();
-  if (indexWritten > 0U) recordNvsWrite();
+  previewWriteFailed = true;
+  PreviewCursorRecord record = {}, saved = {};
+  if (scheduleId.isEmpty() || scheduleId.length() >= sizeof(record.schedule)
+      || slotIndex < -1 || slotIndex >= static_cast<int16_t>(inktime::kMaxOfflineSlots)) return;
+  record.version = 1U;
+  record.index = static_cast<int8_t>(slotIndex);
+  scheduleId.toCharArray(record.schedule, sizeof(record.schedule));
+  record.checksum = inktime::crc32(reinterpret_cast<const uint8_t*>(&record),
+                                   offsetof(PreviewCursorRecord, checksum));
+  if (prefs.begin("dashcfg", false)) {
+    const size_t written = prefs.putBytes("preview_v1", &record, sizeof(record));
+    if (written > 0U) recordNvsWrite();
+    const bool ok = written == sizeof(record)
+      && prefs.getBytes("preview_v1", &saved, sizeof(saved)) == sizeof(saved)
+      && memcmp(&saved, &record, sizeof(saved)) == 0;
+    if (ok) previewWriteFailed = false;
+    else {
+      record.version = 0U;
+      prefs.putBytes("preview_v1", &record, sizeof(record));
+    }
+    prefs.end();
+    if (ok) return;
+  }
+  lastDeviceWarningCode = "DEVICE-PREVIEW-CURSOR";
+  lastDeviceWarningMessage = "預覽位置寫入失敗";
 }
 #endif
 
@@ -1007,9 +1062,14 @@ static void saveDisplayRecord(const Config &cfg, bool succeeded) {
     if (cleared > 0U) recordNvsWrite();
     noticeCleared = cleared > 0U && prefs.getUChar("content_notice", 255U) == 0U;
   }
-  if (verified && noticeCleared && prefs.putBool("disp_pending", false) > 0U) recordNvsWrite();
+  bool pendingCleared = false;
+  if (verified && noticeCleared) {
+    const size_t cleared = prefs.putBool("disp_pending", false);
+    if (cleared > 0U) recordNvsWrite();
+    pendingCleared = cleared > 0U && !prefs.getBool("disp_pending", true);
+  }
   prefs.end();
-  if (!verified || !noticeCleared) {
+  if (!verified || !noticeCleared || !pendingCleared) {
     lastDeviceWarningCode = "DEVICE-DISPLAY-RECORD";
     lastDeviceWarningMessage = "顯示紀錄寫入或 readback 失敗";
   }
@@ -1402,8 +1462,7 @@ static bool samePendingQueueAck(
 }
 
 static bool terminalAckEvidence(const PendingQueueAck &pending) {
-  return pending.delayedTerminal
-    && (pending.event == inktime::QueueEvent::DisplayCompleted
+  return (pending.event == inktime::QueueEvent::DisplayCompleted
       || pending.event == inktime::QueueEvent::DisplayFailed);
 }
 
@@ -1606,15 +1665,24 @@ class AckJournalPreferencesStorage final : public inktime::ackjournal::Storage {
     const bool validG = readSnapshot('G', candidateG, presentG) && presentG;
     const bool validH = readSnapshot('H', candidateH, presentH) && presentH;
     if (validG && validH) {
-      // An invalid pointer can mean that the newer bank was fully prepared
-      // but its authoritative pointer promotion tore.  The older complete
-      // generation is the only fail-safe choice; replay is acceptable, ACK
-      // evidence loss is not.  A successfully promoted bank remains safe
-      // after cleanup because the previous bank is then no longer complete.
-      snapshot = candidateG.generation <= candidateH.generation ? candidateG : candidateH;
+      // ACKs are idempotent. Replay a removal, retain an addition. Never
+      // overwrite either bank when neither contains all durable identities.
+      const auto includesAll = [](const auto& larger, const auto& smaller) {
+        for (const auto& record : smaller.records) {
+          bool found = false;
+          for (const auto& entry : larger.records) found |= entry == record;
+          if (!found) return false;
+        }
+        return true;
+      };
       lastDeviceWarningCode = "DEVICE-QUEUE-ACK-RECOVERY";
-      lastDeviceWarningMessage =
-        "ACK journal active pointer 無效；已選擇較舊完整 generation 保留 at-least-once evidence";
+      if (includesAll(candidateG, candidateH)) snapshot = candidateG;
+      else if (includesAll(candidateH, candidateG)) snapshot = candidateH;
+      else {
+        lastDeviceWarningMessage = "ACK 雙區內容分歧，保留兩區等待逐筆對帳";
+        return false;
+      }
+      lastDeviceWarningMessage = "ACK 指標無效，保留包含全部事件的快照";
       return true;
     }
     if (validG) {
@@ -1765,7 +1833,7 @@ static bool loadAckJournalState(
       || journal.isKey(ackJournalBankKey('G', index).c_str())
       || journal.isKey(ackJournalBankKey('H', index).c_str());
   }
-  if (canonicalPresent && !legacyPresent) return false;
+  if (canonicalPresent) return false;
   uint8_t legacyCount = min(
     journal.getUChar("count", 0U),
     static_cast<uint8_t>(inktime::kMaxAckJournalEntries));
@@ -1853,14 +1921,18 @@ static uint8_t loadAckJournalEntries(
 }
 
 static bool removeLegacyPendingQueueAck() {
-  prefs.begin("dashcfg", false);
-  if (prefs.remove("ack_item")) recordNvsWrite();
+  if (!prefs.begin("dashcfg", false)) return false;
+  if (!prefs.remove("ack_item") || prefs.isKey("ack_item")) {
+    prefs.end();
+    return false;
+  }
+  recordNvsWrite();
   if (prefs.remove("ack_ver")) recordNvsWrite();
   if (prefs.remove("ack_event")) recordNvsWrite();
   if (prefs.remove("ack_skip")) recordNvsWrite();
   if (prefs.remove("ack_error")) recordNvsWrite();
   prefs.end();
-  prefs.begin("dashcfg", true);
+  if (!prefs.begin("dashcfg", true)) return false;
   const char *legacyKeys[] = {
     "ack_item", "ack_ver", "ack_event", "ack_skip", "ack_error"};
   bool absent = true;
@@ -1908,6 +1980,12 @@ static bool persistPendingQueueAck(const PendingQueueAck &pending) {
       }
     }
     if (evictionIndex >= count) {
+      if (!terminalAckEvidence(pending)) {
+        journal.end();
+        lastDeviceWarningCode = "DEVICE-QUEUE-ACK-JOURNAL-FULL";
+        lastDeviceWarningMessage = "保留全部顯示結果，本次進度未寫入日誌";
+        return false;
+      }
       // Terminal display evidence is the last class allowed to leave the
       // bounded journal.  If every entry is terminal, retain a visible
       // diagnostic while making the bounded forward-progress decision.
@@ -1986,7 +2064,22 @@ static bool migrateLegacySinglePendingQueueAck() {
   };
   prefs.end();
   if (legacy.queueItemId.isEmpty()) return true;
-  if (!validPendingQueueAck(legacy)) return false;
+  if (!validPendingQueueAck(legacy)) {
+    PendingQueueAck entries[inktime::kMaxAckJournalEntries] = {};
+    const auto count = loadAckJournalEntries(entries, inktime::kMaxAckJournalEntries);
+    if (count == UINT8_MAX) return false;
+    for (uint8_t index = 0; index < count; ++index) {
+      const auto &saved = entries[index];
+      if (saved.queueItemId == legacy.queueItemId && !saved.delayedTerminal
+          && (legacy.queueVersion < 0 || legacy.queueVersion == saved.queueVersion)
+          && (static_cast<uint8_t>(legacy.event) == 255U || legacy.event == saved.event)) {
+        return removeLegacyPendingQueueAck();
+      }
+    }
+    lastDeviceErrorCode = "DEVICE-QUEUE-ACK-RECOVERY";
+    lastDeviceErrorMessage = "舊 ACK 不完整，請核對伺服器事件後復原舊紀錄";
+    return false;
+  }
   if (!persistPendingQueueAck(legacy)) return false;
   if (!removeLegacyPendingQueueAck()) {
     lastDeviceWarningCode = "DEVICE-QUEUE-ACK-CLEANUP";
@@ -2379,7 +2472,12 @@ String buildConfigPage() {
 
   String curSsid = g_cfg.wifi_ssid;
   String displayedHost = g_cfg.backend_hostport;
+#if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
+  const String exampleOrigin = "192.168.0.50:8765";
   if (displayedHost.startsWith("http://")) displayedHost.remove(0, 7U);
+#else
+  const String exampleOrigin = "https://inktime.example.net";
+#endif
   String host    = htmlEscape(displayedHost);
   String caPem   = htmlEscape(g_cfg.ca_pem);
   int32_t tz = g_cfg.tz_offset_minutes;
@@ -2392,6 +2490,8 @@ String buildConfigPage() {
   String deviceState = "尚未配對";
   if (g_cfg.auth_state == "auth_invalid" || g_cfg.auth_state == "revoked") {
     deviceState = "需要重新配對";
+  } else if (g_cfg.auth_state == "pairing_pending" || g_cfg.auth_state == "credential_issued") {
+    deviceState = "等待配對確認";
   } else if (g_cfg.device_secret.length() > 0U || g_cfg.device_token.length() > 0U) {
     deviceState = "已配對";
   }
@@ -2441,9 +2541,13 @@ String buildConfigPage() {
 
   html += F("<label for='wifi_pass'>密碼</label><input id='wifi_pass' name='pass' type='password' autocomplete='new-password'><label for='pass_mode'>密碼操作</label><select id='pass_mode' name='pass_mode'><option value='keep'>保留目前密碼</option><option value='replace'>更換密碼</option><option value='clear'>清空密碼（開放網路）</option></select></section>");
 
-  html += F("<section><h2>InkTime 伺服器</h2><label for='server_input'>伺服器位址</label><input id='server_input' name='hostport' inputmode='url' autocapitalize='none' spellcheck='false' placeholder='192.168.0.50:8765' value='");
+  html += F("<section><h2>InkTime 伺服器</h2><label for='server_input'>伺服器位址</label><input id='server_input' name='hostport' inputmode='url' autocapitalize='none' spellcheck='false' placeholder='");
+  html += exampleOrigin;
+  html += F("' value='");
   html += host;
-  html += F("'><p class='hint'>請輸入執行 InkTime 的 Mac 或 NAS IP。<br>例如：192.168.0.50:8765</p></section>");
+  html += F("'><p class='hint'>請輸入 InkTime 伺服器位址，例如 ");
+  html += exampleOrigin;
+  html += F("</p></section>");
 
   html += F("<section><h2>裝置狀態</h2><strong>");
   html += htmlEscape(deviceState);
@@ -2488,18 +2592,22 @@ String buildConfigPage() {
     html += String(magnitude % 60) + "</option>";
   }
   html += F("</select><div id='tls_fields'");
+#if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
   if (!g_cfg.backend_hostport.startsWith("https://")) html += F(" hidden");
+#else
+  html += F(" data-https-only='1'");
+#endif
   html += F("><label for='ca_pem'>TLS Root CA</label><textarea id='ca_pem' name='ca_pem' rows='5' maxlength='");
   html += String(inktime::kMaxDeviceCaPemBytes);
   html += F("' placeholder='-----BEGIN CERTIFICATE-----'>");
   html += caPem;
-  html += F("</textarea><p class='hint'>HTTPS 可使用韌體內建 CA；只有自訂 CA 時才需要貼上 PEM。</p></div></details>");
+  html += F("</textarea><label><input type='checkbox' name='builtin_ca' value='1'>清除自訂 CA 並改用內建 CA</label><p class='hint'>留空保留目前設定。HTTPS 可使用韌體內建 CA；只有自訂 CA 時才需要貼上 PEM。</p></div></details>");
 
   if (n <= 0) {
     html += F("<p class='hint'>未掃描到 Wi-Fi，可直接手動輸入名稱。</p>");
   }
 
-  html += F("</form><script>(()=>{const server=document.getElementById('server_input'),tls=document.getElementById('tls_fields');const toggleTls=()=>{tls.hidden=!server.value.trim().toLowerCase().startsWith('https://');};server.addEventListener('input',toggleTls);toggleTls();})();</script></main></body></html>");
+  html += F("</form><script>(()=>{const server=document.getElementById('server_input'),tls=document.getElementById('tls_fields');const toggleTls=()=>{tls.hidden=!tls.dataset.httpsOnly&&!server.value.trim().toLowerCase().startsWith('https://');};server.addEventListener('input',toggleTls);toggleTls();})();</script></main></body></html>");
 
   return html;
 }
@@ -2545,7 +2653,19 @@ void handleSave() {
   ssid.trim();
   host.trim();
   caPem.trim();
-  if (host.length() > 0U && host.indexOf("://") < 0) host = "http://" + host;
+  if (host.length() > 0U && host.indexOf("://") < 0) {
+#if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
+    host = "http://" + host;
+#else
+    host = "https://" + host;
+#endif
+  }
+  const bool builtinCa = server.arg("builtin_ca") == "1";
+  if (server.hasArg("builtin_ca") && !builtinCa) {
+    server.send(400, "text/plain; charset=utf-8", "CA 選項不合法");
+    return;
+  }
+  if (builtinCa) caPem = "";
   const int schemeEnd = host.indexOf("://");
   const String hostOrigin = schemeEnd >= 0 ? host.substring(schemeEnd + 3) : String("");
   const bool unsafeOrigin = hostOrigin.length() == 0 || hostOrigin.indexOf('/') >= 0
@@ -2577,6 +2697,12 @@ void handleSave() {
   Config newCfg = g_cfg;
 
   if (ssid.length() > 0) newCfg.wifi_ssid = ssid;
+  String effectiveSsid = newCfg.wifi_ssid;
+  effectiveSsid.trim();
+  if (effectiveSsid.isEmpty()) {
+    server.send(400, "text/plain; charset=utf-8", "PAIRING-002 請輸入 Wi-Fi 名稱");
+    return;
+  }
   const String passMode = server.hasArg("pass_mode") ? server.arg("pass_mode")
       : (pass.length() > 0U ? String("replace") : String("keep"));
   if (passMode == "clear") newCfg.wifi_pass = "";
@@ -2587,7 +2713,7 @@ void handleSave() {
   }
 
   newCfg.backend_hostport = host;
-  if (caProvided) newCfg.ca_pem = caPem;
+  if (builtinCa || caProvided) newCfg.ca_pem = caPem;
 
   // Missing fields preserve the durable value; retain full UTC offset minutes.
   int offset = newCfg.tz_offset_minutes, hour = newCfg.refresh_hour, minute = newCfg.refresh_minute;
@@ -3119,13 +3245,15 @@ bool connectWiFi(const Config &cfg, uint32_t timeout_ms = 12000) {
     const uint32_t fastTimeout = min(timeout_ms, kWiFiFastPathTimeoutMs);
     WiFi.begin(
       cfg.wifi_ssid.c_str(), cfg.wifi_pass.c_str(), cachedChannel, cachedBssid, true);
-    ok = waitForWiFi(fastTimeout);
+    const uint32_t elapsed = millis() - started;
+    ok = waitForWiFi(elapsed < fastTimeout ? fastTimeout - elapsed : 0U);
     runtimeTelemetry.wifi_fast_path_success = ok;
     if (!ok) WiFi.disconnect(false, false);
   }
   if (!ok && millis() - started < timeout_ms) {
     WiFi.begin(cfg.wifi_ssid.c_str(), cfg.wifi_pass.c_str());
-    ok = waitForWiFi(timeout_ms - (millis() - started));
+    const uint32_t elapsed = millis() - started;
+    ok = waitForWiFi(elapsed < timeout_ms ? timeout_ms - elapsed : 0U);
   }
 #if DEBUG_LOG
   DBG_PRINTLN();
@@ -4169,6 +4297,7 @@ static bool sendQueueEvent(
   bool delayedTerminal = false
 ) {
   if (terminalQueueAck(event)) {
+    delayedTerminal = currentFormalSlot;
     INK_LOG_INFO("queue_ack_terminal", inktime::queueEventName(event));
   } else {
     INK_LOG_DEBUG("queue_ack_queued", inktime::queueEventName(event));
@@ -4247,9 +4376,10 @@ static bool applyRemoteDeviceConfiguration(Config &cfg, JsonObject remoteConfig)
   }
   int offsetMinutes = remoteConfig["utc_offset_minutes"] | cfg.tz_offset_minutes;
   String schedule = remoteConfig["schedule"] | "";
-  int separator = schedule.indexOf(':');
-  int remoteHour = separator > 0 ? schedule.substring(0, separator).toInt() : -1;
-  int remoteMinute = separator > 0 ? schedule.substring(separator + 1).toInt() : -1;
+  inktime::OfflineSlot remoteClock = {};
+  const bool clockValid = parseOfflineClock(schedule, remoteClock);
+  const int remoteHour = clockValid ? remoteClock.hour : -1;
+  const int remoteMinute = clockValid ? remoteClock.minute : -1;
   int rotation = remoteConfig["rotation"] | (cfg.rotate180 ? 180 : 0);
   uint32_t desiredConfigVersion = remoteConfig["config_version"] | cfg.config_version;
   String desiredPanelProfile = remoteConfig["panel_profile"] | "safe_4c";
@@ -4478,7 +4608,7 @@ bool downloadLatestPhotoBin(Config &cfg) {
       ? inktime::DisplayRotation::Rotate180
       : inktime::DisplayRotation::Rotate0;
     uint8_t* cachedFrame = nullptr;
-    if (!photoPainter.forceNetworkRefresh()
+    if (manifest["test_delivery"].isNull() && !photoPainter.forceNetworkRefresh()
         && photoPainter.loadFormalFrame(expectedSha.c_str(), rotation, &cachedFrame)) {
       heap_caps_free(packed);
       if (frameData) heap_caps_free(frameData);
@@ -4585,6 +4715,7 @@ bool downloadLatestPhotoBin(Config &cfg) {
     frameNativePalette = false;
 #endif
     currentReleaseId = manifest["release_id"] | "";
+    currentTestAssignment = manifest["test_delivery"]["assigned_at"] | "";
     currentRenderProfile = renderProfile;
 #if INKTIME_PHOTOPAINTER_ENABLED
     saveLastPhotoIndex(fileIndex);
@@ -4935,7 +5066,7 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
       lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-NOT-READY";
       lastDeviceErrorMessage = targetNext ? "伺服器尚未準備明日離線排程" : "伺服器尚未準備今日離線排程";
       lastDeviceErrorMessage += retryEpoch > recoveryNow
-        ? "，已保存重試時間" : "，時間無效，使用備援重試";
+        ? (offlineRetryStored ? "，已保存重試時間" : "，重試時間未保存") : "，時間無效，使用備援重試";
       return false;
     }
     lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-HTTP";
@@ -5479,6 +5610,7 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
 
   String selectedItemId;
   String selectedReleaseId;
+  String selectedStatus;
   String selectedSha;
   String selectedDownloadUrl;
   String selectedPixelFormat;
@@ -5546,6 +5678,12 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
 #endif
       selectedItemId = itemId;
       selectedReleaseId = releaseId;
+      selectedStatus = item["queue_status"] | "READY";
+      if (selectedStatus != "READY" && selectedStatus != "AVAILABLE"
+          && selectedStatus != "DOWNLOADED" && selectedStatus != "ACKNOWLEDGED") {
+        lastDeviceErrorCode = "DEVICE-QUEUE-ITEM";
+        return QueueDownloadResult::Failed;
+      }
       selectedSha = sha;
       selectedDownloadUrl = downloadUrl;
       selectedPixelFormat = pixelFormat;
@@ -5570,7 +5708,8 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
   currentPayloadShaVerified = false;
   currentPayloadIntegrityTrusted = false;
   currentDisplaySkipped = false;
-  if (!sendQueueEvent(cfg, inktime::QueueEvent::ManifestReceived)) {
+  if (selectedStatus == "READY"
+      && !sendQueueEvent(cfg, inktime::QueueEvent::ManifestReceived)) {
     return QueueDownloadResult::Failed;
   }
 
@@ -5594,7 +5733,8 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
     lastDeviceErrorMessage = "無法配置 Queue 下載緩衝區";
     return QueueDownloadResult::Failed;
   }
-  if (!sendQueueEvent(cfg, inktime::QueueEvent::DownloadStarted)) {
+  if ((selectedStatus == "READY" || selectedStatus == "AVAILABLE")
+      && !sendQueueEvent(cfg, inktime::QueueEvent::DownloadStarted)) {
     heap_caps_free(packed);
     return QueueDownloadResult::Failed;
   }
@@ -5656,7 +5796,8 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
     lastDeviceErrorMessage = "Queue Payload 未完整下載";
     return QueueDownloadResult::Failed;
   }
-  if (!sendQueueEvent(cfg, inktime::QueueEvent::DownloadCompleted)) {
+  if ((selectedStatus == "READY" || selectedStatus == "AVAILABLE")
+      && !sendQueueEvent(cfg, inktime::QueueEvent::DownloadCompleted)) {
     heap_caps_free(packed);
     return QueueDownloadResult::Failed;
   }
@@ -5680,7 +5821,8 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
     return QueueDownloadResult::Failed;
   }
   currentPayloadShaVerified = true;
-  if (!sendQueueEvent(cfg, inktime::QueueEvent::HashVerified)) {
+  if (selectedStatus != "ACKNOWLEDGED"
+      && !sendQueueEvent(cfg, inktime::QueueEvent::HashVerified)) {
     heap_caps_free(packed);
     return QueueDownloadResult::Failed;
   }
@@ -5730,8 +5872,17 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
 }
 
 #if INKTIME_PHOTOPAINTER_ENABLED
+static bool currentScheduleWindow(JsonDocument& active, const Config& cfg, time_t now) {
+  const JsonVariantConst version = active["config_version"];
+  const JsonVariantConst start = active["target_start_epoch"];
+  const JsonVariantConst end = active["target_end_epoch"];
+  return version.is<uint32_t>() && !version.is<bool>() && version.as<uint32_t>() == cfg.config_version
+    && start.is<int64_t>() && !start.is<bool>() && start.as<int64_t>() > 0
+    && end.is<int64_t>() && !end.is<bool>() && now >= start.as<int64_t>() && now < end.as<int64_t>();
+}
+
 static bool activeOfflineEpochs(
-  time_t nowEpoch,
+  const Config& cfg, time_t nowEpoch,
   time_t &nextDisplayEpoch,
   time_t &targetEndEpoch,
   time_t &nextSchedulePrefetchEpoch
@@ -5743,6 +5894,7 @@ static bool activeOfflineEpochs(
   if (!photoPainter.readActiveSchedule(activeJson)) return false;
   JsonDocument active;
   if (deserializeJson(active, activeJson) || active.overflowed()) return false;
+  if (!currentScheduleWindow(active, cfg, nowEpoch)) return false;
   const JsonVariantConst rawEnd = active["target_end_epoch"];
   const JsonVariantConst rawPrefetch = active["next_schedule_prefetch_epoch"];
   const JsonVariantConst rawSlots = active["slots"];
@@ -5942,13 +6094,14 @@ static bool fixedDailySyncDue(const String& syncTime, time_t nowEpoch) {
 }
 
 static bool runtimeSyncFields(
-    const Config& cfg, String& strategyOut, String& syncTimeOut) {
+    const Config& cfg, time_t nowEpoch, String& strategyOut, String& syncTimeOut) {
   strategyOut = cfg.sync_strategy;
   syncTimeOut = cfg.sync_time;
   String activeJson;
   JsonDocument active;
   if (photoPainter.readActiveSchedule(activeJson)
-      && !deserializeJson(active, activeJson) && !active.overflowed()) {
+      && !deserializeJson(active, activeJson) && !active.overflowed()
+      && currentScheduleWindow(active, cfg, nowEpoch)) {
     strategyOut = active["sync_strategy"] | strategyOut;
     syncTimeOut = active["sync_time"] | syncTimeOut;
   }
@@ -5960,7 +6113,7 @@ static bool offlineFixedDailySyncDue(const Config& cfg, time_t nowEpoch) {
   if (cfg.delivery_mode != "inktime_offline_schedule") return false;
   String strategy;
   String syncTime;
-  if (!runtimeSyncFields(cfg, strategy, syncTime)) return false;
+  if (!runtimeSyncFields(cfg, nowEpoch, strategy, syncTime)) return false;
   return strategy == "fixed_daily" && fixedDailySyncDue(syncTime, nowEpoch);
 }
 
@@ -5975,9 +6128,9 @@ static void offlineScheduleDeadlines(
   };
 
   time_t display = 0, end = 0, nextPrefetch = 0;
-  if (activeOfflineEpochs(nowEpoch, display, end, nextPrefetch)) {
+  if (activeOfflineEpochs(cfg, nowEpoch, display, end, nextPrefetch)) {
     String strategy, syncTime;
-    if (runtimeSyncFields(cfg, strategy, syncTime)) {
+    if (runtimeSyncFields(cfg, nowEpoch, strategy, syncTime)) {
       if (strategy == "fixed_daily") {
         consider(sync, fixedDailySyncEpoch(syncTime, nowEpoch));
       } else if (display > nowEpoch) {
@@ -6070,11 +6223,11 @@ static bool offlinePrefetchWake(const Config &cfg, time_t nowEpoch) {
   }
   String syncStrategy;
   String syncTime;
-  if (!runtimeSyncFields(cfg, syncStrategy, syncTime)) return true;
+  if (!runtimeSyncFields(cfg, nowEpoch, syncStrategy, syncTime)) return true;
   time_t nextDisplay = 0;
   time_t targetEnd = 0;
   time_t nextSchedulePrefetch = 0;
-  if (!activeOfflineEpochs(nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) return true;
+  if (!activeOfflineEpochs(cfg, nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) return true;
   if (targetEnd > 0 && nowEpoch >= targetEnd) return true;
   if (nextSchedulePrefetch > 0 && nowEpoch >= nextSchedulePrefetch
       && (targetEnd <= 0 || nowEpoch < targetEnd)) return true;
@@ -6096,7 +6249,7 @@ static bool offlineNextSchedulePrefetchDue(const Config &cfg, time_t nowEpoch) {
   time_t nextDisplay = 0;
   time_t targetEnd = 0;
   time_t nextSchedulePrefetch = 0;
-  if (!activeOfflineEpochs(nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) return false;
+  if (!activeOfflineEpochs(cfg, nowEpoch, nextDisplay, targetEnd, nextSchedulePrefetch)) return false;
   return nextSchedulePrefetch > 0 && nowEpoch >= nextSchedulePrefetch
       && targetEnd > nowEpoch;
 }
@@ -6180,7 +6333,10 @@ static bool promoteStagedNextIfDue(Config &cfg, time_t nowEpoch) {
       || rawTimes.isNull() || rawTimes.size() != rawSlots.size()
       || !activeBoundaryValid || nowEpoch < targetStartEpoch || nowEpoch >= targetEndEpoch) {
     if (targetEndEpoch > 0 && nowEpoch >= targetEndEpoch) {
-      (void)photoPainter.clearStagedNextSchedule();
+      if (!photoPainter.clearStagedNextSchedule()) {
+        lastDeviceWarningCode = "DEVICE-OFFLINE-EXPIRED";
+        lastDeviceWarningMessage = "過期排程清理失敗，禁止啟用";
+      }
     }
     return false;
   }
@@ -6316,7 +6472,68 @@ static bool loadOfflineScheduledLocalFrame(
   const Config &cfg, time_t nowEpoch, bool selectNext = false);
 #endif
 
+static bool saveTestResult(const Config &cfg, bool updated) {
+  if (currentTestAssignment.isEmpty() || currentFromQueue || !currentPayloadShaVerified) return true;
+  JsonDocument doc;
+  doc["origin"] = cfg.backend_hostport;
+  doc["device"] = cfg.device_id;
+  auto result = doc["test_display_result"].to<JsonObject>();
+  result["release_id"] = currentReleaseId;
+  result["assigned_at"] = currentTestAssignment;
+  result["sha256"] = currentPayloadSha256;
+  result["display_updated"] = updated;
+  result["error_code"] = updated ? String("") : String("DEVICE-DISPLAY");
+  String bytes;
+  if (doc.overflowed() || !serializeJson(doc, bytes) || !prefs.begin("dashcfg", false)) return false;
+  const bool ok = prefs.putString("test_result", bytes) == bytes.length()
+    && prefs.getString("test_result", "") == bytes;
+  prefs.end();
+  return ok;
+}
+
+static bool deliverTestResult(Config &cfg) {
+  if (!prefs.begin("dashcfg", false)) return false;
+  const bool pending = prefs.isKey("test_result");
+  String body = prefs.getString("test_result", "");
+  prefs.end();
+  if (!pending) return true;
+  JsonDocument saved;
+  if (deserializeJson(saved, body) || saved.overflowed()) return false;
+  if (String(saved["origin"] | "") != cfg.backend_hostport
+      || String(saved["device"] | "") != cfg.device_id) return true;
+  saved.remove("origin");
+  saved.remove("device");
+  body = "";
+  if (!serializeJson(saved, body)) return false;
+  String base, code, message;
+  HTTPClient http;
+  if (!normalizedBackendBase(cfg, base) || !ensureWakeHttpSession(cfg, base)
+      || !wakeHttpTransport.begin(http, base + String(DEVICE_STATUS_PATH), 15000, code, message)) return false;
+  if (!addDeviceAuthorization(http, cfg)) { http.end(); return false; }
+  http.addHeader("Content-Type", "application/json");
+  const int status = countedHttpPost(http, body);
+  JsonDocument ack;
+  const bool received = status == HTTP_CODE_OK && !readDeviceHttpJson(http, ack, 1024U);
+  (void)handleDeviceAuthStatus(cfg, status);
+  http.end();
+  const String outcome = ack["status"] | "";
+  if (!received || (outcome != "recorded" && outcome != "superseded")
+      || String(ack["assigned_at"] | "") != String(saved["test_display_result"]["assigned_at"] | "")
+      || String(ack["release_id"] | "") != String(saved["test_display_result"]["release_id"] | "")
+      || !prefs.begin("dashcfg", false)) return false;
+  const bool cleared = prefs.remove("test_result");
+  prefs.end();
+  return cleared;
+}
+
 bool downloadDailyPhotoBin(Config &cfg) {
+  currentTestAssignment = "";
+  if (!deliverTestResult(cfg)) {
+    lastDeviceErrorCode = "DEVICE-TEST-RECEIPT";
+    lastDeviceErrorMessage = "測試顯示結果尚待確認";
+    return false;
+  }
+  currentFormalSlot = false;
   currentPrefetchOnly = false;
   offlineDeliveryModeMismatchDetected = false;
   if (!resumePendingQueueAck(cfg)) return false;
@@ -6508,12 +6725,13 @@ void reportDeviceStatus(Config &cfg, bool displayUpdated) {
   payload["warning_message"] = lastDeviceWarningMessage;
 #if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
   payload["transport_profile"] = "trusted-lan-http";
-  payload["transport_security_state"] = "degraded";
-  payload["transport_warning"] = "no_tls";
 #else
   payload["transport_profile"] = "https-only";
-  payload["transport_security_state"] = "secure-required";
 #endif
+  const bool usingTls = base.startsWith("https://");
+  payload["transport_scheme"] = usingTls ? "https" : "http";
+  payload["transport_security_state"] = usingTls ? "secure" : "degraded";
+  if (!usingTls) payload["transport_warning"] = "no_tls";
 #if INKTIME_PHOTOPAINTER_ENABLED
   payload["flash_bytes"] = ESP.getFlashChipSize();
   payload["psram_bytes"] = ESP.getPsramSize();
@@ -6753,22 +6971,26 @@ void sleepUntilNextSchedule(const Config &cfg, bool hasTime, const struct tm &no
     return;
   }
 
-  int curMinOfDay = now.tm_hour * 60 + now.tm_min;
-  int targetMin   = (int)cfg.refresh_hour * 60 + (int)cfg.refresh_minute;
-  int delta;
-
-  if (curMinOfDay < targetMin) delta = targetMin - curMinOfDay;
-  else                         delta = 24 * 60 - (curMinOfDay - targetMin);
-
-  if (delta < 1) delta = 24 * 60;
-
-#if DEBUG_LOG
-  DBG_PRINT("[SLEEP] nowMin="); DBG_PRINT(curMinOfDay);
-  DBG_PRINT(" targetMin="); DBG_PRINT(targetMin);
-  DBG_PRINT(" delta="); DBG_PRINTLN(delta);
-#endif
-
-  goDeepSleepMinutes((uint32_t)delta);
+  // Anchor to the day of the original clock sample. Rendering/network
+  // latency counts toward this interval, including across midnight.
+  struct tm target = now;
+  const int scheduled = cfg.refresh_hour * 60 + cfg.refresh_minute;
+  if (now.tm_hour * 60 + now.tm_min >= scheduled) ++target.tm_mday;
+  target.tm_hour = cfg.refresh_hour;
+  target.tm_min = cfg.refresh_minute;
+  target.tm_sec = 0;
+  target.tm_isdst = -1;
+  const time_t targetEpoch = mktime(&target);
+  const time_t sleepingAt = time(nullptr);
+  if (sleepingAt < static_cast<time_t>(kPairingMinimumEpoch) || targetEpoch <= 0) {
+    goDeepSleepMinutes(15);
+    return;
+  }
+  if (targetEpoch <= sleepingAt) {
+    goDeepSleepSeconds(60U);
+    return;
+  }
+  goDeepSleepUntilEpoch(sleepingAt, targetEpoch);
 }
 
 #if INKTIME_PHOTOPAINTER_ENABLED
@@ -7022,10 +7244,16 @@ static bool loadOfflineScheduledLocalFrame(
   currentFromQueue = displayIntent.ownsFormalSlot && inktime::boundedText(
       currentQueueItemId.c_str(), inktime::kQueueIdentifierMaxBytes)
     && currentQueueVersion >= 0;
+  currentFormalSlot = currentFromQueue && inktime::boundedText(
+    selectedRelease.c_str(), inktime::kQueueIdentifierMaxBytes);
+  currentFromQueue = currentFormalSlot;
   uint8_t* localFrame = nullptr;
   if (!photoPainter.loadFormalFrame(selectedSha.c_str(), rotation, &localFrame)) {
     lastDeviceErrorCode = "DEVICE-OFFLINE-FRAME";
     lastDeviceErrorMessage = "離線排程正式 Frame 不存在或完整性驗證失敗";
+    if (currentFormalSlot && !offlineScheduleTxnBlocked && !deviceAuthInvalid) {
+      sendQueueEvent(g_cfg, inktime::QueueEvent::DisplayFailed, false, lastDeviceErrorCode, true);
+    }
     return false;
   }
   if (frameData) heap_caps_free(frameData);
@@ -7083,16 +7311,6 @@ static void runOfflineLocalCycle(bool selectNext = false) {
         );
       }
     }
-  } else if (currentFromQueue) {
-    // A missing/corrupt formal frame still gets a durable terminal outcome;
-    // the queue reservation must not be silently left without a display ACK.
-    sendQueueEvent(
-      g_cfg,
-      inktime::QueueEvent::DisplayFailed,
-      false,
-      photoPainter.lastError(),
-      true
-    );
   }
   if (!displayUpdated && ok) {
     lastDeviceErrorCode = photoPainter.lastError();
@@ -7141,7 +7359,7 @@ void setup() {
   DBG_PRINTLN();
   DBG_PRINTLN("===== ESP32-S3 InkTime Daily Photo boot =====");
 #if INKTIME_ALLOW_INSECURE_DEVICE_HTTP
-  DBG_PRINTLN("[SECURITY] trusted-LAN HTTP build：僅限可信任 LAN／IoT VLAN，沒有 TLS");
+  DBG_PRINTLN("[SECURITY] trusted-LAN HTTP allowed on private IPs; HTTPS remains available");
 #endif
 #endif
 
@@ -7500,6 +7718,10 @@ void setup() {
       }
       initDisplay(g_cfg);
       displayUpdated = drawFromFrameData(g_cfg);
+    }
+    if (mayDisplay && !currentDisplaySkipped && !saveTestResult(g_cfg, displayUpdated)) {
+      lastDeviceWarningCode = "DEVICE-TEST-RECEIPT";
+      lastDeviceWarningMessage = "測試結果未能寫回 NVS";
     }
     if (displayUpdated) {
       INK_LOG_INFO("display_refresh_completed", "Display refresh completed");

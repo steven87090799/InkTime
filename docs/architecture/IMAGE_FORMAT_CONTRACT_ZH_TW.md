@@ -70,7 +70,7 @@ Pillow 12.3 TIFF 同樣在開啟時回 oriented dimensions；DB 不可再交換�
 
 ## Cache、安全與 diagnostics
 
-新 derivative 使用 `<sha256>-v2-<size>.jpg`。保留舊 JPEG cache，不原地改寫；首次需求才生成新版。
+新 derivative 使用 `<sha256>-v2-<size>.jpg`。舊 JPEG 可供離線唯讀預覽，只有確認新版 512px 可讀後才回收重複基本圖。較大保留圖按請求縮小。維護以衍生檔的 mtime 追蹤生成與實際使用，讀取驗證不延長期限。
 舊檔仍可由原 retention/capacity maintenance 處理，沒有新 O(N) request/startup inventory。
 保留 sharded single-flight、fsync、temporary file、atomic replace、來源 SHA 重算與尺寸驗證，
 並完整 load 小 JPEG 檢查 truncated pixel data。失敗清掉暫存檔。

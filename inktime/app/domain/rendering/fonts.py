@@ -78,6 +78,8 @@ class FontOption:
     active: bool
     missing_characters: tuple[str, ...] = ()
     error: str = ""
+    digest: str = ""
+    embedded_version: str = ""
 
     @property
     def compatible(self) -> bool:
@@ -89,6 +91,12 @@ class FontManager:
         self.root = root.resolve()
         self.builtin_root = (builtin_root or DEFAULT_FONT_ASSET_ROOT).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def digest(path: Path) -> str:
+        import hashlib
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
 
     def scan(self) -> list[Path]:
         return sorted(
@@ -166,7 +174,19 @@ class FontManager:
                     pass
             except TTLibError as exc:
                 raise ValueError("字型檔案無法解析") from exc
-            os.replace(temporary_path, destination)
+            # Never overwrite a referenced file. Link only complete bytes and
+            # deduplicate identical concurrent uploads by their content.
+            digest = self.digest(temporary_path)
+            try:
+                os.link(temporary_path, destination)
+            except FileExistsError:
+                if destination.is_symlink() or self.digest(destination) != digest:
+                    destination = self.root / f"{digest}{destination.suffix.lower()}"
+                    try:
+                        os.link(temporary_path, destination)
+                    except FileExistsError:
+                        if destination.is_symlink() or self.digest(destination) != digest:
+                            raise ValueError("版本化字型路徑衝突") from None
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
@@ -219,6 +239,7 @@ class FontManager:
             error = ""
             missing: tuple[str, ...] = ()
             try:
+                embedded = self.family_and_version(path)[1]
                 missing = tuple(self.missing_characters(path, FONT_COMPATIBILITY_TEXT))
             except (OSError, KeyError, ValueError, TTLibError) as exc:
                 error = f"內建字型無法讀取：{exc}"
@@ -229,11 +250,13 @@ class FontManager:
                     style=builtin.style,
                     description=builtin.description,
                     version=builtin.version,
+                    embedded_version=embedded if not error else "",
                     filename=builtin.filename,
                     source_url=builtin.source_url,
                     license_url=builtin.license_url,
                     built_in=True,
                     active=current_path == path.resolve(),
+                    digest=self.digest(path) if not error else "",
                     missing_characters=missing,
                     error=error,
                 )
@@ -260,6 +283,7 @@ class FontManager:
                     license_url="",
                     built_in=False,
                     active=current_path == path.resolve(),
+                    digest=self.digest(path) if not error else "",
                     missing_characters=missing,
                     error=error,
                 )

@@ -41,7 +41,10 @@ def _seasonal_status():
     service = _seasonal()
     target = service.today() + timedelta(days=int(service.settings.get("analysis.prepare_ahead_days", 1)))
     state = service.repository.status(target, service.window(), offset=(page - 1) * 100)
-    state["waiting_for_display_ack"] = service.preparation_target(datetime.now(timezone.utc)) is None
+    now = datetime.now(timezone.utc)
+    state["require_ack"] = service.settings.get("analysis.require_delivery_ack", True)
+    state["waiting_reason"] = service.waiting_reason(now) if service.preparation_target(now) is None else None
+    state["waiting_for_display_ack"] = state["waiting_reason"] == "waiting_for_morning_delivery_ack"
     return state
 
 
@@ -118,7 +121,7 @@ JOB_STATUS_LABELS = {
 }
 
 
-def _job_item_view(item) -> dict:
+def _job_item_view(item, kind="analysis") -> dict:
     status = str(item["status"])
     stage = str(item["stage"])
     attempts = int(item["attempts"] or 0)
@@ -175,14 +178,14 @@ def _job_item_view(item) -> dict:
             "explanation_detail": (
                 f"過程中曾重試 {attempts - 1} 次；最後一次已成功，舊錯誤不影響結果。"
                 if attempts > 1
-                else "模型結果已成功儲存。"
+                else "模型結果已成功儲存。" if kind == "analysis" and stage == "single" else "工作項目已成功完成。"
             ),
             "explanation_tone": "success",
         }
     if status == "running":
         return {
             "explanation_title": "正在處理",
-            "explanation_detail": "Worker 已領取此照片，正在執行目前階段。",
+            "explanation_detail": "Worker 已領取此項目，正在執行目前階段。",
             "explanation_tone": "active",
         }
     if status == "pending" and code in {"VLM-001", "VLM-002", "VLM-005", "AI-PROVIDER-TIMEOUT", "AI-PROVIDER-UNAVAILABLE"}:
@@ -257,6 +260,7 @@ def _job_performance_view(job) -> dict:
         average_seconds * 100_000 / effective_concurrency / 86_400 if average_seconds > 0 else None
     )
     return {
+        "measured_at": datetime.now(timezone.utc).isoformat(),
         "configured_concurrency": configured_concurrency,
         "worker_cap": worker_cap,
         "effective_concurrency": effective_concurrency,
@@ -360,7 +364,10 @@ def _job_status_view(job) -> dict:
         blocker_code = "PROVIDER-WAIT"
         action_url, action_label = "/providers", "查看模型與免費額度設定"
     if status == "budget_exceeded":
-        snapshot = current_app.extensions["inktime_budget_service"].snapshot(
+        from inktime.app.services.budgets import BudgetExceeded
+
+        budgets = current_app.extensions["inktime_budget_service"]
+        snapshot = budgets.snapshot(
             job_id,
             (
                 str(budget_candidate["photo_id"])
@@ -368,27 +375,24 @@ def _job_status_view(job) -> dict:
                 else None
             ),
         )
-        if int(snapshot.get("photo_unknown_count", 0)) or int(snapshot.get("job_unknown_count", 0)):
-            blocker_code = "HISTORICAL-UNKNOWN"
-            unknown_label = (
-                f"{budget_unknown['provider']} / {budget_unknown['model']}"
-                if budget_unknown
-                else "先前模型請求"
-            )
-            summary = (
-                f"這個工作曾被舊版規則暫停：{unknown_label} 留下 unknown 成本。"
-                "unknown 現在只保留追蹤，不再阻斷照片；按「繼續處理」即可恢復。"
-            )
-        elif snapshot.get("job_limit") is not None and float(
+        if snapshot.get("job_limit") is not None and float(
             snapshot.get("job_effective", 0)
         ) >= float(snapshot["job_limit"]):
             blocker_code = "BUDGET-001"
             summary = "這個工作的預算上限已用完；提高預算或建立新工作後才能繼續。"
         else:
-            blocker_code = "BUDGET-002"
-            summary = "每日、每月或單張照片的成本安全上限已觸發，工作已暫停。"
-            action_url = "/settings?search=budget"
-            action_label = "查看預算設定"
+            try:
+                budgets.assert_snapshot_allowed(job_id, snapshot)
+            except BudgetExceeded as exc:
+                blocker_code = "BUDGET-002"
+                summary = f"{exc}，工作已暫停。"
+                action_url = "/settings?search=budget"
+                action_label = "查看預算設定"
+            else:
+                summary = "工作仍暫停，目前已確認的支出未達停止上限。繼續時會重新檢查預算。"
+        if snapshot.get("photo_unknown_count") or snapshot.get("job_unknown_count"):
+            provider_label = str(budget_unknown["provider"]) if budget_unknown else "先前請求"
+            summary += f" 另有 {provider_label} 歷史費用尚待核對，請先查閱付費操作。"
     tone = (
         "success"
         if status == "completed"
@@ -494,10 +498,13 @@ def _available_job_actions(job) -> list[str]:
     if status in {"running", "retrying"}:
         actions.append("pause")
     if status in {"paused", "budget_exceeded"}:
-        actions.append("resume")
+        if json.loads(job["settings_json"] or "{}").get("complementary_lane") == "openai_backfill":
+            actions.append("recheck-openai")
+        else:
+            actions.append("resume")
     if status not in {"completed", "completed_with_errors", "failed", "cancelled"}:
         actions.append("cancel")
-    if status in {"failed", "completed_with_errors"} and int(job["failed_items"] or 0) > 0 and not json.loads(job["settings_json"]).get("seasonal_analysis"):
+    if job["kind"] != "analysis_batch" and status in {"failed", "completed_with_errors"} and int(job["failed_items"] or 0) > 0 and not json.loads(job["settings_json"]).get("seasonal_analysis"):
         actions.append("retry-failed")
         if str(job["kind"]) == "analysis" and normalize_analysis_strategy(job["strategy"]) != "local":
             actions.append("retry-failed-current")
@@ -570,7 +577,7 @@ def job_detail(job_id: str):
     total_pages = max(1, math.ceil(int(job["total_items"] or 0) / JOB_ITEM_PAGE_SIZE))
     page = min(max(1, request.args.get("page", 1, type=int)), total_pages)
     items = [
-        {**dict(item), **_job_item_view(item)}
+        {**dict(item), **_job_item_view(item, job["kind"])}
         for item in _repository().list_items(
             job_id,
             limit=JOB_ITEM_PAGE_SIZE,
@@ -585,7 +592,7 @@ def job_detail(job_id: str):
         job_view=_job_status_view(job),
         job_status_labels=JOB_STATUS_LABELS,
         available_actions=_available_job_actions(job),
-        performance=_job_performance_view(job),
+        performance=_job_performance_view(job) if job["kind"] == "analysis" else None,
         page=page,
         total_pages=total_pages,
         range_start=(page - 1) * JOB_ITEM_PAGE_SIZE + 1 if items else 0,
@@ -597,6 +604,8 @@ def job_detail(job_id: str):
 @administrator_required
 def create_job():
     payload = _payload()
+    if payload.get("photo_ids") is not None and payload.get("limit") is not None:
+        return {"message": "指定照片清單與張數上限請擇一使用"}, 400
     try:
         settings = validate_worker_settings(payload.get("settings", {}))
     except ValueError as exc:
@@ -700,6 +709,8 @@ def create_job():
 @administrator_required
 def selection_preview():
     payload = _payload()
+    if payload.get("photo_ids") is not None and payload.get("limit") is not None:
+        return {"message": "指定照片清單與張數上限請擇一使用"}, 400
     mode = str(payload.get("selection_mode", "pending"))
     if mode not in {"pending", "stale_only", "force_all"}:
         return {"message": "不支援的選片模式"}, 400
@@ -747,6 +758,8 @@ def selection_preview():
 @administrator_required
 def control_job(job_id: str, action: str):
     job = _job_or_404(job_id)
+    if action in {"retry-failed", "retry-failed-current"} and job["kind"] == "analysis_batch":
+        return {"message": "請至 Batch 頁核對原分片與費用後再決定是否重送", "detail_url": "/analysis/batches"}, 409
     if action == "retry-failed" and json.loads(job["settings_json"]).get("seasonal_analysis"):
         return {"message": "同期分析失敗項目請至同期分析頁面逐張確認重試", "detail_url": "/analysis/seasonal"}, 409
     if action == "retry-failed-current":
@@ -827,6 +840,11 @@ def job_status(job_id: str):
         "budget_limit": float(job["budget_limit"]) if job["budget_limit"] is not None else None,
         "available_actions": _available_job_actions(job),
         "view": view,
+        # Avoid re-aggregating the entire job every three seconds.
+        **({"performance": _job_performance_view(job)}
+           if job["kind"] == "analysis" and job["status"] in {
+               "completed", "completed_with_errors", "failed", "cancelled", "budget_exceeded"
+           } else {}),
         "page": page,
         "total_pages": total_pages,
         "items": [
@@ -838,7 +856,7 @@ def job_status(job_id: str):
                 "attempts": int(item["attempts"]),
                 "error_code": str(item["error_code"]) if item["error_code"] is not None else None,
                 "error_message": str(item["error_message"]) if item["error_message"] is not None else None,
-                **_job_item_view(item),
+                **_job_item_view(item, job["kind"]),
             }
             for item in items
         ],

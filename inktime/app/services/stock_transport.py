@@ -16,9 +16,10 @@ class UnsafeStockEndpoint(ValueError):
 
 
 class StockTransportError(OSError):
-    def __init__(self, message: str, *, code: str) -> None:
+    def __init__(self, message: str, *, code: str, status: int | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,7 @@ class StockLanTransport:
         target = resolve_stock_target(host, resolver=self.resolver)
         connection = self.connection_factory(target, target.addresses[0], float(connect_timeout))
         response: http.client.HTTPResponse | None = None
+        started = False
         try:
             try:
                 connection.connect()
@@ -178,6 +180,7 @@ class StockLanTransport:
             if connection.sock is None:
                 raise StockTransportError("DEVICE-009 Stock LAN 未建立連線", code="connect_failed")
             connection.sock.settimeout(float(read_timeout))
+            started = True
             connection.request(
                 "POST",
                 target.request_target,
@@ -195,12 +198,12 @@ class StockLanTransport:
                 response = connection.getresponse()
                 body = response.read(self.max_response_bytes + 1)
             except (TimeoutError, socket.timeout) as exc:
-                raise StockTransportError("DEVICE-009 Stock 回應逾時；不自動重送", code="read_timeout") from exc
+                raise StockTransportError("DEVICE-009 Stock 回應逾時；不自動重送", code="read_timeout", status=response.status if response else None) from exc
             if len(body) > self.max_response_bytes:
-                raise StockTransportError("DEVICE-009 Stock 回應過大", code="response_too_large")
+                raise StockTransportError("DEVICE-009 Stock 回應過大", code="response_too_large", status=response.status)
             status = int(response.status)
             if 300 <= status < 400:
-                raise StockTransportError("DEVICE-009 Stock 不允許 Redirect", code="redirect_rejected")
+                raise StockTransportError("DEVICE-009 Stock 不允許 Redirect", code="redirect_rejected", status=status)
             headers = {
                 str(key).lower(): str(value)[:256]
                 for key, value in response.getheaders()
@@ -209,6 +212,7 @@ class StockLanTransport:
         except StockTransportError:
             raise
         except (OSError, http.client.HTTPException) as exc:
-            raise StockTransportError("DEVICE-009 Stock LAN 上傳失敗；不自動重送", code="upload_failed") from exc
+            raise StockTransportError("DEVICE-009 Stock LAN 上傳失敗；不自動重送", code="upload_failed" if started else "connect_failed",
+                                      status=response.status if response else None) from exc
         finally:
             connection.close()

@@ -5,6 +5,12 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
 
 WORKDIR /build
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=4 update \
+    && apt-get -o Acquire::Retries=4 install -y --no-install-recommends curl gcc libc6-dev make patch tcl \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/ci/native/ /build/native/
+RUN sh native/build.sh pillow /native && sh native/build.sh sqlite /native
 ARG TARGETARCH
 COPY requirements-locks/ ./requirements-locks/
 RUN cp "requirements-locks/linux-${TARGETARCH}-py312.txt" requirements.txt \
@@ -31,14 +37,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Runtime/upgrade acceptance remains covered by hosted image and NAS tests.
 ARG DEBIAN_SNAPSHOT=20261012T000000Z
 ARG DEBIAN_RUNTIME_SNAPSHOT=20261012T000000Z
-# DSA-6607-1 / DSA-6657-1 / DSA-6682-1: signed trixie-security
-# snapshot with APT, Zstandard and OpenSSL fixes for both target architectures.
-ARG DEBIAN_SECURITY_SNAPSHOT=20261204T053000Z
+# Signed trixie-security snapshot for APT, Zstandard, OpenSSL and
+# shadow (DSA-6714-1) on both target architectures.
+ARG DEBIAN_SECURITY_SNAPSHOT=20261225T000000Z
 # Keep the other reviewed package families on their original snapshot.
-# SQLite and fixed zlib share this reviewed, signed sid snapshot.
-ARG DEBIAN_SQLITE_SNAPSHOT=20261103T023120Z
+# Signed sid snapshot for dpkg, glibc and zlib only.
+ARG DEBIAN_SID_SNAPSHOT=20261225T000000Z
 COPY scripts/ci/fetch_debian_packages.py /tmp/fetch_debian_packages.py
-RUN set -eux; \
+RUN --mount=type=bind,from=builder,source=/native,target=/native \
+    set -eux; \
     rm -f /etc/apt/sources.list.d/debian.sources; \
     printf '%s\n' \
         "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_RUNTIME_SNAPSHOT}/ trixie main" \
@@ -47,14 +54,14 @@ RUN set -eux; \
         > /etc/apt/sources.list; \
     printf '%s\n' "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ forky main" \
         > /etc/apt/sources.list.d/inktime-runtime-fixes.list; \
-    printf '%s\n' "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_SQLITE_SNAPSHOT}/ sid main" \
-        > /etc/apt/sources.list.d/inktime-sqlite-fix.list; \
+    printf '%s\n' "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_SID_SNAPSHOT}/ sid main" \
+        > /etc/apt/sources.list.d/inktime-sid-fixes.list; \
     printf '%s\n' \
         'Package: *' \
         'Pin: release n=forky' \
         'Pin-Priority: 100' \
         '' \
-        'Package: libsqlite3-0 bsdutils libblkid1 liblastlog2-2 libmount1 libsmartcols1 libuuid1 login mount util-linux libacl1 ncurses-base ncurses-bin libncurses6 libncursesw6 libtinfo6 perl-base libc6 libc-bin libc-gconv-modules-extra libsystemd0 libudev1' \
+        'Package: bsdutils libblkid1 liblastlog2-2 libmount1 libsmartcols1 libuuid1 login mount util-linux libacl1 ncurses-base ncurses-bin libncurses6 libncursesw6 libtinfo6 perl-base libsystemd0 libudev1' \
         'Pin: release n=forky' \
         'Pin-Priority: 1001' \
         '' \
@@ -62,7 +69,7 @@ RUN set -eux; \
         'Pin: release n=sid' \
         'Pin-Priority: 50' \
         '' \
-        'Package: libsqlite3-0' \
+        'Package: dpkg libc6 libc-bin libc-gconv-modules-extra zlib1g' \
         'Pin: release n=sid' \
         'Pin-Priority: 1002' \
         > /etc/apt/preferences.d/inktime-runtime-fixes; \
@@ -87,18 +94,19 @@ RUN set -eux; \
     apt_install \
         apt=3.0.4 \
         bsdutils \
+        dpkg=1.23.12 \
         gzip \
         libacl1 \
         libapt-pkg7.0=3.0.4 \
         libblkid1 \
-        libc6 \
-        libc-bin \
+        libc6=2.44-6 \
+        libc-bin=2.44-6 \
+        libc-gconv-modules-extra=2.44-6 \
         liblastlog2-2 \
         libmount1 \
         libncursesw6 \
         libpcre2-8-0 \
         libssl3t64=3.5.10-1~deb13u1 \
-        libsqlite3-0=3.54.1-1 \
         libsmartcols1 \
         libsystemd0 \
         libtinfo6 \
@@ -106,6 +114,8 @@ RUN set -eux; \
         libuuid1 \
         libzstd1=1.5.7+dfsg-1+deb13u1 \
         login \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
         mount \
         ncurses-base \
         ncurses-bin \
@@ -138,8 +148,10 @@ RUN set -eux; \
         ncurses_version="$(dpkg-query -W -f='${Version}' "${ncurses_package}")"; \
         dpkg --compare-versions "${ncurses_version}" ge '6.6+20260608-2'; \
     done; \
-    libc_version="$(dpkg-query -W -f='${Version}' libc6)"; \
-    dpkg --compare-versions "${libc_version}" ge '2.43-7'; \
+    for libc_package in libc6 libc-bin libc-gconv-modules-extra; do \
+        test "$(dpkg-query -W -f='${Version}' "$libc_package")" = 2.44-6; \
+    done; \
+    test "$(dpkg-query -W -f='${Version}' dpkg)" = 1.23.12; \
     for systemd_package in libsystemd0 libudev1; do \
         systemd_version="$(dpkg-query -W -f='${Version}' "${systemd_package}")"; \
         dpkg --compare-versions "${systemd_version}" ge '262-1'; \
@@ -152,9 +164,10 @@ RUN set -eux; \
     done; \
     zstd_version="$(dpkg-query -W -f='${Version}' libzstd1)"; \
     dpkg --compare-versions "${zstd_version}" eq '1.5.7+dfsg-1+deb13u1'; \
+    dpkg -i /native/sqlite.deb; \
     sqlite_version="$(dpkg-query -W -f='${Version}' libsqlite3-0)"; \
-    dpkg --compare-versions "${sqlite_version}" eq '3.54.1-1'; \
-    python -c "import sqlite3; assert sqlite3.sqlite_version_info == (3,54,1); c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE documents USING fts5(text, detail=none)'); c.executemany('INSERT INTO documents(rowid,text) VALUES (?,?)', [(i,'ab') for i in range(1,56)]+[(-9223372036854775808,'abc')]); assert c.execute(\"SELECT count(*) FROM documents WHERE documents MATCH 'a*'\").fetchone() == (56,); c.close()"; \
+    dpkg --compare-versions "${sqlite_version}" eq '3.55.0-0inktime1'; \
+    python -c "import sqlite3; assert sqlite3.sqlite_version_info == (3,55,0); c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE documents USING fts5(text, detail=none)'); c.executemany('INSERT INTO documents(rowid,text) VALUES (?,?)', [(i,'ab') for i in range(1,56)]+[(-9223372036854775808,'abc')]); assert c.execute(\"SELECT count(*) FROM documents WHERE documents MATCH 'a*'\").fetchone() == (56,); c.close()"; \
     apt-get check; \
     rm /tmp/fetch_debian_packages.py; \
     mount --version; \
@@ -163,6 +176,7 @@ RUN set -eux; \
     perl -e 'print "$^V\n"'; \
     python -c "import ctypes, hashlib, sqlite3, ssl, zlib; [ctypes.CDLL(name) for name in ('libacl.so.1', 'libtinfo.so.6')]; assert sqlite3.connect(':memory:').execute('SELECT 1').fetchone() == (1,); assert hashlib.sha256(b'ABI').hexdigest(); assert zlib.decompress(zlib.compress(b'ABI')) == b'ABI'; assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0"; \
     rm -f /etc/apt/sources.list.d/inktime-runtime-fixes.list \
+        /etc/apt/sources.list.d/inktime-sid-fixes.list \
         /etc/apt/preferences.d/inktime-runtime-fixes; \
     rm -rf /var/lib/apt/lists/*
 
@@ -172,7 +186,11 @@ RUN groupadd --gid 10001 inktime \
 WORKDIR /app
 COPY --from=builder /build/requirements.txt ./
 RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
+    --mount=type=bind,from=builder,source=/native,target=/native \
+    --mount=type=bind,from=builder,source=/build/native,target=/backports \
     python -m pip install --require-hashes --no-cache-dir --no-compile --no-index --find-links=/wheels -r requirements.txt \
+    && python /backports/install_pillow.py /native/_imagingmath.so \
+    && python /backports/verify_pillow.py /native/_imagingmath.so \
     && python -m pip uninstall --yes pip setuptools \
     && rm -f requirements.txt
 COPY --chown=inktime:inktime inktime/ ./inktime/

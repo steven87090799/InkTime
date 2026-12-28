@@ -206,7 +206,11 @@ class WeatherService:
                 values = daily.get(field)
                 if not isinstance(values, list) or not values:
                     raise ValueError("weather daily temperatures are missing")
-            code = int(current.get("weather_code", (daily.get("weather_code") or [0])[0]))
+            code = current.get("weather_code")
+            observed = current.get("time")
+            if type(code) is not int or not isinstance(observed, str) or "T" not in observed:
+                raise ValueError("weather observation lacks code or time")
+            datetime.fromisoformat(observed.replace("Z", "+00:00"))
             candidate: dict[str, Any] = {
                 "available": True,
                 "temperature_c": float(current["temperature_2m"]),
@@ -216,7 +220,7 @@ class WeatherService:
                 "maximum_c": float(daily["temperature_2m_max"][0]),
                 "weather_code": code,
                 "condition": WEATHER_LABELS.get(code, "天氣狀況未知"),
-                "observed_at": str(current.get("time", "")),
+                "observed_at": observed,
             }
             # Empty or incomplete responses never replace a usable stale value.
             if not candidate.get("observed_at"):

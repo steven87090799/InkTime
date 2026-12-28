@@ -89,6 +89,12 @@ class ProviderQuotaRepository:
                 "INSERT OR IGNORE INTO provider_quota_state(scope,failures,circuit_until) VALUES (?,0,0)",
                 (self.scope,),
             )
+            provider_id = getattr(getattr(channel, "provider", None), "provider_id", None)
+            if provider_id:
+                connection.execute(
+                    "INSERT INTO provider_quota_routes(provider_id,scope) VALUES(?,?) "
+                    "ON CONFLICT(provider_id) DO UPDATE SET scope=excluded.scope", (provider_id, self.scope)
+                )
             if error is None:
                 connection.execute("UPDATE provider_quota_state SET failures=0 WHERE scope=?", (self.scope,))
             else:

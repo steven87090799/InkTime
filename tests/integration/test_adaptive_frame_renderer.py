@@ -760,12 +760,12 @@ def test_adaptive_candidate_query_filters_freshness_before_the_bounded_limit(
     )
 
     compact_sql = " ".join(str(observed["sql"]).split())
-    recent_filter = "NOT ( EXISTS(SELECT 1 FROM display_history recent_dh"
+    recent_filter = "NOT ( (p.display_count>0 AND COALESCE(julianday(p.last_displayed_at)"
     assert rows == []
     assert recent_filter in compact_sql
     assert compact_sql.index(recent_filter) < compact_sql.index("ORDER BY p.captured_at")
     assert compact_sql.index("ORDER BY p.captured_at") < compact_sql.index("LIMIT ?")
-    assert observed["parameters"] == ("primary", 300)
+    assert observed["parameters"] == ("primary", "[]", 300, 0)
 
 
 def test_all_formal_frame_layouts_render_with_the_resolved_photos(app, tmp_path):

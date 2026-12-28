@@ -15,3 +15,17 @@ def weekly_times(settings, target: date, fallback) -> list[str]:
     value = settings.get("display.weekend_times" if weekend else "display.weekday_times",
                          WEEKEND_TIMES if weekend else WEEKDAY_TIMES)
     return validate_offline_schedule(str(value).split(","), maximum=16, minimum_gap_minutes=30)
+
+
+def validate_weekly_device(connection, maximum: int, minimum_gap: int) -> None:
+    """Check effective clocks inside the same transaction as the policy or device edit."""
+    import json
+
+    policy = {row["key"]: json.loads(row["value_json"]) for row in connection.execute(
+        "SELECT key,value_json FROM settings WHERE key IN "
+        "('display.weekly_schedule_enabled','display.weekday_times','display.weekend_times')"
+    )}
+    if policy.get("display.weekly_schedule_enabled", True):
+        for key, default in (("display.weekday_times", WEEKDAY_TIMES), ("display.weekend_times", WEEKEND_TIMES)):
+            validate_offline_schedule(str(policy.get(key, default)).split(","),
+                                      maximum=maximum, minimum_gap_minutes=minimum_gap)

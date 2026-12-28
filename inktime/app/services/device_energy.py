@@ -118,12 +118,12 @@ class DeviceEnergyService:
                 "battery_voltage": _number(sample["battery_voltage"]),
                 "refresh_seconds": (
                     float(sample["refresh_duration_ms"]) / 1000.0
-                    if sample["refresh_duration_ms"] is not None
+                    if (sample["refresh_duration_ms"] or 0) > 0
                     else None
                 ),
                 "wake_seconds": (
                     float(sample["wake_duration_ms"]) / 1000.0
-                    if sample["wake_duration_ms"] is not None
+                    if (sample["wake_duration_ms"] or 0) > 0
                     else None
                 ),
                 "usb_power": (None if sample["usb_power"] is None else bool(sample["usb_power"])),
@@ -133,6 +133,7 @@ class DeviceEnergyService:
         return {
             "device": device,
             "days": days,
+            "period_total": samples[0].get("period_total", len(samples)) if samples else 0,
             "samples": samples,
             "recent_samples": list(reversed(samples[-30:])),
             "chart_samples": _thin(chart_samples),

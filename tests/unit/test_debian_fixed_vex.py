@@ -166,6 +166,34 @@ def test_openssl_attests_only_signed_debian_security_build(arch, name, code, ver
         assert statements[0]["status"] == "fixed"
         assert statements[0]["products"] == [{"@id": purl}]
         assert "DSA-6682-1" in statements[0]["status_notes"]
-        assert "20261204T053000Z" in statements[0]["status_notes"]
+        assert "20261225T000000Z" in statements[0]["status_notes"]
     package["SrcRelease"] = "1~deb13u0"
+    assert build_vex(report, IMAGE)["statements"] == []
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+@pytest.mark.parametrize("name,source,version,release,code", [
+    ("dpkg", "dpkg", "1.23.12", "", "CVE-2026-91094"),
+    *((name, "glibc", "2.44", "6", "CVE-2026-146838")
+      for name in ("libc6", "libc-bin", "libc-gconv-modules-extra")),
+    *(("libsqlite3-0", "sqlite3", "3.55.0", "0inktime1", "CVE-2026-" + code)
+      for code in ("119373", "119374", "119379", "119586", "154739", "154740")),
+])
+def test_native_fix_requires_exact_source_and_binary(arch, name, source, version, release, code):
+    report = _report()
+    binary = version + ("-" + release if release else "")
+    purl = f"pkg:deb/debian/{name}@{binary}?arch={arch}&distro=debian-13.6"
+    package = report["Results"][0]["Packages"][0]
+    package.update(ID=name + "@" + binary, Name=name, Version=version, Release=release,
+                   SrcName=source, SrcVersion=version, SrcRelease=release, Arch=arch)
+    finding = report["Results"][0]["Vulnerabilities"][0]
+    finding.update(VulnerabilityID=code, PkgID=package["ID"], PkgName=name,
+                   InstalledVersion=binary, PkgIdentifier={"PURL": purl})
+    statement, = build_vex(report, IMAGE)["statements"]
+    assert statement["products"] == [{"@id": purl}]
+    assert binary in statement["status_notes"]
+    package["SrcRelease"] = "1"
+    assert build_vex(report, IMAGE)["statements"] == []
+    package["SrcRelease"] = release
+    package["Release"] = "1"
     assert build_vex(report, IMAGE)["statements"] == []

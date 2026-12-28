@@ -16,10 +16,12 @@ def openai_cost_projection(database, *, model: str = DEFAULT_OPENAI_MODEL, remai
     if prices is None:
         return result
     with database.session() as connection:
+        connection.execute("BEGIN")
         matched = bool(connection.execute(
             "SELECT 1 FROM api_usage u JOIN providers p ON p.id=u.provider_id "
             "WHERE p.kind='openai' AND u.model=? AND u.photo_id IS NOT NULL "
-            "AND u.status='completed' AND u.usage_complete=1 LIMIT 1", (model,),
+            "AND u.status='completed' AND u.usage_complete=1 AND NOT EXISTS (SELECT 1 FROM api_usage bad "
+            "WHERE bad.photo_id=u.photo_id AND bad.usage_complete=0) LIMIT 1", (model,),
         ).fetchone())
         # At most 500 recent photos, including their repairs; no photo bytes,
         # filesystem paths or private response content are loaded by this query.

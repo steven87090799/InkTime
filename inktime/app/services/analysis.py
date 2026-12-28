@@ -48,6 +48,7 @@ from inktime.app.domain.photos.quality_policy import (
     is_confirmed_screenshot,
     local_candidate_score,
 )
+from inktime.app.providers.base import compatible_rejection_confirmed
 from inktime.app.providers.base import ProviderResponse, Usage, VisionAttemptState, VisionProvider, request_definitely_not_sent
 from inktime.app.providers.base import assert_complete_response, provider_process_timeout, openai_request_rejected
 from inktime.app.repositories.photos import PhotoRepository
@@ -59,7 +60,7 @@ from inktime.app.repositories.billable_operations import (
     UnreconciledOperationError,
     paid_operation_lock_name,
 )
-from inktime.app.repositories.model_evidence import ModelReceiptReadError, read_saved_photo_response
+from inktime.app.repositories.model_evidence import ModelReceiptReadError, read_saved_transport, validate_saved_transport
 from inktime.app.services.budgets import BudgetService
 from inktime.app.services.usage_tracking import record_failed_unknown_usage
 from inktime.app.services.usage_periods import usage_periods
@@ -213,21 +214,8 @@ class PhotoAnalysisService:
             "daily_photo_limit": int(settings.get("analysis.ai_daily_photo_limit", 0)),
             "monthly_photo_limit": int(settings.get("analysis.ai_monthly_photo_limit", 0)),
         }
-        analysis_model_value = settings.get("model.analysis_model", None)
-        legacy_model_value = settings.get("model.high_model", None)
-        # Existing installations may have a customized legacy high model.  A
-        # newly inserted canonical default must not silently discard it; once
-        # the new key is explicitly customized, it becomes authoritative.
-        legacy_is_authoritative = (
-            callable(getattr(settings, "is_explicit", None))
-            and not settings.is_explicit("model.analysis_model")
-            and settings.is_explicit("model.high_model")
-        )
-        analysis_model = str(
-            (legacy_model_value if legacy_is_authoritative else analysis_model_value)
-            or legacy_model_value
-            or settings.get("model.low_model", "high-quality-vision")
-        )
+        from inktime.app.domain.analysis.plan import effective_analysis_model
+        analysis_model = effective_analysis_model(settings)
         effort = "none"
         # Only new Responses routes expose an independent effort. Historical
         # route/plan shapes and the OpenRouter scoring contract remain stable.
@@ -382,11 +370,12 @@ class PhotoAnalysisService:
                 "value": values.get(key, "—"),
                 "threshold": check_thresholds.get(key, "—"),
                 "hit": bool(hit),
-                "enabled": bool(
+                "mandatory": key == "screenshot_strong",
+                "enabled": key == "screenshot_strong" or (bool(policy_settings["analysis.prefilter_enabled"]) and bool(
                     policy_settings["analysis.prefilter_screenshots"]
                     if key in screenshot_checks
                     else policy_settings["analysis.prefilter_low_quality"]
-                ),
+                )),
             }
             for key, hit in policy["evidence"]["checks"].items()
         ]
@@ -775,11 +764,9 @@ class PhotoAnalysisService:
         if saved is None:
             return None
         try:
-            receipt = read_saved_photo_response(saved)
+            context, request, plan, plan_json, response = read_saved_transport(saved)
         except ModelReceiptReadError as exc:
             raise UnreconciledOperationError("無法核對已保存的模型請求，禁止自動重送") from exc
-        context, request, response, result = receipt.context, receipt.request, receipt.response, receipt.result
-        plan = receipt.plan
         operation_id = str(saved["id"])
         provider_name = str(context.get("provider") or "stored-provider")
         stored_provider_id = context.get("provider_id") or saved["reserved_provider_id"]
@@ -809,6 +796,7 @@ class PhotoAnalysisService:
                     and pricing_provider.estimate_cost(response.served_model or model, response.usage) is not None)
             ):
                 self.budgets.release("vision:" + operation_id)
+        result = validate_saved_transport(context, request, plan, plan_json, response).result
         with self.photos.database.transaction(operation="analysis_recover_paid") as connection:
             result = self._save_result(
                 photo_id=photo_id, job_id=job_id, stage="single", provider=provider_id, model=model,
@@ -817,7 +805,7 @@ class PhotoAnalysisService:
                 schema_kind="full", score_kind=SEMANTIC_SCORE_KIND,
                 prompt_version=str(context.get("prompt_version") or plan.get("prompt_version") or PROMPT_VERSION),
                 analysis_fingerprint=context.get("analysis_fingerprint") or (stored_analysis_fingerprint(plan) if plan else None),
-                analysis_spec_json=receipt.plan_json,
+                analysis_spec_json=plan_json,
                 vision_request_fingerprint=saved["request_fingerprint"],
                 vision_input_spec_json=context.get("vision_input_spec_json"),
                 analysis_source="recovered", connection=connection,
@@ -848,6 +836,7 @@ class PhotoAnalysisService:
         _excluded_providers: set[str] | None = None,
         _trace_id: str | None = None,
     ) -> tuple[dict, str, float, bool, str, str, str, str, Usage, int, str | None]:
+        plan_model = model
         selected_channel = None
         selected_provider = provider
         # Enumerate Frozen Route identities before consulting network state.
@@ -927,7 +916,7 @@ class PhotoAnalysisService:
                         job_id=job_id,
                         photo_id=photo_id,
                         stage=stage,
-                        trace_id=request_fingerprint,
+                        trace_id=_trace_id or request_fingerprint,
                     )
                     return (
                         validate_analysis_result(cached["result"]),
@@ -940,7 +929,7 @@ class PhotoAnalysisService:
                         vision_json,
                         Usage(),
                         0,
-                        None,
+                        _trace_id,
                     )
                 except AnalysisValidationError:
                     pass
@@ -960,7 +949,7 @@ class PhotoAnalysisService:
             job_id=job_id,
             photo_id=photo_id,
             stage=stage,
-            trace_id=prompt_version,
+            trace_id=_trace_id or prompt_version,
         )
         has_checkpoint = BillableOperationRepository(self.photos.database).check_retry(
             content_sha256, request_fingerprint, reuse_completed=not force_recompute, job_id=job_id,
@@ -990,7 +979,7 @@ class PhotoAnalysisService:
                     job_id=job_id,
                     photo_id=photo_id,
                     stage=stage,
-                    trace_id=prompt_version,
+                    trace_id=_trace_id or prompt_version,
                 )
                 return (
                     validate_analysis_result(cached["result"]),
@@ -1003,12 +992,15 @@ class PhotoAnalysisService:
                     vision_json,
                     Usage(),
                     0,
-                    None,
+                    _trace_id,
                 )
         if not force_recompute or waited_for_owner:
             cached = get_cache()
             if cached is not None and is_force_generation(cached):
                 self.photos.finish_ai_cache_reservation(cache_key, owner_id)
+                if _trace_id:
+                    self._activity("INFO", "caption_cache_hit", "備援改用已保存的模型結果",
+                                   trace_id=_trace_id, photo_id=photo_id, job_id=job_id, stage=stage)
                 return (
                     validate_analysis_result(cached["result"]),
                     str(cached["raw_json"]),
@@ -1020,7 +1012,7 @@ class PhotoAnalysisService:
                     vision_json,
                     Usage(),
                     0,
-                    None,
+                    _trace_id,
                 )
         trace_id = _trace_id
         # Budget/cache/trace checks can fail before a request is started.  Keep
@@ -1131,7 +1123,7 @@ class PhotoAnalysisService:
                 return self._model_call(
                     provider=provider,
                     image_factory=image_factory,
-                    model=model,
+                    model=plan_model,
                     detail=detail,
                     stage=stage,
                     job_id=job_id,
@@ -1222,28 +1214,34 @@ class PhotoAnalysisService:
             provider_id=str(getattr(actual_call_provider, "provider_id", actual_call_provider.name)),
             requested_model=model,
         )
-        operations = BillableOperationRepository(self.photos.database)
-        operation_id, checkpoint = operations.begin(
-            content_sha256, vision_request_fingerprint, reuse_completed=reuse_completed, guard_paid_photo=True,
-            context={
-                **(operation_context or {}),
-                "provider": actual_call_provider.name, "provider_id": getattr(actual_call_provider, "provider_id", actual_call_provider.name),
-                "model": model, "photo_id": photo_id, "job_id": job_id, "prompt_version": prompt_version,
-                "schema_version": cache_schema_version, "caption_controls": caption_controls,
-                "vision_input_spec_json": vision_input_spec_json,
-            },
-        )
-        completed_checkpoint = checkpoint is not None and operations.is_completed(operation_id)
-        if checkpoint is None and self.budgets:
-            try:
-                self.budgets.reserve(
-                    "vision:" + operation_id,
-                    self.budgets.estimate_reserve(actual_call_provider, model, output_tokens=max_tokens),
-                    job_id=job_id, photo_id=photo_id, provider_id=getattr(actual_call_provider, "provider_id", None),
-                )
-            except Exception:
-                operations.finish(operation_id, not_sent=True)
-                raise
+        try:
+            operations = BillableOperationRepository(self.photos.database)
+            operation_id, checkpoint = operations.begin(
+                content_sha256, vision_request_fingerprint, reuse_completed=reuse_completed, guard_paid_photo=True,
+                context={
+                    **(operation_context or {}),
+                    "provider": actual_call_provider.name, "provider_id": getattr(actual_call_provider, "provider_id", actual_call_provider.name),
+                    "model": model, "photo_id": photo_id, "job_id": job_id, "prompt_version": prompt_version,
+                    "schema_version": cache_schema_version, "caption_controls": caption_controls,
+                    "vision_input_spec_json": vision_input_spec_json,
+                },
+            )
+            completed_checkpoint = checkpoint is not None and operations.is_completed(operation_id)
+            if checkpoint is None and self.budgets:
+                try:
+                    self.budgets.reserve(
+                        "vision:" + operation_id,
+                        self.budgets.estimate_reserve(actual_call_provider, model, output_tokens=max_tokens),
+                        job_id=job_id, photo_id=photo_id, provider_id=getattr(actual_call_provider, "provider_id", None),
+                    )
+                except Exception:
+                    operations.finish(operation_id, not_sent=True)
+                    raise
+        except Exception as exc:
+            self._trace_write("update_attempt_from_call", vision_attempt_id, None, status="FAILED",
+                              error_code="AI-NOT-SENT", error_message=type(exc).__name__,
+                              completed_at=datetime.now(timezone.utc).isoformat())
+            raise
         try:
             call: dict[str, Any] = {
                 "image_path": image,
@@ -1377,7 +1375,7 @@ class PhotoAnalysisService:
             )
             raise
         except Exception as error:
-            if openai_request_rejected(actual_call_provider, error):
+            if (openai_request_rejected(actual_call_provider, error) or compatible_rejection_confirmed(actual_call_provider, error)):
                 operations.finish_rejected(operation_id, error)
                 if self.budgets:
                     self.budgets.release("vision:" + operation_id)
@@ -1444,26 +1442,35 @@ class PhotoAnalysisService:
                 error_code="AI-PROVIDER-UNAVAILABLE",
             )
             raise
-        total_cost, vision_usage_id = self._record(
-            provider, model, job_id, photo_id, stage, response, started_at, started_perf,
-            operation_id=operation_id,
-        )
-        if self.budgets and (response.usage.provider_reported_cost is not None or
-                             (response.usage.tokens_reported and provider.estimate_cost(str(response.served_model or model), response.usage) is not None)):
-            self.budgets.release("vision:" + operation_id)
-        self._trace_write(
-            "update_run_progress",
-            trace_id,
-            response_received_at=(
-                response.call_trace.response_received_at if response.call_trace is not None else None
-            ),
-        )
-        total_input_tokens = response.usage.input_tokens
-        total_output_tokens = response.usage.output_tokens
-        total_cached_tokens = response.usage.cached_tokens
-        total_reasoning_tokens = response.usage.reasoning_tokens
-        parse_started_at = datetime.now(timezone.utc).isoformat()
-        assert_complete_response(response)
+        vision_usage_id = None
+        try:
+            total_cost, vision_usage_id = self._record(
+                actual_call_provider, model, job_id, photo_id, stage, response, started_at, started_perf,
+                operation_id=operation_id,
+            )
+            if self.budgets and (response.usage.provider_reported_cost is not None or
+                                 (response.usage.tokens_reported and actual_call_provider.estimate_cost(str(response.served_model or model), response.usage) is not None)):
+                self.budgets.release("vision:" + operation_id)
+            self._trace_write(
+                "update_run_progress",
+                trace_id,
+                response_received_at=(
+                    response.call_trace.response_received_at if response.call_trace is not None else None
+                ),
+            )
+            total_input_tokens = response.usage.input_tokens
+            total_output_tokens = response.usage.output_tokens
+            total_cached_tokens = response.usage.cached_tokens
+            total_reasoning_tokens = response.usage.reasoning_tokens
+            parse_started_at = datetime.now(timezone.utc).isoformat()
+            assert_complete_response(response)
+        except Exception as exc:
+            self._trace_write("update_attempt_from_call", vision_attempt_id, response.call_trace,
+                              status="FAILED", error_code="AI-RESPONSE-INCOMPLETE" if response.refusal or
+                              response.finish_reason in {"length", "content_filter", "max_tokens"} else "AI-RECEIPT",
+                              error_message=type(exc).__name__, api_usage_id=vision_usage_id,
+                              served_model=response.served_model, completed_at=datetime.now(timezone.utc).isoformat())
+            raise
         try:
             local_json = extract_json_value(response.content)
             candidate = local_json if isinstance(local_json, dict) else response.content
@@ -1485,7 +1492,7 @@ class PhotoAnalysisService:
                 parsed_at=parsed_at,
                 completed_at=parsed_at,
             )
-        except AnalysisValidationError as validation_error:
+        except Exception as validation_error:
             self._trace_write(
                 "update_attempt_from_call",
                 vision_attempt_id,

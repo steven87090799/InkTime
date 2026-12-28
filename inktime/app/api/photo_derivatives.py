@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from flask import current_app, send_file
+from flask import current_app, request, send_file
 
 from inktime.app.core.paths import safe_join, UnsafePathError
 from inktime.app.domain.photos.formats import DERIVATIVE_MEDIA_TYPE, ImageSourceError, log_image_error
@@ -15,6 +15,8 @@ def photo_derivative_response(photo_id: str, size: int, *, invalid_path_status: 
     try:
         if photo is None or not str(photo["sha256"] or ""):
             raise ImageSourceError("IMG-MISSING", "找不到照片", 404)
+        if "sha256" in request.args and request.args["sha256"] != photo["sha256"]:
+            raise ImageSourceError("THUMB-004", "照片內容已變更", 409)
         suffix = Path(photo["relative_path"]).suffix.lower()
         path = safe_join(Path(photo["root_path"]), photo["relative_path"], decode_url=False)
         cache = current_app.extensions["inktime_thumbnail_cache"]

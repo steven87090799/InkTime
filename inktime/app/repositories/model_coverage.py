@@ -92,7 +92,14 @@ def remember_model_result(connection, content_sha256: str, snapshot: dict) -> bo
             return {}
 
     place = optional_object(location[0]) if location else {}
-    if place.get("landmark_source") == "vision":
+    authoritative = connection.execute(
+        "SELECT evidence_json FROM landmark_versions WHERE content_sha256=?", (content_sha256,),
+    ).fetchone()
+    if authoritative:
+        snapshot["landmark_evidence"] = optional_object(authoritative[0])
+    elif previous and optional_object(previous[0]).get("landmark_evidence") is not None:
+        snapshot["landmark_evidence"] = optional_object(previous[0])["landmark_evidence"]
+    elif place.get("landmark_source") == "vision":
         snapshot["landmark_evidence"] = {key: place.get(key) for key in ("landmark", "landmark_confidence", "landmark_source")}
     elif previous:
         evidence = optional_object(previous[0]).get("landmark_evidence")

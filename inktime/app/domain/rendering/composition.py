@@ -67,16 +67,16 @@ def _saliency_focus(image: Image.Image) -> CropAnalysis:
     sample.thumbnail((320, 320), Image.Resampling.LANCZOS)
     edge = sample.convert("L").filter(ImageFilter.FIND_EDGES)
     hsv = sample.convert("HSV")
-    grid = 8
-    cell_width = max(1, sample.width // grid)
-    cell_height = max(1, sample.height // grid)
+    columns, rows = min(8, sample.width), min(8, sample.height)
+    cell_width = sample.width // columns
+    cell_height = sample.height // rows
     cells: list[tuple[float, float, float, tuple[float, float, float, float]]] = []
-    for row in range(grid):
-        for column in range(grid):
+    for row in range(rows):
+        for column in range(columns):
             left = column * cell_width
             top = row * cell_height
-            right = sample.width if column == grid - 1 else (column + 1) * cell_width
-            bottom = sample.height if row == grid - 1 else (row + 1) * cell_height
+            right = sample.width if column == columns - 1 else (column + 1) * cell_width
+            bottom = sample.height if row == rows - 1 else (row + 1) * cell_height
             box = (left, top, right, bottom)
             edge_mean = float(ImageStat.Stat(edge.crop(box)).mean[0])
             saturation = float(ImageStat.Stat(hsv.crop(box)).mean[1])

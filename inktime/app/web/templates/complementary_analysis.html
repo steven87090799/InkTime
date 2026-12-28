@@ -23,7 +23,7 @@
   </details>
   {% endif %}
   {% if cfg['analysis.openai_backfill_policy'] == 'oldest' %}<p>補齊游標拍攝日期：{{ dual.control.cursor_date or '尚未開始' }}。<a href="/costs">每張、批次與剩餘成本估算</a></p>{% endif %}
-  <p>明天 <span id="daily-analysis-date">{{ dual.tomorrow }}</span>（涵蓋歷年同月同日）尚無模型資訊 <span id="daily-analysis-missing">{{ dual.tomorrow_missing }}</span> 張；失敗與待對帳項目仍須從原工作處理。</p>
+  <p>明天 <span id="daily-analysis-date">{{ dual.tomorrow }}</span>（歷年同月同日，按照片份數計算）尚無模型資訊 <span id="daily-analysis-missing">{{ dual.tomorrow_missing }}</span> 張；失敗與待對帳項目仍須從原工作處理。</p>
   <p class="muted">金額依 InkTime 已記錄的 API 用量與在途請求估算。請到 OpenAI Billing 核對實際贈額、其他服務的用量與補發日。兩個獨立計費帳戶請選分帳，兩把 Key 共用同一筆額度請選共用。</p>
   <form id="complementary-settings" class="form-grid">
     <label><input type="checkbox" name="analysis.complementary_enabled" {% if cfg['analysis.complementary_enabled'] %}checked{% endif %}>啟用 OpenAI 補齊設定（取代原有的免費全庫補齊）</label>

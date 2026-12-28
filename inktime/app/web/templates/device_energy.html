@@ -29,6 +29,9 @@
 
 {% if energy %}
 {% set summary = energy.summary %}
+{% if energy.period_total > summary.sample_count %}
+<p role="status" class="warning">期間共 {{ energy.period_total }} 筆，摘要與圖表僅涵蓋最近 {{ summary.sample_count }} 筆，從 {{ energy.samples[0].recorded_at|human_datetime }} 到 {{ energy.samples[-1].recorded_at|human_datetime }}。</p>
+{% endif %}
 {% set latest = summary.latest %}
 <section class="metrics energy-metrics" aria-label="能源摘要">
   <article>

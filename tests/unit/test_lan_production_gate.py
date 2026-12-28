@@ -17,6 +17,26 @@ from scripts.ci.persistence_fixture import LAN_SOURCE_ID, seed_lan_release_sourc
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
 
+def test_compose_wait_covers_scheduler_cycle_and_rejects_stale_heartbeats():
+    from datetime import datetime, timedelta, timezone
+
+    from inktime.app.workers.scheduler import OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS
+    from scripts.ci.scheduler_heartbeat import SCHEDULER_WAIT_SECONDS, fresh_scheduler
+
+    assert SCHEDULER_WAIT_SECONDS > OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS
+    now = datetime.now(timezone.utc)
+    started = now - timedelta(seconds=OBSERVABILITY_HEARTBEAT_INTERVAL_SECONDS)
+
+    def detail(stamp):
+        return {"service_heartbeats": {"scheduler": stamp.isoformat()}}
+
+    assert fresh_scheduler(detail(now), started)
+    assert not fresh_scheduler(detail(now), now)
+    assert not fresh_scheduler(detail(now - timedelta(seconds=91)), started)
+    assert not fresh_scheduler(detail(now + timedelta(minutes=1)), started)
+    assert not fresh_scheduler({}, started)
+
+
 def test_lan_production_gate_loads_without_application_site_packages():
     completed = subprocess.run(  # noqa: S603 - fixed interpreter and repository-owned script.
         [

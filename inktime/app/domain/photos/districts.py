@@ -47,20 +47,25 @@ class DistrictResolver:
 
     def resolve(self, latitude, longitude):
         lat, lon = coordinates(latitude, longitude)
-        # Avoid loading the index at all for coordinates outside Taiwan's
-        # supplied town layer (including Kinmen, Matsu and Penghu).
-        if not (118 <= lon <= 123 and 21 <= lat <= 27):
-            return None
+        # Per-feature bounds include offshore rings and are derived from the
+        # serialized vertices, without a separate hand-maintained coarse box.
+        boundaries = set()
+        interior = None
         for feature in self.index()['features']:
             left, bottom, right, top = feature['bounds']
             if not (left <= lon <= right and bottom <= lat <= top):
                 continue
             match = contains(self.geometry(feature['file']), lon, lat)
             if match is None:
-                return PhotoPlace(city=feature['city'], country='臺灣', source=self.index()['version'],
-                                  precision='boundary', attribution='內政部國土測繪中心')
-            if match:
-                return PhotoPlace(district=feature['district'], city=feature['city'], country='臺灣',
-                                  source=self.index()['version'], precision='district',
-                                  attribution='內政部國土測繪中心')
+                boundaries.add(feature['city'])
+            elif match and interior is None:
+                interior = feature
+        if boundaries:
+            return PhotoPlace(city=next(iter(boundaries)) if len(boundaries) == 1 else '',
+                              country='臺灣', source=self.index()['version'],
+                              precision='boundary', attribution='內政部國土測繪中心')
+        if interior:
+            return PhotoPlace(district=interior['district'], city=interior['city'], country='臺灣',
+                              source=self.index()['version'], precision='district',
+                              attribution='內政部國土測繪中心')
         return None

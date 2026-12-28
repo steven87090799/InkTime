@@ -1,6 +1,6 @@
 # InkTime｜照片分析與電子紙回憶管理平台
 
-> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 83、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.11 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
+> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 84、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.11 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
 
 [English README](README.en.md) · [HTML 手冊與文件入口](USER_MANUAL.html) · [完整 Markdown 文件地圖](docs/README.md) · [完整程式流程圖](#完整程式流程圖從啟動照片分析到電子紙顯示) · [快速開始](docs/getting-started/QUICK_START_ZH_TW.md) · [電子紙模擬器](docs/guides/EPAPER_SIMULATOR_ZH_TW.md) · [N100 Docker 部署規格](docs/operations/DOCKER_GUIDE_ZH_TW.md) · [完整上線指南](docs/operations/PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md) · [NAS Tag 更新](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md) · [ESP32／電子紙指南](docs/devices/ESP32_GUIDE_ZH_TW.md) · [ESP32 自動配對與憑證](docs/devices/ESP32_AUTOMATIC_PAIRING_ZH_TW.md) · [Waveshare PhotoPainter](docs/devices/WAVESHARE_PHOTOPAINTER_ZH_TW.md) · [ESP32 TLS／配網信任根](docs/devices/ESP32_TLS_PROVISIONING_ZH_TW.md) · [OpenRouter Provider](docs/providers/OPENROUTER_ZH_TW.md) · [模型 Benchmark](docs/providers/MODEL_BENCHMARK_ZH_TW.md) · [資源與低功耗](docs/operations/N100_RESOURCE_GUIDE_ZH_TW.md) · [Log 指南](docs/operations/LOGGING_GUIDE_ZH_TW.md)
 
@@ -83,7 +83,7 @@ Provider 連線／合成圖片診斷有自己的操作入口，圖片測試、�
 - 繁體中文管理介面、動態 Log 層級、節流進度、錯誤中心、程序／cgroup／SQLite／Worker 診斷與已遮蔽診斷包。
 - Intel N100 低資源預設：單 Web worker、圖片特徵最大 512px 樣本、有界 Future、15 秒閒置輪詢與容器 CPU／RAM／PID 上限。
 
-正式部署採 loopback bind、Secure cookie、HTTPS public URL 與禁止 insecure HTTP；本機開發請明確使用 [`docker-compose.dev.yml`](docker-compose.dev.yml)。PhotoPainter 可用嚴格 RFC1918 IP 直連家用 InkTime，HTTPS 仍要求 trust anchor；8 位隨機數字配網密碼只顯示在 portal／裝置畫面。本次未重跑實體板、正式 NAS 或真實 OpenRouter／OpenAI API 驗證；既有局部實板結果保留於[Rev2.0 交接](docs/devices/PHOTOPAINTER_REV2_TG28_HARDWARE_HANDOFF_ZH_TW.md)，交接詳見 [歷史 Production readiness handoff](docs/archive/reports/PRODUCTION_READINESS_SECURITY_HANDOFF_ZH_TW.md)。
+正式部署採 loopback bind、Secure cookie、HTTPS public URL 與禁止 insecure HTTP；本機開發請明確使用 [`docker-compose.dev.yml`](docker-compose.dev.yml)。PhotoPainter 預設 HTTPS，明確啟用 LAN build 後可用嚴格 RFC1918 IP 直連家用 InkTime，HTTPS 仍要求 trust anchor；8 位隨機數字配網密碼只顯示在 portal／裝置畫面。本次未重跑實體板、正式 NAS 或真實 OpenRouter／OpenAI API 驗證；既有局部實板結果保留於[Rev2.0 交接](docs/devices/PHOTOPAINTER_REV2_TG28_HARDWARE_HANDOFF_ZH_TW.md)，交接詳見 [歷史 Production readiness handoff](docs/archive/reports/PRODUCTION_READINESS_SECURITY_HANDOFF_ZH_TW.md)。
 
 ## 架構
 

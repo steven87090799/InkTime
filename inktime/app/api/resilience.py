@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from flask import Blueprint, abort, current_app, g, render_template, request
 
 from inktime.app.api.device_auth import authenticate_device_request
@@ -176,7 +178,7 @@ def feedback_list():
     with current_app.extensions["inktime_database"].session() as connection:
         total = int(connection.execute("SELECT COUNT(*) FROM photo_feedback").fetchone()[0])
         rows = connection.execute(
-            "SELECT id,photo_id,device_id,decision_trace_id,feedback_type,value,expires_at,created_at,updated_at FROM photo_feedback ORDER BY updated_at DESC,id DESC LIMIT ? OFFSET ?",
+            "SELECT id,photo_id,device_id,decision_trace_id,feedback_type,value,expires_at,created_at,updated_at FROM photo_feedback ORDER BY julianday(updated_at) DESC,id DESC LIMIT ? OFFSET ?",
             (size, (page - 1) * size),
         ).fetchall()
     return {"items": [dict(row) for row in rows], "page": page, "page_size": size, "total": total}
@@ -194,16 +196,26 @@ def create_feedback():
 @bp.patch("/api/feedback/<int:feedback_id>")
 @administrator_required
 def patch_feedback(feedback_id: int):
-    payload = _feedback_payload()
+    try:
+        payload = _feedback_payload()
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    if not payload or payload.keys() - {"value", "days"}:
+        abort(400, description="FEEDBACK-001 只可更新回饋數值或暫時跳過天數")
     with current_app.extensions["inktime_database"].transaction() as connection:
         existing = connection.execute("SELECT * FROM photo_feedback WHERE id=?", (feedback_id,)).fetchone()
         if not existing:
             abort(404, description="FEEDBACK-001 找不到回饋")
-        if "value" in payload:
-            connection.execute(
-                "UPDATE photo_feedback SET value=?,updated_at=datetime('now') WHERE id=?",
-                (payload["value"], feedback_id),
-            )
+        now = datetime.now(timezone.utc)
+        expires = existing["expires_at"]
+        if "days" in payload:
+            if existing["feedback_type"] != "SKIP_TEMPORARILY":
+                abort(400, description="FEEDBACK-001 只有暫時跳過可設定天數")
+            expires = (now + timedelta(days=payload["days"])).isoformat()
+        connection.execute(
+            "UPDATE photo_feedback SET value=?,expires_at=?,updated_at=? WHERE id=?",
+            (payload.get("value", existing["value"]), expires, now.isoformat(), feedback_id),
+        )
     return {"status": "ok"}
 
 
@@ -286,7 +298,8 @@ def generate_queue(device_id: str):
             default=delivery_mode == "offline_schedule",
             error_prefix="QUEUE-005",
         )
-        _repo().ensure_queue(device_id, depth=depth)
+        key = scoped_idempotency_key("queue-generate", str(g.user["id"]), raw_key)
+        requested_depth = depth if "depth" in payload else None
         release_id = str(payload.get("release_id", "")).strip()
         item = (
             _repo().enqueue_release(
@@ -295,7 +308,9 @@ def generate_queue(device_id: str):
                 priority=priority,
                 display_after=payload.get("display_after"),
                 expires_at=payload.get("expires_at"),
-                idempotency_key=scoped_idempotency_key("queue-generate", str(g.user["id"]), raw_key),
+                idempotency_key=key,
+                requested_depth=requested_depth,
+                ensure=True,
                 delivery_mode=delivery_mode,
                 offline_prefetch_allowed=offline_prefetch_allowed,
                 offline_slot=str(payload.get("offline_slot", "")).strip() or None,
@@ -306,6 +321,8 @@ def generate_queue(device_id: str):
             if release_id
             else None
         )
+        if not release_id:
+            _repo().ensure_queue(device_id, depth=requested_depth, request_key=key)
     except KeyError:
         abort(404, description="QUEUE-001 找不到或停用的裝置")
     except ValueError as exc:
@@ -613,14 +630,8 @@ def paid_operations_page():
     page = request.args.get("page", 1, type=int)
     if page < 1 or page > 100000:
         abort(400, description="page 超出範圍")
-    with database.session() as connection:
-        rows = connection.execute(
-            "SELECT o.id,o.content_sha256,o.state,o.created_at,o.response_json,o.resolution_note,"
-            "u.provider,u.model,u.request_id,COALESCE(u.actual_cost,u.estimated_cost) AS cost "
-            "FROM billable_operations o LEFT JOIN api_usage u ON u.operation_id=o.id "
-            "WHERE o.state IN ('started','response') ORDER BY o.created_at DESC,o.id DESC LIMIT 101 OFFSET ?",
-            ((page - 1) * 100,),
-        ).fetchall()
+    from inktime.app.repositories.billable_operations import BillableOperationRepository
+    rows, total = BillableOperationRepository(database).pending_page(page=page)
     with database.session() as connection:
         legacy_evidence = [dict(row) for row in connection.execute(
             "SELECT * FROM legacy_paid_evidence ORDER BY created_at DESC,id DESC LIMIT 101 OFFSET ?", ((page-1)*100,),
@@ -640,14 +651,10 @@ def paid_operations_page():
         item["legacy_usage_id"] = context.get("legacy_usage_id")
         item["provider"] = item["provider"] or context.get("provider") or "舊操作，請參考 AI Trace"
         item["model"] = item["model"] or context.get("model") or "未知"
-        if item["response_json"]:
-            saved = json.loads(item["response_json"])
-            item["request_id"] = item["request_id"] or saved.get("request_id")
-            if item["cost"] is None:
-                item["cost"] = (saved.get("usage") or {}).get("provider_reported_cost")
+        item["request_id"] = item["request_id"] or context.get("transport_request_id")
         operations.append(item)
     return render_template("paid_operations.html", operations=operations, legacy_evidence=legacy_evidence[:100],
-                           page=page, has_more=len(rows)>100 or len(legacy_evidence)>100,
+                           page=page, has_more=page*100 < total or len(legacy_evidence)>100,
                            restore_guard=database.path.with_suffix(database.path.suffix + ".paid-reconciliation-required").exists())
 
 

@@ -282,6 +282,7 @@ def test_stock_test_authorization_is_exactly_bound_and_generic_auth_stays_closed
             "transport": "stock_direct",
             "stock_direct": True,
             "stock_direct_device_id": device_id,
+            "stock_direct_expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         },
     }
 
@@ -910,7 +911,7 @@ def test_stock_2xx_cleanup_failure_is_deferred_without_masking_acceptance(monkey
     assert (service.release_root / release_id).is_dir()
 
 
-def test_stock_tombstone_delete_failure_restores_release_and_retry_metadata(monkeypatch, tmp_path):
+def test_stock_tombstone_delete_failure_keeps_intent_for_sweep(monkeypatch, tmp_path):
     service = _real_stock_release_service(tmp_path)
     release_id = "stock-tombstone-restore"
     _write_stock_release(service.release_root, release_id)
@@ -926,16 +927,14 @@ def test_stock_tombstone_delete_failure_restores_release_and_retry_metadata(monk
         profile_key="safe_4c",
         release_id=release_id,
     ) is False
-    assert (service.release_root / release_id).is_dir()
+    assert not (service.release_root / release_id).exists()
     assert marker.is_file()
-    assert not list(service.release_root.glob(f".stock-consumed-{release_id}-*"))
-
+    intents = list(service.release_root.glob(f".stock-consumed-{release_id}-*.intent"))
+    assert len(intents) == 1
+    assert intents[0].with_suffix("").is_dir()
     monkeypatch.setattr("inktime.app.services.device_releases.shutil.rmtree", original_rmtree)
-    assert service.consume_stock_test_release(
-        device_id="stock-device",
-        profile_key="safe_4c",
-        release_id=release_id,
-    ) is True
+    assert service.cleanup_expired_stock_test_releases()["removed"] == 1
+    assert not list(service.release_root.glob(f".stock-consumed-{release_id}-*"))
     assert not (service.release_root / release_id).exists()
     assert not marker.exists()
 

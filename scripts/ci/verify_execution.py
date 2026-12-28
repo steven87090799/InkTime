@@ -130,16 +130,17 @@ def expected_execution_jobs(
     )
     expected: set[str] = {"changes"}
 
-    requires_source = plan.get("requires_source_head_contract")
-    if requires_source is True and workflow == REPOSITORY_WORKFLOW:
+    requires_source = plan.get("event_name") == "pull_request"
+    if requires_source and workflow == REPOSITORY_WORKFLOW:
         expected.add("source-head-contract")
-    elif plan.get("event_name") == "pull_request" and "requires_source_head_contract" not in plan:
+    if plan.get("requires_source_head_contract") is not requires_source:
         errors.append(
             _error(
                 "provenance",
                 "source-head-contract",
-                "requires_source_head_contract=true",
-                "missing",
+                f"requires_source_head_contract={str(requires_source).lower()}",
+                repr(plan["requires_source_head_contract"])
+                if "requires_source_head_contract" in plan else "missing",
             )
         )
 

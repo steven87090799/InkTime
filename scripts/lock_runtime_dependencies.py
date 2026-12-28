@@ -2,6 +2,9 @@
 """Resolve target Linux wheels without installing or building application packages."""
 import argparse
 import json
+import re
+from packaging.utils import canonicalize_name
+from packaging.version import Version
 from pathlib import Path
 import subprocess
 import sys
@@ -16,11 +19,45 @@ def lock_lines(report: dict, target: str) -> list[str]:
         "# Wheel hashes include all resolved transitive runtime dependencies.",
         "# Refresh with scripts/lock_runtime_dependencies.py.",
     ]
+    if not report["install"]:
+        raise ValueError(f"empty {target} resolution")
+    names = set()
     for item in sorted(report["install"], key=lambda item: item["metadata"]["name"].lower()):
         metadata = item["metadata"]
         digest = item["download_info"]["archive_info"]["hashes"]["sha256"]
+        name = canonicalize_name(metadata["name"], validate=True)
+        Version(metadata["version"])
+        if name in names or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"invalid {target} resolution: {name}")
+        names.add(name)
         lines.append(f"{metadata['name']}=={metadata['version']} --hash=sha256:{digest}")
     return lines
+
+
+def publish_locks(output: Path, resolved: dict[str, str]) -> None:
+    if set(resolved) != {"amd64", "arm64"}:
+        raise ValueError("both target architectures are required")
+    with tempfile.TemporaryDirectory(dir=output, prefix=".locks-") as directory:
+        staging = Path(directory)
+        originals = {}
+        for target, content in resolved.items():
+            path = output / f"linux-{target}-py312.txt"
+            originals[path] = path.read_bytes() if path.exists() else None
+            (staging / path.name).write_text(content)
+        replaced = []
+        try:
+            for path in originals:
+                (staging / path.name).replace(path)
+                replaced.append(path)
+        except BaseException:
+            for path in reversed(replaced):
+                if originals[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    original = staging / path.name
+                    original.write_bytes(originals[path])
+                    original.replace(path)
+            raise
 
 
 def main():
@@ -31,6 +68,7 @@ def main():
     if sys.version_info[:2] != (3, 12):
         parser.error("Run with Python 3.12 (matching the container)")
     args.output.mkdir(parents=True, exist_ok=True)
+    resolved = {}
     with tempfile.TemporaryDirectory(prefix="inktime-runtime-lock-") as temporary:
         for architecture, target in (("x86_64", "amd64"), ("aarch64", "arm64")):
             report = Path(temporary) / f"{target}.json"
@@ -45,7 +83,8 @@ def main():
             command += ["--report", str(report), "-r", str(args.requirements.resolve())]
             subprocess.run(command, check=True)  # noqa: S603 -- argv only, fixed pip operation
             lines = lock_lines(json.loads(report.read_text()), target)
-            (args.output / f"linux-{target}-py312.txt").write_text("\n".join(lines) + "\n")
+            resolved[target] = "\n".join(lines) + "\n"
+    publish_locks(args.output, resolved)
     return 0
 
 

@@ -57,7 +57,7 @@ def test_webhook_retry_is_persisted_idempotent_and_survives_service_restart(app)
     original = app.extensions["inktime_notification_service"]
     original.session = _SequenceSession([_Response(500)])
     notification_id = original.create_test(created_by="test")
-    now = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
 
     outcome = original.deliver_one(notification_id, now=now)
     assert outcome["status"] == "retrying"
@@ -95,7 +95,7 @@ def test_webhook_retry_after_is_capped_and_general_4xx_is_terminal(app):
         session=_SequenceSession([_Response(429, {"Retry-After": "99999"}), _Response(400)]),
         retry_max_seconds=300,
     )
-    now = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
     first = service.create_test(created_by="one")
     second = service.create_test(created_by="two")
 

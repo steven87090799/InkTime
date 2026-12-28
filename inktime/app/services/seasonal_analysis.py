@@ -37,6 +37,10 @@ class SeasonalAnalysisService:
                 and self.settings.get("analysis.openai_backfill_policy", "oldest") != "oldest"
                 and not self.settings.get("analysis.daily_openrouter_provider_id", ""))
 
+    def waiting_reason(self, now: datetime) -> str:
+        zone = ZoneInfo(str(self.settings.get("general.timezone", "Asia/Taipei")))
+        return "before_preparation_time" if now.astimezone(zone).hour < 8 else "waiting_for_morning_delivery_ack"
+
     def preparation_target(self, now: datetime, *, device_id: str | None = None) -> date | None:
         """Start tomorrow after verified morning delivery or confirmed display."""
         zone = ZoneInfo(str(self.settings.get("general.timezone", "Asia/Taipei")))
@@ -85,7 +89,7 @@ class SeasonalAnalysisService:
                                         scoring_profile_id=str(self.scoring.current()["id"]))
 
     def _create(self, rows: list[dict], target: date, actor: str, *, retry_task=None,
-                confirmation=None, force=False, plan=None, saved_result_only=False) -> str:
+                confirmation=None, force=False, plan=None, saved_result_only=False, request_key=None) -> str:
         plan = plan or self._plan()
         job_id = self.jobs.create(
             name=f"{'手動重試' if retry_task else '全部重跑' if force else '歷年同期'}：{target.isoformat()}（{len(rows)} 張）",
@@ -96,7 +100,7 @@ class SeasonalAnalysisService:
                 **({"complementary_lane": "openrouter_daily"} if self.settings.get("analysis.complementary_enabled", False) else {})},
             photo_ids=[row["id"] for row in rows], created_by=actor, priority=1,
             analysis_spec=plan, analysis_fingerprint=stored_analysis_fingerprint(plan), force_recompute=force,
-            dedupe_key=f"seasonal-rerun:{confirmation[0]}" if confirmation else None,
+            dedupe_key=f"seasonal-rerun:{confirmation[0]}" if confirmation else request_key,
             commit_hook=self.repository.claim_hook(
                 rows, target, retry_task=retry_task, confirmation=confirmation, saved_result_only=saved_result_only,
             ),
@@ -104,13 +108,14 @@ class SeasonalAnalysisService:
         self.jobs.transition(job_id, {"pending"}, "running", "started")
         return job_id
 
-    def ensure(self, target: date | None = None) -> dict:
+    def ensure(self, target: date | None = None, *, request_key=None) -> dict:
         if not self.enabled():
             return {"waiting": False, "job_id": None}
         if target is None:
-            target = self.preparation_target(datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            target = self.preparation_target(now)
             if target is None:
-                return {"waiting": False, "job_id": None, "reason": "waiting_for_morning_delivery_ack"}
+                return {"waiting": False, "job_id": None, "reason": self.waiting_reason(now)}
         self.photos.reconcile_model_content_holds()
         if self.settings.get("analysis.complementary_enabled", False):
             self.repository.retire_old_daily_queue(target)
@@ -149,7 +154,7 @@ class SeasonalAnalysisService:
         job_id = None
         if missing:
             try:
-                job_id = self._create(missing, target, "system")
+                job_id = self._create(missing, target, "system", request_key=request_key)
             except AnalysisReservationConflict:
                 return {"waiting": True, "job_id": None}
         return {"waiting": waiting, "job_id": job_id}

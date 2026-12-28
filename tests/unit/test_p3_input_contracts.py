@@ -102,5 +102,8 @@ def test_optional_schedule_windows_reject_non_strings_without_changes(client, ap
         for value in ([], {}, True, 8, "25:00"):
             assert client.patch("/api/v1/schedules/incremental_scan", json={field: value}, headers=headers).status_code == 400
             assert client.get("/api/v1/schedules").get_json() == before
-        for value in (None, "", "02:00"):
-            assert client.patch("/api/v1/schedules/incremental_scan", json={field: value}, headers=headers).status_code == 200
+        assert client.patch("/api/v1/schedules/incremental_scan", json={field: None}, headers=headers).status_code == 400
+    for start, end in ((None, None), ("", ""), ("02:00", "05:00")):
+        assert client.patch("/api/v1/schedules/incremental_scan", json={
+            "window_start": start, "window_end": end,
+        }, headers=headers).status_code == 200

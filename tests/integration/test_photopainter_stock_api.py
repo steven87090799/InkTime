@@ -39,9 +39,15 @@ def test_admin_stock_display_upload_reports_acceptance_without_claiming_completi
     transport = _AcceptedTransport([])
     app.extensions["inktime_stock_compatibility_service"].transport = transport
 
+    version = app.extensions["inktime_device_repository"].get(device_id)["config_version"]
+    payload = {"release_id": release["release_id"], "file_name": release["files"][0]["name"]}
+    endpoint = f"/api/v1/devices/{device_id}/stock-photopainter/display"
+    for stale in (None, version + 1):
+        response = client.post(endpoint, json={**payload, "config_version": stale}, headers={"X-CSRF-Token": csrf(client)})
+        assert response.status_code == 409 and not transport.calls
     response = client.post(
-        f"/api/v1/devices/{device_id}/stock-photopainter/display",
-        json={"release_id": release["release_id"], "file_name": release["files"][0]["name"]},
+        endpoint,
+        json={**payload, "config_version": version},
         headers={"X-CSRF-Token": csrf(client)},
     )
 

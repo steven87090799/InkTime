@@ -2,42 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone as utc_timezone
+from datetime import date
 from hashlib import sha256
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 LOCAL_CAPTION_VERSION = "local-caption-v2-capture-date"
 
 
-def _zone(name: str) -> ZoneInfo:
-    try:
-        return ZoneInfo(str(name or "UTC"))
-    except ZoneInfoNotFoundError:
-        return ZoneInfo("UTC")
-
-
 def _as_date(value: Any, *, timezone_name: str) -> date | None:
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            # Existing photo timestamps without an offset are treated as UTC,
-            # matching parse_photo_date's explicit server-neutral contract.
-            value = value.replace(tzinfo=utc_timezone.utc)
-        return value.astimezone(_zone(timezone_name)).date()
-    if isinstance(value, date):
-        return value
-    if not value:
-        return None
-    try:
-        if "T" not in str(value) and " " not in str(value):
-            return date.fromisoformat(str(value))
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=utc_timezone.utc)
-        return parsed.astimezone(_zone(timezone_name)).date()
-    except ValueError:
-        return None
+    from inktime.app.domain.photos.dates import parse_photo_date
+    return parse_photo_date(value, warn=False)
 
 
 def _shorten(text: str, maximum: int) -> str:
@@ -96,7 +71,8 @@ def build_local_caption(
         text, source, ai = f"{captured.year}年{captured.month}月{captured.day}日", "local_capture_date", False
     else:
         text, ai = "那年今日", False
-    text = _shorten(text, maximum_characters)
+    if source != "manual_caption":
+        text = _shorten(text, maximum_characters)
     return {
         "text": text or "那年今日",
         "source": source,

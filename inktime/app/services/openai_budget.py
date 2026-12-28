@@ -31,7 +31,7 @@ class OpenAIBudget:
                 (provider_id,),
             ).fetchone() is not None
 
-    def snapshot(self, now: datetime | None = None) -> dict:
+    def snapshot(self, now: datetime | None = None, *, exclude_reservation=None) -> dict:
         keys = [
             "analysis.openai_backfill_policy", "analysis.openai_provider_id", "analysis.openai_secondary_provider_id",
             "openai_budget.cycle_anchor", "openai_budget.secondary_anchor", "openai_budget.cycle_months", "general.timezone", "budget.unknown_request_reserve",
@@ -54,7 +54,8 @@ class OpenAIBudget:
                 (period["day_start"], period["day_end"])).fetchone()
             reservations = dict(connection.execute(
                 "SELECT provider_id,SUM(amount) FROM budget_reservations WHERE state='active' "
-                "AND (provider_kind IS NULL OR provider_kind='openai') GROUP BY provider_id"))
+                "AND id IS NOT ? AND (provider_kind IS NULL OR provider_kind='openai') GROUP BY provider_id",
+                (exclude_reservation,)))
             holds = dict(connection.execute("SELECT provider_id,cycle_start FROM openai_account_holds"))
             secondary_period = period
             secondary_id = cfg["analysis.openai_secondary_provider_id"]
@@ -65,6 +66,24 @@ class OpenAIBudget:
                     "SELECT COALESCE(SUM(cost),0),COALESCE(SUM(uncertain),0) FROM openai_budget_receipts "
                     "WHERE provider_id=? AND julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
                     (secondary_id, secondary_period["start"], secondary_period["end"])).fetchone())
+            def overlap(window, account=None):
+                return connection.execute(
+                    """SELECT TOTAL(MIN(r.amount,?)) FROM budget_reservations r
+                       JOIN api_usage u ON u.operation_id=CASE WHEN substr(r.id,1,7)='vision:' THEN substr(r.id,8) ELSE r.id END
+                       JOIN openai_budget_receipts b ON b.usage_id=u.id AND b.uncertain=1
+                       WHERE r.state='active' AND r.id IS NOT ?
+                         AND r.provider_kind='openai' AND r.provider_id=b.provider_id AND u.provider_id=r.provider_id
+                         AND (? IS NULL OR r.provider_id=?) AND julianday(b.started_at)>=julianday(?)
+                         AND julianday(b.started_at)<julianday(?)""",
+                    (reserve, exclude_reservation, account, account, *window),
+                ).fetchone()[0]
+            cycle_overlap = overlap((period["start"], period["end"]))
+            day_overlap = overlap((period["day_start"], period["day_end"]))
+            account_overlap = {}
+            for pid in (cfg["analysis.openai_provider_id"], secondary_id):
+                if pid and policy == "monthly_split":
+                    window = secondary_period if pid == secondary_id else period
+                    account_overlap[pid] = overlap((window["start"], window["end"]), pid)
             adjustments = {(row[0], row[1]): row[2] for row in connection.execute(
                 "SELECT account,cycle_start,untracked_usd FROM openai_credit_adjustments WHERE cycle_start IN (?,?)",
                 (period["start"], secondary_period["start"]))}
@@ -87,20 +106,21 @@ class OpenAIBudget:
                 accounts[provider_id] = {
                     "start": account_period["start"], "end": account_period["end"],
                     "known": known, "reserved": reserved, "unknown_count": unknown, "untracked": adjustment,
-                    "remaining": max(0, ACCOUNT_LIMIT - known - unknown * reserve - reserved - adjustment),
+                    "remaining": max(0, ACCOUNT_LIMIT - known - unknown * reserve - reserved - adjustment + account_overlap[provider_id]),
                     "held": holds.get(provider_id) == account_period["start"],
                     "renewal_probe": provider_id in holds and holds[provider_id] != account_period["start"] and known == unknown == 0,
                 }
         # In split mode each grant has its own renewal and adjustment. The
         # installation-wide monthly cap still includes every native OpenAI receipt.
         untracked = adjustments.get(("", period["start"]), 0) if policy == "monthly_shared" else 0
-        effective = cycle_cost + cycle_unknown * reserve + held + untracked
+        effective = cycle_cost + cycle_unknown * reserve + held + untracked - cycle_overlap
         remaining = max(0, limit * stop - effective)
         if accounts:
             remaining = min(remaining, sum(a["remaining"] for a in accounts.values() if not a["held"]))
         return {**period, "policy": policy, "accounts": accounts, "known": cycle_cost, "unknown_count": cycle_unknown, "reserved": held,
                 "untracked": untracked, "effective": effective, "limit": limit, "stop_at": limit * stop,
-                "daily_known": daily_cost, "daily_effective": daily_cost + daily_unknown * reserve + held,
+                "daily_known": daily_cost, "daily_effective": daily_cost + daily_unknown * reserve + held - day_overlap,
+                "cycle_unknown_overlap": cycle_overlap, "daily_unknown_overlap": day_overlap,
                 "daily_limit": daily_limit, "daily_stop_at": daily_limit * stop,
                 "remaining": remaining,
                 "warning": (limit - remaining if monthly else effective) >= limit * float(cfg["openai_budget.warning_percent"]) / 100,
@@ -126,8 +146,8 @@ class OpenAIBudget:
                                "ON CONFLICT(account,cycle_start) DO UPDATE SET untracked_usd=excluded.untracked_usd",
                                (account, cycle_start, untracked))
 
-    def assert_reserve(self, amount=0, *, provider_id=None):
-        state = self.snapshot()
+    def assert_reserve(self, amount=0, *, provider_id=None, exclude_reservation=None):
+        state = self.snapshot(exclude_reservation=exclude_reservation)
         if state["effective"] + amount > state["stop_at"] or state["effective"] >= state["stop_at"]:
             raise OpenAIBudgetExceeded("cycle", "OpenAI 本期預算已接近暫停值；保留進度等待下期")
         if provider_id is None and state.get("policy") == "monthly_split" and state["remaining"] <= 0:

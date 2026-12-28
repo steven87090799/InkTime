@@ -2,7 +2,16 @@
 
 從 NAS 到 ESP32 配對與顯示驗收，請先看[完整上線指南](../operations/PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md)。
 
-現行共用韌體為 2.8.7、Config Store v5（舊 v1–v4 可讀）；PhotoPainter Enhanced 為 16 slots/day；24-slot payload 讀取相容不代表實際能力。PhotoPainter KEY1 雙擊電源頁／Internal Flash 正式 frame 恢復與 1h→6h→24h 故障退避詳見[PhotoPainter 指南](WAVESHARE_PHOTOPAINTER_ZH_TW.md)。
+現行共用韌體為 2.8.11、Config Store v5（舊 v1–v4 可讀）；PhotoPainter Enhanced 為 16 slots/day；24-slot payload 讀取相容不代表實際能力。PhotoPainter KEY1 雙擊電源頁／Internal Flash 正式 frame 恢復與 1h→6h→24h 故障退避詳見[PhotoPainter 指南](WAVESHARE_PHOTOPAINTER_ZH_TW.md)。
+
+### 原始碼與實機驗收
+
+版本以 [共用 sketch 的 INKTIME_FIRMWARE_VERSION](../../esp32/ink-display-7C-photo/ink-display-7C-photo.ino) 為準。Config Store 封裝 v2 可讀 v1，payload 版本仍為 v5。歷史量測只適用於當時的 binary。
+
+| 原始碼 | Profile | 此分支建置 | 此分支實機顯示、休眠與恢復 |
+| --- | --- | --- | --- |
+| 2.8.11 | GDEY／GDEP | 未執行 | 未驗收 |
+| 2.8.11 | PhotoPainter／Enhanced | 未執行 | 未驗收 |
 
 
 ## 1. 正式支援範圍
@@ -18,7 +27,7 @@ GDEY073D46 原廠資料為 800×480、7 色、3.3 V、50-pin FPC、SPI、15–35
 
 未來新採購建議 GDEP073E01＋DESPI-C73 或原廠 ESP32E6-E01。GDEP073E01 為 800×480、6 色 Spectra 6、3.3 V、50-pin SPI、0–50°C、全刷約 15–22 秒；韌體已可選用 GxEPD2 的 `GxEPD2_730c_GDEP073E01` 類別。[Good Display GDEP073E01](https://www.good-display.com/product/533.html) [DESPI-C73 adapter](https://www.good-display.com/product/522.html) [GxEPD2 支援清單](https://github.com/ZinggJM/GxEPD2)
 
-伺服器、Manifest schema v2 與目前韌體 2.8.7 已共同支援完整六／七色、Offline Queue ACK 與相同內容安全 skip；色盤、抖動、混合面板發布、設定 ACK 與離線通知詳見[裝置可靠性與六／七色渲染指南](DEVICE_COLOR_NOTIFICATION_GUIDE_ZH_TW.md)。目前韌體 2.8.7 的新自製裝置使用自動配對；既有 Legacy Token 與 PhotoPainter Stock 相容路徑仍分流保留，完整流程見[ESP32 自動配對與憑證生命週期](ESP32_AUTOMATIC_PAIRING_ZH_TW.md)。
+伺服器、Manifest schema v2 與目前韌體 2.8.11 已共同支援完整六／七色、Offline Queue ACK 與相同內容安全 skip；色盤、抖動、混合面板發布、設定 ACK 與離線通知詳見[裝置可靠性與六／七色渲染指南](DEVICE_COLOR_NOTIFICATION_GUIDE_ZH_TW.md)。目前韌體 2.8.11 的新自製裝置使用自動配對；既有 Legacy Token 與 PhotoPainter Stock 相容路徑仍分流保留，完整流程見[ESP32 自動配對與憑證生命週期](ESP32_AUTOMATIC_PAIRING_ZH_TW.md)。
 
 Waveshare 整合的中央 Profile、SD／PMIC／RTC／SHTC3、安全 BUSY timeout、授權與
 實機檢查與證據邊界見 [PhotoPainter 支援與實機驗收](WAVESHARE_PHOTOPAINTER_ZH_TW.md)。
@@ -86,7 +95,7 @@ arduino-cli compile \
   --build-property "compiler.cpp.extra_flags=-DINKTIME_PANEL_GDEP073E01=1" \
   esp32/ink-display-7C-photo
 
-# 其他 ESP32 profile 的可信任 LAN build；PhotoPainter 已預設啟用嚴格 RFC1918 HTTP
+# 包含 PhotoPainter 的可信任 LAN build，未指定時只允許 HTTPS
 arduino-cli compile \
   --fqbn 'esp32:esp32:esp32s3:FlashSize=4M' \
   --build-property 'upload.maximum_size=1441792' \
@@ -157,7 +166,7 @@ Web 裝置頁會顯示最後狀態、下載成功／失敗、韌體、訊號、H
 - 面板脆弱，避免彎折、點壓、扭曲與 FPC 拉扯；不要撕除非原廠指示可移除的保護層。
 - 電子紙可能有 ghosting／色偏；本韌體採 full refresh，不把 GxEPD2 partial window API 當成 GDEY 可用的快速局刷。
 - 強烈建議用 SHA-256 驗證與「成功才刷新」；不要為省幾秒移除。
-- 完整六／七色 Queue 流程需 server、裝置 Profile 與目前 2.8.7 韌體契約配對；舊韌體升級期間使用 `safe_4c`。
+- 完整六／七色 Queue 流程需 server、裝置 Profile 與目前 2.8.11 韌體契約配對；舊韌體升級期間使用 `safe_4c`。
 - 歷史編譯占用率不可當成目前餘裕；每次變更依相同 source／Profile 的 Hosted compile artifact 核對 partition 與記憶體。
 
 ## 9. 常見錯誤
@@ -181,7 +190,7 @@ Web 裝置頁會顯示最後狀態、下載成功／失敗、韌體、訊號、H
 
 ## 10. 公網安全邊界
 
-PhotoPainter 可用 literal RFC1918 IP 的 HTTP 連接家用 Mac／NAS；公開 IP 與 hostname HTTP
+PhotoPainter 明確啟用 LAN build 後可用 literal RFC1918 IP 的 HTTP 連接家用 Mac／NAS；公開 IP 與 hostname HTTP
 會拒絕。HTTPS 可使用 compile-time CA，或在 Portal「進階設定」貼入 Root CA。跨網路請用
 有可驗證 CA 的 HTTPS、VPN／IoT VLAN；不要使用 `setInsecure()`，也不要重新啟用 URL key
 舊 API。

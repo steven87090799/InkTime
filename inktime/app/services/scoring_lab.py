@@ -20,6 +20,7 @@ from inktime.app.repositories.scoring import ScoringProfileRepository
 from inktime.app.repositories.settings import SettingsRepository
 from inktime.app.repositories.usage import UsageRepository
 from inktime.app.repositories.billable_operations import BillableOperationRepository, paid_operation_lock_name
+from inktime.app.providers.base import compatible_rejection_confirmed
 from inktime.app.providers.base import VisionAttemptState, IncompleteProviderResponse, assert_complete_response, openai_request_rejected
 from inktime.app.providers.router import FailoverVisionProvider
 from inktime.app.services.budgets import BudgetService
@@ -53,10 +54,19 @@ class ScoringLabService:
             image.save(destination, "JPEG", quality=90, optimize=True)
 
     def _plan(self) -> dict:
-        return self.analysis.build_plan(
+        from inktime.app.domain.analysis.scoring import normalize_scoring_rules
+        profile = self.profiles.current()
+        plan = self.analysis.build_plan(
             strategy="single", provider_route=self.providers.usable_route_snapshot(),
-            scoring_profile_id=str(self.profiles.current()["id"]),
+            scoring_profile_id=str(profile["id"]),
         )
+        matches = normalize_scoring_rules(profile["rules"]) == plan["scoring_rules"].strip()
+        plan["scoring_reference"] = {
+            "id": profile["id"] if matches else None,
+            "name": profile["name"] if matches else "獨立設定規則",
+            "rules_sha256": request_fingerprint(plan["scoring_rules"]),
+        }
+        return plan
 
     def analyze(self, image_path: Path, *, idempotency_key: str | None = None) -> dict:
         plan = self._plan()
@@ -85,7 +95,6 @@ class ScoringLabService:
         self, image_path: Path, provider, *, plan: dict | None, idempotency_key: str | None,
         content_sha256: str,
     ) -> dict:
-        profile = self.profiles.current()
         plan = plan or self._plan()
         model = str(plan["model"])
         max_tokens = analysis_output_token_cap(self.settings)
@@ -136,7 +145,7 @@ class ScoringLabService:
             recorded_model = str(response.served_model or model)
             saved = (response.request_metrics or {}).get("scoring_checkpoint", {})
             estimated = saved.get("estimated_cost") if saved else (
-                provider.estimate_cost(recorded_model, usage) if usage.tokens_reported else None
+                selected_provider.estimate_cost(recorded_model, usage) if usage.tokens_reported else None
             )
             latency_ms = int(saved.get("latency_ms", (time.perf_counter() - started_perf) * 1000))
             reported = usage.provider_reported_cost
@@ -246,7 +255,7 @@ class ScoringLabService:
                 request_metrics=metrics,
                 retry_count=retry_count,
                 image_bytes=metrics.get("image_bytes", 0),
-                error_code=error_code,
+                error_code=error_code, operation_id=operation_id,
             )
             attempt_summary.append(
                 {
@@ -295,7 +304,7 @@ class ScoringLabService:
                 or getattr(error, "request_started", False)
                 or getattr(error, "ambiguous", False)
             )
-            if openai_request_rejected(selected_provider, error):
+            if (openai_request_rejected(selected_provider, error) or compatible_rejection_confirmed(selected_provider, error)):
                 operations.finish_rejected(operation_id, error)
                 self.budgets.release(operation_id)
             elif request_started:
@@ -369,7 +378,7 @@ class ScoringLabService:
                 result,
                 favorite=False,
             ),
-            "profile": {"id": profile["id"], "name": profile["name"]},
+            "profile": plan.get("scoring_reference", {"id": None, "name": "未記錄版本"}),
             "usage": {
                 "input_tokens": total_input,
                 "output_tokens": total_output,

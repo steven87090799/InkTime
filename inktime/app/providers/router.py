@@ -194,16 +194,18 @@ class FailoverVisionProvider(VisionProvider):
 
     def _cancel_local_reservation(self, channel: ProviderChannel) -> None:
         """Quota lookup rejected dispatch: no model request or circuit outcome."""
-        with self._lock:
-            if channel.shared_quota is not None:
-                identifier = getattr(self._local, "quota_reservations", {}).pop(id(channel), None)
-                if identifier is not None:
-                    channel.shared_quota.cancel(identifier)
-            else:
-                slot = getattr(self._local, "request_slots", {}).pop(id(channel), None)
-                if slot is not None:
-                    channel.request_times.remove(slot)
-        channel.semaphore.release()
+        try:
+            with self._lock:
+                if channel.shared_quota is not None:
+                    identifier = getattr(self._local, "quota_reservations", {}).pop(id(channel), None)
+                    if identifier is not None:
+                        channel.shared_quota.cancel(identifier)
+                else:
+                    slot = getattr(self._local, "request_slots", {}).pop(id(channel), None)
+                    if slot is not None:
+                        channel.request_times.remove(slot)
+        finally:
+            channel.semaphore.release()
 
     def _reserve_request_slot(self, channel: ProviderChannel) -> bool:
         """Consume RPM only after a semaphore permit is available."""
@@ -278,7 +280,12 @@ class FailoverVisionProvider(VisionProvider):
         self._local.quota_gate_errors = errors
         if not channel.semaphore.acquire(blocking=False):
             return False
-        if self._reserve_request_slot(channel):
+        try:
+            reserved = self._reserve_request_slot(channel)
+        except BaseException:
+            channel.semaphore.release()
+            raise
+        if reserved:
             self._local.channel = channel
             try:
                 self._daily_free_gate(channel)
@@ -360,9 +367,13 @@ class FailoverVisionProvider(VisionProvider):
             self._local.channel = channel
             vision_state = kwargs.get("vision_attempt")
             vision_started_before = bool(getattr(vision_state, "vision_started", False))
-            try:
-                if before_attempt is not None:
+            if before_attempt is not None:
+                try:
                     before_attempt(channel.provider, self._effective_model(channel, kwargs))
+                except BaseException:
+                    self._cancel_local_reservation(channel)
+                    raise
+            try:
                 response = getattr(channel.provider, method)(
                     **self._call_kwargs(channel, method, kwargs)
                 )

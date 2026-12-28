@@ -414,6 +414,7 @@ class AckJournal {
 
   bool remember(const char* key) {
     if (key == nullptr || key[0] == '\0') return false;
+    if (strnlen(key, kKeyBytes) == kKeyBytes) return false;
     if (contains(key)) return true;
     if (count_ == kMaxAckJournalEntries) {
       for (uint8_t index = 1; index < count_; ++index) copy(keys_[index - 1], keys_[index]);

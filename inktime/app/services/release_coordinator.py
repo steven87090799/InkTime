@@ -84,6 +84,25 @@ class ReleaseCoordinator:
         self._clear_rollback_intent()
         return True
 
+    def release_history(self) -> list[dict]:
+        manifests = self.publisher.list()
+        with self.database.session() as connection:
+            eligible = {
+                row["id"]: row["render_profile"]
+                for row in connection.execute(
+                    "SELECT id,render_profile FROM releases WHERE status IN ('published','superseded') "
+                    "AND COALESCE(reconciliation_status,'') <> 'payload_pruned'"
+                )
+            }
+        return [
+            {**manifest, "can_rollback": (
+                manifest.get("release_kind", "formal") == "formal"
+                and manifest["release_id"] in eligible
+                and eligible[manifest["release_id"]] == manifest.get("render_profile")
+            )}
+            for manifest in manifests
+        ]
+
     def rollback(self, release_id: str) -> None:
         with release_metadata_guard(self.publisher.root):
             self._recover_rollback_locked()
@@ -104,6 +123,9 @@ class ReleaseCoordinator:
             committed = False
             try:
                 with self.database.transaction(operation="release_rollback") as connection:
+                    from inktime.app.services.device_releases import DeviceReleaseService
+                    if not DeviceReleaseService(self.database, self.publisher.root)._formal_content_is_current(manifest):
+                        raise ValueError("RENDER-012 相片資格、版本或方向已變更，無法回復")
                     connection.execute(
                         "UPDATE releases SET status='superseded' WHERE render_profile=? "
                         "AND status='published' AND id<>?", (profile, release_id),
@@ -221,7 +243,10 @@ class ReleaseCoordinator:
                         history_date = str(history.get("history_date") or now[:10])
                         method = str(history.get("selection_method") or "scheduled")
                         rows: list[tuple[str, str, str, str, str, str]] = []
+                        from inktime.app.domain.rendering.release_sources import release_source_photo_ids, release_source_content_hashes
                         for manifest in verified:
+                            sources = release_source_photo_ids(manifest) or list(dict.fromkeys(photo_ids))
+                            hashes = release_source_content_hashes(manifest)
                             rows.extend(
                                 (
                                     photo_id,
@@ -230,11 +255,11 @@ class ReleaseCoordinator:
                                     manifest["release_id"],
                                     now,
                                     json.dumps(
-                                        {"render_profile": manifest["render_profile"]},
+                                        {"render_profile": manifest["render_profile"], "content_sha256": hashes.get(photo_id)},
                                         ensure_ascii=False,
                                     ),
                                 )
-                                for photo_id in photo_ids
+                                for photo_id in sources
                             )
                         connection.executemany(
                             """
@@ -378,11 +403,13 @@ class ReleaseCoordinator:
         expected_pointers = {"latest", *(f"latest.{profile}" for profile in valid)}
         expected_pointers.update(path.name for path in self.publisher.root.glob("latest*"))
         for pointer_name in sorted(expected_pointers):
-            pointer = self.publisher.root / pointer_name
             try:
-                release_id = pointer.read_text(encoding="utf-8").strip()
-            except OSError:
+                release_id = self.publisher.read_pointer(pointer_name) or ""
+            except ValueError:
                 release_id = ""
+            except OSError:
+                diagnostics["pointer_unreadable"] = diagnostics.get("pointer_unreadable", 0) + 1
+                continue
             profile = pointer_name.removeprefix("latest.") if pointer_name != "latest" else ""
             compatible = (
                 valid.get(profile, []) if profile else [item for values in valid.values() for item in values]
@@ -392,12 +419,8 @@ class ReleaseCoordinator:
                 diagnostics["pointer_missing"] += 1
                 if compatible:
                     fallback = max(compatible)[1]
-                    temporary = self.publisher.root / f".{pointer_name}.reconcile.tmp"
-                    temporary.write_text(fallback, encoding="utf-8")
-                    with temporary.open("rb") as stream:
-                        os.fsync(stream.fileno())
-                    temporary.replace(pointer)
-                    fsync_directory(self.publisher.root)
+                    self.publisher.validate(fallback)
+                    self.publisher._write_pointer(pointer_name, fallback)
                     diagnostics["pointer_recovered"] += 1
 
     def gc_unreferenced_releases(self, *, retention_days: int = 90, max_items: int = 20) -> dict[str, int]:
@@ -408,7 +431,10 @@ class ReleaseCoordinator:
         # This snapshot is only a cheap candidate prefilter.  The publisher
         # rechecks authoritative pointers while holding the metadata lock
         # immediately before rename and purge.
-        pointer_ids = self.publisher.authoritative_pointer_ids()
+        try:
+            pointer_ids = self.publisher.authoritative_pointer_ids()
+        except (ValueError, OSError):
+            return {"deleted": 0, "skipped": 1, "pointer_unreadable": 1}
         deleted = 0
         skipped = 0
         test_assignments = DeviceTestReleaseStore(self.publisher.root)
@@ -486,6 +512,16 @@ class ReleaseCoordinator:
                     if quarantine is None:
                         skipped += 1
                     else:
+                        # Perform the final fallible pointer read *before* marking
+                        # the payload pruned. The outer metadata guard stays held
+                        # through commit and unlink, including on recovery.
+                        try:
+                            references = self.publisher.authoritative_pointer_ids()
+                        except (OSError, ValueError):
+                            LOGGER.warning("Release GC paused due to unreadable pointers")
+                            raise
+                        if release_id in references:
+                            raise ValueError("Release became referenced during quarantine")
                         with self.database.session() as connection:
                             connection.execute("BEGIN IMMEDIATE")
                             try:
@@ -540,7 +576,7 @@ class ReleaseCoordinator:
                             # A failed purge is intentionally left quarantined
                             # for the next bounded maintenance pass.  The DB row
                             # records that the payload was legally pruned.
-                            if not self.publisher.purge_gc_quarantine(quarantine):
+                            if not self.publisher._purge_verified_quarantine(quarantine):
                                 skipped += 1
                     # Restore before releasing the authoritative pointer fence
                     # whenever the DB delete did not commit.

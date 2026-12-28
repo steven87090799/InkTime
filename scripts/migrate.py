@@ -20,7 +20,10 @@ def main() -> None:
     database = Database(Path(args.database))
     with database.acquire_runtime_lock(exclusive=False):
         versions = migrate(database, Path(args.backup_dir))
-        print(f"資料庫完整性：{database.integrity_check(full=True)}")
+        result = database.integrity_check(full=True)
+        print(f"資料庫完整性：{result}")
+        if result != "ok":
+            raise SystemExit(1)
     print("已套用版本：" + (", ".join(map(str, versions)) if versions else "無"))
 
 

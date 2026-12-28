@@ -51,7 +51,7 @@ class SavedPhotoResponse:
     result: dict
 
 
-def read_saved_photo_response(saved: dict) -> SavedPhotoResponse:
+def read_saved_transport(saved: dict):
     """Validate the original response against its original analysis contract."""
     from inktime.app.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
     from inktime.app.providers.openai_responses import responses_to_completion
@@ -80,6 +80,14 @@ def read_saved_photo_response(saved: dict) -> SavedPhotoResponse:
     except (ProviderHTTPError, KeyError, TypeError, ValueError) as exc:
         raise ModelReceiptReadError("無法核對已保存的模型請求") from exc
 
+    return context, request, plan, plan_json, response
+
+
+def read_saved_photo_response(saved: dict) -> SavedPhotoResponse:
+    return validate_saved_transport(*read_saved_transport(saved))
+
+
+def validate_saved_transport(context, request, plan, plan_json, response) -> SavedPhotoResponse:
     assert_complete_response(response)
     payload = extract_json_value(response.content)
     schema_version = context.get("schema_version") or plan.get("schema_version")

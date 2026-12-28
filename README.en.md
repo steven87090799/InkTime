@@ -1,6 +1,6 @@
 # InkTime · Photo analysis and e-ink memory frames
 
-> Check the deployed Git revision in Web Diagnostics. SQLite Migration 83, AI Schema v6, NAS deployment contract 3 and ESP32 firmware 2.8.11 are separate versions. See the [current source baseline](docs/reference/CURRENT_STATE_ZH_TW.md) for defaults and the [Traditional Chinese changelog](docs/reference/CHANGELOG.md) for release scope and upgrade notes.
+> Check the deployed Git revision in Web Diagnostics. SQLite Migration 84, AI Schema v6, NAS deployment contract 3 and ESP32 firmware 2.8.11 are separate versions. See the [current source baseline](docs/reference/CURRENT_STATE_ZH_TW.md) for defaults and the [Traditional Chinese changelog](docs/reference/CHANGELOG.md) for release scope and upgrade notes.
 
 [繁體中文](README.md) · [Documentation map](docs/README.md) · [HTML manual](USER_MANUAL.html) · [Quick start](docs/getting-started/QUICK_START_ZH_TW.md)
 

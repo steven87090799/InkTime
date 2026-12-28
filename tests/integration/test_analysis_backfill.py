@@ -95,7 +95,7 @@ def test_switch_off_preserves_queue_and_drains_claimed_request(app):
     service.set_enabled(False, actor)
     assert service.jobs.claim(job_id, "other-worker", 1) == []
     save_result(app, item["photo_id"], job_id)
-    assert service.jobs.complete_item(job_id, item["id"], {"stage": "single"}, 0, "worker")
+    assert service.jobs.complete_item(job_id, item["id"], {"stage": "single"}, 0, worker_id="worker")
     service.jobs.acknowledge_pause(job_id)
     assert service.jobs.get(job_id)["status"] == "paused"
     service.set_enabled(True, actor)
@@ -110,7 +110,7 @@ def test_new_older_photo_resets_cursor_after_scan(app):
     job_id = service.ensure()["job_id"]
     item = service.jobs.claim(job_id, "worker", 1)[0]
     save_result(app, "old", job_id)
-    service.jobs.complete_item(job_id, item["id"], {"stage": "single"}, 0, "worker")
+    service.jobs.complete_item(job_id, item["id"], {"stage": "single"}, 0, worker_id="worker")
     service.jobs.finalize_if_done(job_id)
     assert service.ensure()["job_id"] is None
     _photo(app, "newly-added-older", "1990-01-01")
@@ -230,7 +230,7 @@ def test_failed_only_retry_uses_new_special_model_and_preserves_successes(app):
     source = service.ensure()["job_id"]
     items = {item["photo_id"]: item for item in service.jobs.claim(source, "worker", 2)}
     save_result(app, "success", source)
-    service.jobs.complete_item(source, items["success"]["id"], {"stage": "single"}, 0, "worker")
+    service.jobs.complete_item(source, items["success"]["id"], {"stage": "single"}, 0, worker_id="worker")
     service.jobs.fail_item(source, items["failure"]["id"], "CONFIG_INVALID", "rejected", max_attempts=1, worker_id="worker")
     service.jobs.finalize_if_done(source)
     service.repository.refresh()

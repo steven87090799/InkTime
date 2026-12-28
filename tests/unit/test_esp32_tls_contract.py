@@ -20,8 +20,9 @@ def test_device_ca_contract_is_bounded_and_shared_with_portal():
     assert "ca.length() > inktime::kMaxDeviceCaPemBytes" in transport
     assert "mbedtls_x509_crt_parse" in transport
     assert "DEVICE-TLS-CA-INVALID" in transport
-    assert "DEVICE_PROFILE == DEVICE_PROFILE_WAVESHARE_PHOTOPAINTER" in header
-    assert "#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 1" in header
+    assert "#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 1" not in header
+    assert 'usingTls = base.startsWith("https://")' in firmware
+    assert 'if (!usingTls) payload["transport_warning"]' in firmware
     assert "#define INKTIME_ALLOW_INSECURE_DEVICE_HTTP 0" in header
     assert "maxlength='\");" in firmware
     assert "String(inktime::kMaxDeviceCaPemBytes)" in firmware
@@ -115,7 +116,7 @@ def test_portal_normalizes_lan_origin_and_keeps_tls_ca_advanced_only():
     assert "@media(max-width:420px)" in page
     assert "min-height:48px" in page
     assert "id='tls_fields'" in page
-    assert "tls.hidden=!server.value.trim().toLowerCase().startsWith('https://')" in page
+    assert "tls.hidden=!tls.dataset.httpsOnly&&!server.value.trim().toLowerCase().startsWith('https://')" in page
     assert page.index("<summary>進階設定</summary>") < page.index("TLS Root CA")
     for forbidden in ("Secure build", "裝置認證", "Device Secret", "設定網址"):
         assert forbidden not in page
@@ -218,7 +219,8 @@ def test_display_record_is_atomic_and_interrupted_refresh_cannot_skip():
     save = firmware[firmware.index("static void saveDisplayRecord(") : firmware.index("static bool restoreLastSuccessfulPhoto()")]
     assert 'prefs.putBytes("disp_record", &blob, sizeof(blob))' in save
     assert "memcmp(&blob, &readback, sizeof(blob)) == 0" in save
-    assert 'if (verified && noticeCleared && prefs.putBool("disp_pending", false)' in save
+    assert save.index("if (verified && noticeCleared)") < save.index('prefs.putBool("disp_pending", false)')
+    assert 'pendingCleared = cleared > 0U && !prefs.getBool("disp_pending", true)' in save
     for key in ("last_sha", "last_rel", "last_prof", "last_board", "last_rot", "last_ok", "disp_ver"):
         assert f'"{key}"' not in save
     load = firmware[firmware.index("static StoredDisplayRecord loadDisplayRecord()") : firmware.index("static bool runFormalFrameGcForWake(")]
@@ -239,7 +241,7 @@ def test_display_record_is_atomic_and_interrupted_refresh_cannot_skip():
 
 def test_ack_corruption_fails_closed_and_blob_allocation_is_bounded():
     firmware = FIRMWARE.read_text(encoding="utf-8")
-    assert "if (canonicalPresent && !legacyPresent) return false;" in firmware
+    assert "if (canonicalPresent) return false;" in firmware
     assert "result == ESP_ERR_NVS_NOT_FOUND ? 0U : UINT8_MAX" in firmware
     assert "if (length != expectedSize || length == 0U) return false;" in firmware
     resume = firmware[firmware.index("static bool resumePendingQueueAck(") :]

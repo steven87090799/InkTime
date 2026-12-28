@@ -134,7 +134,7 @@ std::string legacySchema4Slot(const ConfigPayload& value, uint64_t generation) {
   using inktime::configstore::append_u64;
   using inktime::configstore::append_u8;
   append_u32(output, inktime::configstore::kConfigSlotMagic);
-  append_u8(output, inktime::configstore::kEnvelopeVersion);
+  append_u8(output, 1U);  // Original payload-only CRC envelope.
   append_u8(output, 4U);
   append_u64(output, generation);
   append_u32(output, static_cast<uint32_t>(serialized.size()));

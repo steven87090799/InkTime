@@ -22,10 +22,12 @@ def test_local_features_and_content_addressed_thumbnails(tmp_path):
 
     cache = ThumbnailCache(tmp_path / "cache")
     first = cache.get_or_create(source, features.sha256, 512)
+    inode = first.stat().st_ino
     mtime = first.stat().st_mtime_ns
     second = cache.get_or_create(source, features.sha256, 512)
     assert first == second
-    assert second.stat().st_mtime_ns == mtime
+    assert second.stat().st_mtime_ns >= mtime
+    assert second.stat().st_ino == inode
     with Image.open(second) as thumbnail:
         assert max(thumbnail.size) == 512
         assert thumbnail.size == (512, 341)

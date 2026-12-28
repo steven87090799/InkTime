@@ -3,6 +3,7 @@ from __future__ import annotations
 from PIL import Image, ImageDraw
 
 from inktime.app.domain.rendering import encode_image, get_display_profile, palette_for_profile, render_photo
+from inktime.app.domain.rendering.palette import profile_summaries
 
 
 def _person_photo() -> Image.Image:
@@ -82,3 +83,11 @@ def test_custom_lab_palette_is_request_local_and_preserves_theoretical_rgb():
     assert custom.colors[4].lab == (52.0, 72.0, 48.0)
     assert get_display_profile("gdep073e01_6c") is built_in
     assert built_in.colors[4].rgb == (210, 35, 35)
+
+    for summary in profile_summaries():
+        copied = {c["name"]: summary[c["name"] + "_lab"] for c in summary["colors"]}
+        assert copied["white"][0] == 100.0
+        if summary["key"] == "gdey073d46_7c":
+            copied["orange"] = [55, 35, 65]
+        restored = palette_for_profile(summary["key"], lab_values=copied)
+        assert {c.name: c.lab for c in restored.colors} == {k: tuple(v) for k, v in copied.items()}

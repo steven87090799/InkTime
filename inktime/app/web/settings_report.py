@@ -74,7 +74,7 @@ def settings_report_snapshot(settings, providers, provider_service, schedules, d
             "wired": bool(definition["runtime_wired"]), "applies": applies,
             "note": definition.get("effective_note"), "updated_at": row["updated_at"],
             "minimum": definition.get("min"), "maximum": definition.get("max"),
-            "url": "/settings?" + urlencode({"search": row["key"]}) + "#setting-" + row["key"].replace(".", "-"),
+            "url": "/scoring" if definition.get("control_center") else "/settings?" + urlencode({"search": row["key"]}) + "#setting-" + row["key"].replace(".", "-"),
         }
         by_key[row["key"]] = entry
         categories.setdefault(row["category"], []).append(entry)

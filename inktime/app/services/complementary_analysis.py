@@ -36,12 +36,13 @@ class ComplementaryAnalysisService:
                 providers.append({**{key: row.get(key) for key in ("id", "name", "model", "enabled")}, "kind": kind})
         jobs = [{key: row[key] for key in ("id", "status", "total_items", "completed_items", "failed_items")}
                 for row in self.repository.active_jobs()]
+        from inktime.app.repositories.model_coverage import saved_model_result_sql
         tomorrow = datetime.now(ZoneInfo(str(self.settings.get("general.timezone", "Asia/Taipei")))).date() + timedelta(days=1)
         with self.repository.database.session() as connection:
             missing = connection.execute(
-                "SELECT COUNT(*) FROM photos p JOIN libraries l ON l.id=p.library_id WHERE p.captured_month_day=? "
+                "SELECT COUNT(*) FROM photos p JOIN libraries l ON l.id=p.library_id WHERE p.captured_month_day=? "  # noqa: S608 -- static predicate below
                 "AND l.enabled=1 AND p.lifecycle_status='active' AND p.eligible=1 AND COALESCE(p.never_upload,0)=0 "
-                "AND NOT EXISTS(SELECT 1 FROM model_analysis_results c WHERE c.content_sha256=p.sha256)",
+                f"AND NOT {saved_model_result_sql('p.sha256')}",
                 (tomorrow.strftime("%m-%d"),),
             ).fetchone()[0]
         return {"settings": self.settings.get_many(keys), "control": self.repository.control(), "providers": providers,

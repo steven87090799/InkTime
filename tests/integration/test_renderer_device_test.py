@@ -507,6 +507,22 @@ def test_library_preview_cache_hit_returns_png_without_render(client, app, tmp_p
     assert response.headers["X-InkTime-Renderer-Cache"] == "hit"
 
 
+def test_library_preview_rejects_missing_source_even_with_cached_png(client, app, tmp_path):
+    create_admin(app)
+    login(client)
+    root = tmp_path / "missing-source"
+    photo_id = _library_photo(app, root)
+    service = app.extensions["inktime_render_service"]
+    key = service.preview_fingerprint(photo_id, layout="photo_info", metadata_only=True)
+    with Image.new("RGB", (480, 800), "white") as image:
+        app.extensions["inktime_render_cache"].put(key, image)
+    (root / f"{photo_id}.jpg").unlink()
+    response = client.get(f"/api/v1/rendering/preview/{photo_id}?layout=photo_info")
+    assert response.status_code == 409
+    assert response.get_json()["error_code"] == "RENDER-005"
+    assert response.headers.get("X-InkTime-Renderer-Cache") != "hit"
+
+
 def test_preview_fingerprint_tracks_all_render_versions(app, tmp_path, monkeypatch):
     primary = _library_photo(app, tmp_path / "fingerprint", "fingerprint-primary")
     secondary = _library_photo(app, tmp_path / "fingerprint", "fingerprint-secondary")
@@ -935,6 +951,23 @@ def test_test_release_parent_commit_is_idempotent_for_same_item(client, app):
     assert list(workload.prepared_root.iterdir()) == []
 
 
+def test_concurrent_render_preset_merges_keep_both_successful_writes(app):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    settings = app.extensions["inktime_settings_repository"]
+    ready = Barrier(2)
+
+    def save(key):
+        ready.wait(timeout=10)
+        return settings.merge_render_preset({"id": key, "label": key}, changed_by="tester", source_ip="local")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saved = list(pool.map(save, ("one", "two")))
+    stored = json.loads(settings.get("render.custom_photo_presets"))
+    assert all(stored[value["id"]] == value for value in saved)
+
+
 def test_preset_write_failure_does_not_fail_assigned_test_release(client, app, monkeypatch):
     create_admin(app)
     login(client)
@@ -942,7 +975,7 @@ def test_preset_write_failure_does_not_fail_assigned_test_release(client, app, m
     workload = app.extensions["inktime_render_workload_service"]
     monkeypatch.setattr(
         workload.settings,
-        "update",
+        "merge_render_preset",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("private settings failure")),
     )
 
@@ -984,7 +1017,7 @@ def test_oversized_preset_does_not_block_test_release(client, app, monkeypatch):
     updates = []
     monkeypatch.setattr(
         workload.settings,
-        "update",
+        "merge_render_preset",
         lambda *_args, **_kwargs: updates.append((_args, _kwargs)),
     )
 

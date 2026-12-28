@@ -1,6 +1,8 @@
 # PhotoPainter 交付模式與相容邊界
 
-本版 Enhanced 韌體 2.8.7 使用 Config Store v5；對 Server 正式宣告最多 16 slots，Config Store v5 仍保留 24-slot read compatibility。先讀[自動配對](ESP32_AUTOMATIC_PAIRING_ZH_TW.md)，不要將本機 schema、wire Manifest schema 與排程容量混為一個版本。
+本版 Enhanced 韌體 2.8.11 使用 Config Store v5；對 Server 正式宣告最多 16 slots，Config Store v5 仍保留 24-slot read compatibility。先讀[自動配對](ESP32_AUTOMATIC_PAIRING_ZH_TW.md)，不要將本機 schema、wire Manifest schema 與排程容量混為一個版本。
+
+[版本依據與實機驗收表](ESP32_GUIDE_ZH_TW.md#原始碼與實機驗收)
 
 Server 自 Migration 59 起辨識 12／16／24 slots，16 會保存為 `confirmed_16`，並納入每日預取與管理頁顯示。Migration 保留既有裝置能力、排程與憑證，不會僅憑 firmware version 推定能力。曾被舊 Server 解析成 12 的 2.8.7 裝置，需透過重新配對／Repair 確認 16；舊 24-slot 裝置若目前排程超過 16，配對會顯示 `PAIR-CAPABILITY-CONFLICT`，須先由管理員調整排程，不能自動截斷。韌體拒絕新下載的超過 16-slot 排程，既有本機 24-slot 資料仍可讀。
 
@@ -62,7 +64,7 @@ HTTP timeout、read timeout、redirect、解析失敗或上傳後的未知回應
 ## 5. Enhanced 離線排程契約
 
 - Migration 27 建立 `device_offline_schedules`、`device_offline_schedule_slots` 與 queue 的 `offline_prefetch_allowed`。
-- `schedule_times` 排序、去重；PhotoPainter Enhanced 2.8.7 對外能力上限為 16 個正式 Slot，舊 Config Store v5 payload 的 24-slot 讀取相容性仍保留；`prefetch_lead_minutes` 為 0–120。
+- `schedule_times` 排序、去重；PhotoPainter Enhanced 2.8.11 對外能力上限為 16 個正式 Slot，舊 Config Store v5 payload 的 24-slot 讀取相容性仍保留；`prefetch_lead_minutes` 為 0–120。
 - 一日準備是單一 SQLite transaction：每個 Slot 恰好一個 Release、恰好一個 Queue Item、恰好一個完整 SHA-256；中途任一 Release 不合法時整批 rollback。
 - 裝置使用 `GET /api/device/v1/offline-schedule` 取得 target date、timezone、config version、show-at 與完整 SHA-256；回應不含照片路徑或原圖。
 - 今日排程尚未準備好時回傳 bounded JSON `{"error":"schedule_not_ready","retry_after_epoch":...,"next_slot_epoch":...}`；若尚未到今日第一個 prepare point，重試點是今日 prepare point；若第一個 prepare point 已過但今日仍有未來 Slot，重試點留在今日且嚴格早於 `next_slot_epoch`；只有今日沒有剩餘 Slot 才能睡到明日第一個 prepare point。`next_slot_epoch` 沒有剩餘 Slot 時為 `null`，HTTP `Retry-After` 仍保留。

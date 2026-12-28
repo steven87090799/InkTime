@@ -55,19 +55,10 @@ class SettingsMutationService:
         reject_control_center: bool = False,
         expected_revisions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        changed, _current, _merged = self.settings.prepare_updates(
-            updates,
-            reject_control_center=reject_control_center,
-        )
-        if not changed:
-            return {
-                "updated": 0,
-                "changed_keys": [],
-                "snapshot_id": None,
-                "runtime_effects": {},
-            }
-        effects: dict[str, int] = {}
         with self.database.transaction() as connection:
+            changed, _current, _merged = self.settings.prepare_updates(
+                updates, reject_control_center=reject_control_center, connection=connection,
+            )
             if expected_revisions is not None:
                 for key in updates:
                     row = connection.execute("SELECT updated_at FROM settings WHERE key=?", (key,)).fetchone()
@@ -108,6 +99,13 @@ class SettingsMutationService:
         actual = set(result["changed_keys"])
         effects: dict[str, int] = {}
         if actual & {"display.weekly_schedule_enabled", "display.weekday_times", "display.weekend_times"}:
+            from inktime.app.domain.photopainter.weekly_schedule import validate_weekly_device
+
+            for device in connection.execute(
+                "SELECT DISTINCT offline_schedule_max_slots,minimum_schedule_gap_minutes FROM devices "
+                "WHERE enabled=1 AND delivery_mode='inktime_offline_schedule'"
+            ):
+                validate_weekly_device(connection, int(device[0] or 12), int(device[1] or 30))
             # A changed daily playlist is remote configuration: old prepared
             # snapshots must not be mistaken for the new policy's ready day.
             connection.execute(
@@ -205,12 +203,15 @@ class SettingsMutationService:
         self,
         snapshot_id: str,
         *,
+        preview_id: str,
         changed_by: str,
         source_ip: str,
         reason: str | None = None,
     ) -> dict[str, Any]:
         with self.database.transaction(operation="settings_snapshot_rollback") as connection:
             preview = self.settings.rollback_preview(snapshot_id, connection=connection)
+            if preview_id != preview["preview_id"]:
+                raise ValueError("CONFIG_CONFLICT 設定已變更，請重新預覽回復差異")
             result, effects = self.update_many_in_transaction(
                 connection,
                 preview["updates"],

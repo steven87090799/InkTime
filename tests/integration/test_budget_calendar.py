@@ -10,6 +10,45 @@ from inktime.app.services.usage_periods import usage_periods
 from tests.conftest import create_admin, login
 
 
+def test_period_totals_use_the_julian_range_index(app):
+    with app.extensions["inktime_database"].session() as connection:
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT SUM(actual_cost) FROM api_usage WHERE "
+            "started_at GLOB '????-??-??*' AND julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?)",
+            ("2026-01-01", "2026-02-01"),
+        ).fetchall()
+    assert any("SEARCH" in row[3] and "idx_api_usage_started_julian" in row[3] for row in plan)
+
+
+@pytest.mark.parametrize("period", ["daily", "monthly"])
+def test_concurrent_auto_jobs_reserve_only_the_last_photo_slot(app, period):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from inktime.app.services.budgets import BudgetExceeded
+    from tests.integration.test_jobs import add_photos
+
+    settings = app.extensions["inktime_settings_repository"]
+    settings.update(f"analysis.ai_{period}_photo_limit", 1, changed_by="test", source_ip="local")
+    ids = add_photos(app, 2)
+    job = app.extensions["inktime_job_repository"].create(
+        name="quota", strategy="single", settings={"source": "ai-mode"}, photo_ids=ids, created_by=None,
+    )
+    budget = app.extensions["inktime_budget_service"]
+    ready = Barrier(2)
+
+    def reserve(photo):
+        ready.wait(timeout=10)
+        try:
+            budget.reserve("vision:" + photo, .01, job_id=job, photo_id=photo)
+            return True
+        except BudgetExceeded:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(reserve, ids)) == 1
+    assert budget.snapshot()["reserved"] == pytest.approx(.01)
+
+
 def test_concurrent_paid_reservations_share_atomic_global_budget(app):
     from concurrent.futures import ThreadPoolExecutor
     from inktime.app.services.budgets import BudgetExceeded
@@ -71,8 +110,8 @@ def test_failed_paid_usage_counts_toward_job_budget_before_completion(app):
         budget.assert_request_allowed(job_id, None)
     with database.session() as connection:
         item_id = connection.execute("SELECT id FROM job_items WHERE job_id=?", (job_id,)).fetchone()[0]
-        connection.execute("UPDATE job_items SET status='running' WHERE id=?", (item_id,))
-    repository.complete_item(job_id, item_id, {"stage": "completed"}, actual_cost=0.12)
+        connection.execute("UPDATE job_items SET status='running',worker_id='budget-fixture' WHERE id=?", (item_id,))
+    repository.complete_item(job_id, item_id, {"stage": "completed"}, actual_cost=0.12, worker_id="budget-fixture")
     assert repository.get(job_id)["spent"] == pytest.approx(0.12)
 
 

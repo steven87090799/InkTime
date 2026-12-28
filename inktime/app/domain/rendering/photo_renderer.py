@@ -6,7 +6,7 @@ from typing import Any
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
-from .palette import EncodedImage, encode_image, palette_for_profile
+from .palette import COLOR_DISTANCES, DITHER_ALGORITHMS, EncodedImage, encode_image, palette_for_profile
 
 
 BUILTIN_PHOTO_PRESETS: dict[str, dict[str, Any]] = {
@@ -145,7 +145,39 @@ def resolve_photo_options(preset: str, overrides: dict[str, Any] | None = None) 
             options[key] = parsed
         elif key in {"dither", "color_distance"}:
             options[key] = str(value)
+    if options.get("dither") not in DITHER_ALGORITHMS or options.get("color_distance") not in COLOR_DISTANCES:
+        raise ValueError("RENDER-007 算法或色差設定不合法")
     return options
+
+
+def validate_preset(profile_key: str, preset: str, overrides: dict, palette: dict) -> None:
+    import math
+
+    try:
+        options = resolve_photo_options(preset, overrides)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("RENDER-007 選項不合法") from exc
+    mode = palette.get("mode", "default")
+    if mode not in ("default", "custom_lab", "custom_rgb"):
+        raise ValueError("RENDER-006 色盤模式不合法")
+    profile = palette_for_profile(profile_key)
+    if mode == "default":
+        return
+    if profile.key == "gdep073e01_6c" and options["dither"] in ("gooddisplay", "photo_smooth", "warm_vivid_c", "natural_d"):
+        raise ValueError("RENDER-006 此六色算法使用固定配方，請選預設色盤或改用其他算法")
+    key = "lab" if mode == "custom_lab" else "rgb"
+    values = palette.get(key)
+    version = palette.get("palette_version", "custom-1")
+    if (not isinstance(values, dict) or not values or set(values) - {c.name for c in profile.colors}
+            or not isinstance(version, str) or not 1 <= len(version.strip()) <= 80):
+        raise ValueError("RENDER-006 請確認面板色名、色盤數值與版本")
+    for triple in values.values():
+        if (not isinstance(triple, list) or len(triple) != 3
+                or any(type(v) not in (float, int) or abs(v) > 1000 or not math.isfinite(v)
+                       or (key == "rgb" and type(v) is not int) for v in triple)):
+            raise ValueError("RENDER-006 請輸入三個有效的色彩數值")
+    palette_for_profile(profile_key, rgb_values=values if key == "rgb" else None,
+                        lab_values=values if key == "lab" else None, palette_version=version)
 
 
 def prepare_photo_canvas(

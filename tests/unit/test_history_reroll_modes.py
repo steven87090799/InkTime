@@ -39,7 +39,8 @@ def test_same_day_reroll_modes_are_bounded_and_do_not_fallback_dates(app, monkey
         },
     ]
     monkeypatch.setattr(service, "_iter_history_rows", lambda *args, **kwargs: iter(rows))
-    monkeypatch.setattr(service, "_was_displayed", lambda photo_id: photo_id == "person")
+    for row in rows:
+        row["confirmed_display"] = row["id"] == "person"
 
     result = service.reroll_history_day({"month_day": "07-22", "mode": mode, "top_n": 1}, rng=FirstChoice())
 

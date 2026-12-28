@@ -243,22 +243,8 @@ class AITraceRepository:
             if value:
                 clauses.append(f"{column}=?")
                 parameters.append(value[:160])
-        provider = str(filters.get("provider") or "").strip()
-        if provider:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM ai_trace_attempts filtered_provider "
-                "WHERE filtered_provider.trace_id=r.trace_id "
-                "AND filtered_provider.provider=?)"
-            )
-            parameters.append(provider[:160])
-        model = str(filters.get("model") or "").strip()
-        if model:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM ai_trace_attempts filtered_model "
-                "WHERE filtered_model.trace_id=r.trace_id "
-                "AND (filtered_model.requested_model=? OR filtered_model.served_model=?))"
-            )
-            parameters.extend((model[:160], model[:160]))
+        if filters.get("provider") or filters.get("model"):
+            clauses.append("chosen.id IS NOT NULL")
         return clauses, parameters
 
     def list_runs(
@@ -274,26 +260,18 @@ class AITraceRepository:
             clauses.append("r.id<?")
             parameters.append(max(1, int(before_id)))
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        parameters.append(size + 1)
+        provider = str(filters.get("provider") or "").strip()[:160]
+        model = str(filters.get("model") or "").strip()[:160]
+        parameters = [provider, provider, model, model, model, *parameters, size + 1]
         with self.database.session() as connection:
             rows = connection.execute(
                 f"""
                 SELECT r.id,r.trace_id,r.job_id,r.photo_id,r.stage,r.status,r.started_at,r.completed_at,
                        r.error_code,r.error_message,p.relative_path,p.width,p.height,
                        COUNT(a.id) attempt_count,
-                       (SELECT first_attempt.provider FROM ai_trace_attempts first_attempt
-                        WHERE first_attempt.trace_id=r.trace_id
-                        ORDER BY first_attempt.attempt_number,first_attempt.id LIMIT 1) provider,
-                       (SELECT first_attempt.requested_model FROM ai_trace_attempts first_attempt
-                        WHERE first_attempt.trace_id=r.trace_id
-                        ORDER BY first_attempt.attempt_number,first_attempt.id LIMIT 1) requested_model,
-                       (SELECT latest_served.served_model FROM ai_trace_attempts latest_served
-                        WHERE latest_served.trace_id=r.trace_id
-                          AND latest_served.served_model IS NOT NULL
-                        ORDER BY latest_served.attempt_number DESC,latest_served.id DESC LIMIT 1) served_model,
-                       (SELECT latest_attempt.http_status FROM ai_trace_attempts latest_attempt
-                        WHERE latest_attempt.trace_id=r.trace_id
-                        ORDER BY latest_attempt.attempt_number DESC,latest_attempt.id DESC LIMIT 1) latest_http_status,
+                       chosen.provider,chosen.requested_model,chosen.served_model,
+                       chosen.attempt_number,chosen.http_status AS latest_http_status,
+                       COUNT(DISTINCT a.provider)>1 AS used_fallback,
                        SUM(COALESCE(a.latency_ms,0)) latency_ms,
                        SUM(COALESCE(u.input_tokens,0)) input_tokens,
                        SUM(COALESCE(u.output_tokens,0)) output_tokens,
@@ -305,6 +283,10 @@ class AITraceRepository:
                             WHEN SUM(CASE WHEN u.cost_source='estimated' THEN 1 ELSE 0 END)>0 THEN 'estimated'
                             ELSE 'provider_reported' END cost_source
                 FROM ai_trace_runs r
+                LEFT JOIN ai_trace_attempts chosen ON chosen.id=(
+                    SELECT t.id FROM ai_trace_attempts t WHERE t.trace_id=r.trace_id
+                    AND (?='' OR t.provider=?) AND (?='' OR t.requested_model=? OR t.served_model=?)
+                    ORDER BY t.attempt_number DESC,t.id DESC LIMIT 1)
                 LEFT JOIN ai_trace_attempts a ON a.trace_id=r.trace_id
                 LEFT JOIN api_usage u ON u.id=a.api_usage_id
                 LEFT JOIN photos p ON p.id=r.photo_id

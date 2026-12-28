@@ -52,7 +52,9 @@ def test_session_lifetime_updates_after_rollback_and_import(client, app):
     changed = _post(client, "/api/v1/settings", {"security.session_minutes": 5}, confirm=True)
     assert changed.status_code == 200
     assert app.permanent_session_lifetime == timedelta(minutes=5)
-    restored = _post(client, f"/api/v1/settings/snapshots/{changed.json['snapshot_id']}/rollback", {"confirm": True})
+    endpoint = f"/api/v1/settings/snapshots/{changed.json['snapshot_id']}/rollback"
+    preview = _post(client, endpoint + "-preview", {})
+    restored = _post(client, endpoint, {"confirm": True, "preview_id": preview.json["preview_id"]})
     assert restored.status_code == 200
     assert app.permanent_session_lifetime == timedelta(minutes=30)
     imported = _post(client, "/api/v1/settings/import", {"confirm": True, "document": {
@@ -381,10 +383,11 @@ def test_import_and_rollback_share_offline_policy_invalidation(client, app):
             )
 
     set_future()
+    preview = _post(client, f"/api/v1/settings/snapshots/{snapshot_id}/rollback-preview", {})
     rolled_back = _post(
         client,
         f"/api/v1/settings/snapshots/{snapshot_id}/rollback",
-        {"confirm": True},
+        {"confirm": True, "preview_id": preview.json["preview_id"]},
     )
     assert rolled_back.status_code == 200
     assert rolled_back.json["runtime_effects"]["offline_prepare_deadlines_invalidated"] == 1
@@ -573,6 +576,7 @@ def test_snapshot_rollback_reads_and_applies_inside_one_effect_transaction(app, 
     with pytest.raises(sqlite3.IntegrityError, match="rollback cursor failure"):
         service.rollback(
             str(source),
+            preview_id=settings.rollback_preview(str(source))["preview_id"],
             changed_by="test",
             source_ip="127.0.0.1",
         )
@@ -1198,10 +1202,12 @@ def test_rollback_preview_and_apply_create_new_snapshot(client, app):
     )
     assert preview.status_code == 200
     assert preview.json["updates"]["analysis.concurrency"] == 1
+    endpoint = f"/api/v1/settings/snapshots/{source_snapshot}/rollback"
+    for invalid in (None, "stale"):
+        assert _post(client, endpoint, {"confirm": True, "preview_id": invalid}).status_code == 409
     applied = _post(
-        client,
-        f"/api/v1/settings/snapshots/{source_snapshot}/rollback",
-        {"confirm": True},
+        client, endpoint,
+        {"confirm": True, "preview_id": preview.json["preview_id"]},
     )
     assert applied.status_code == 200
     assert app.extensions["inktime_settings_repository"].get("analysis.concurrency") == 1
@@ -1322,7 +1328,7 @@ def test_removed_legacy_snapshot_key_is_serialized_and_skipped_safely(client, ap
     applied = _post(
         client,
         f"/api/v1/settings/snapshots/{snapshot_id}/rollback",
-        {"confirm": True},
+        {"confirm": True, "preview_id": preview.json["preview_id"]},
     )
     assert applied.status_code == 200
     assert applied.json["updated"] == 0

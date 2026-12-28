@@ -32,6 +32,16 @@ def openai_request_rejected(provider, error: Exception) -> bool:
             and not getattr(error, "ambiguous", False))
 
 
+def compatible_rejection_confirmed(provider, error: Exception) -> bool:
+    """Only a structured pre-execution refusal can settle a compatible call."""
+    if getattr(provider, "kind", "") not in {"openrouter", "openai_compatible"}:
+        return False
+    if getattr(error, "ambiguous", False):
+        return False
+    info = getattr(error, "response_info", {}) or {}
+    return bool(info.get("pre_execution_refusal") is True and getattr(error, "http_status", 0) in {400, 401, 429})
+
+
 def provider_process_timeout(provider) -> float:
     """Allow connection setup and child startup beyond the HTTP read timeout."""
     timeout = float(getattr(provider, "timeout", 120))

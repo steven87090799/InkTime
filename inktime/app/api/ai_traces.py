@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from flask import Blueprint, abort, current_app, g, render_template, request
 
 from inktime.app.web.access import login_required
@@ -27,7 +29,7 @@ def trace_list_page():
             """
             SELECT COUNT(*) trace_count,COUNT(DISTINCT photo_id) photo_count,
                    COUNT(DISTINCT job_id) job_count,
-                   COALESCE(SUM(COALESCE(LENGTH(final_result_json),0)+COALESCE(LENGTH(error_message),0)),0)
+                   COALESCE(SUM(COALESCE(LENGTH(CAST(final_result_json AS BLOB)),0)+COALESCE(LENGTH(CAST(error_message AS BLOB)),0)),0)
                        AS run_payload_bytes
             FROM ai_trace_runs
             """
@@ -36,10 +38,10 @@ def trace_list_page():
             """
             SELECT COUNT(*) attempt_count,
                    COALESCE(SUM(
-                       COALESCE(LENGTH(request_json_sanitized),0)+
-                       COALESCE(LENGTH(response_raw_sanitized),0)+
-                       COALESCE(LENGTH(response_parsed_json),0)+
-                       COALESCE(LENGTH(error_message),0)
+                       COALESCE(LENGTH(CAST(request_json_sanitized AS BLOB)),0)+
+                       COALESCE(LENGTH(CAST(response_raw_sanitized AS BLOB)),0)+
+                       COALESCE(LENGTH(CAST(response_parsed_json AS BLOB)),0)+
+                       COALESCE(LENGTH(CAST(error_message AS BLOB)),0)
                    ),0) AS attempt_payload_bytes
             FROM ai_trace_attempts
             """
@@ -73,8 +75,33 @@ def trace_detail_page(trace_id: str):
     )
     if detail is None:
         abort(404)
+    timeline = []
+
+    def add(raw, label, message=""):
+        if not raw:
+            return
+        try:
+            parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            when = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            when = datetime.max.replace(tzinfo=timezone.utc)
+        timeline.append((when, raw, label, message))
+
+    add(detail.get("started_at"), "TRACE_STARTED")
+    for attempt in detail.get("attempts", []):
+        add(attempt.get("created_at"), "ATTEMPT_STARTED · " + str(attempt.get("attempt_kind", "")))
+        for key, label in (("request_built_at", "REQUEST_BUILT"), ("request_started_at", "PROVIDER_REQUEST_STARTED"),
+                           ("response_received_at", "PROVIDER_RESPONSE_RECEIVED"), ("parse_started_at", "RESPONSE_PARSE_STARTED"),
+                           ("parsed_at", "RESPONSE_PARSED / SCHEMA_VALIDATED")):
+            add(attempt.get(key), label)
+    for event in detail.get("activity_events", []):
+        add(event.get("created_at"), event.get("event"), event.get("message"))
+    add(detail.get("scoring_completed_at"), "SCORE_CALIBRATED")
+    add(detail.get("result_persisted_at"), "RESULT_PERSISTED")
+    add(detail.get("completed_at"), "COMPLETE · " + str(detail.get("status", "")))
     return render_template(
         "ai_trace_detail.html",
+        timeline=sorted(timeline, key=lambda item: item[0]),
         trace=detail,
         administrator=str(g.user["role"]) == "administrator",
     )

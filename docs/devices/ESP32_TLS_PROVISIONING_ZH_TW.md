@@ -4,9 +4,8 @@
 
 ## Transport 預設
 
-- Waveshare PhotoPainter 預設可直連 literal RFC1918 IPv4 HTTP（`10/8`、`172.16/12`、
-  `192.168/16`），讓家用 Mac／NAS 不需要先配置 TLS Root CA；其他 ESP32 profile 仍以
-  `INKTIME_ALLOW_INSECURE_DEVICE_HTTP=0` 維持 HTTPS-only 預設。
+- 含 Waveshare PhotoPainter 在內的所有板型預設只允許 HTTPS。升級既有 HTTP 裝置時，請先準備 HTTPS 與 CA，或明確選擇下方區網建置選項。未選擇時舊 HTTP 位址會遭拒。
+- 狀態中的 `transport_profile` 表示允許的政策，`transport_scheme` 表示本次實際連線。只在使用 HTTP 時回報 `degraded` 與 `no_tls`。
 - 公開 IPv4、hostname、loopback、link-local 與 IPv6 HTTP 永遠拒絕；HTTPS 仍可使用
   hostname，但沒有有效 trust anchor 時會 fail-closed。
 - 禁止 `WiFiClientSecure::setInsecure()`。
@@ -26,8 +25,7 @@
 
 ## 受控 LAN HTTP
 
-PhotoPainter 的一般建置已啟用嚴格 RFC1918 literal IPv4 HTTP；其他 profile 只有明確編譯
-`INKTIME_ALLOW_INSECURE_DEVICE_HTTP=1` 才啟用相同政策。這不是公開 Internet 部署替代方案：
+PhotoPainter 與其他板型僅在明確編譯下列選項後允許 RFC1918 IPv4 HTTP。僅限可信區網。
 
 ```text
 -DINKTIME_ALLOW_INSECURE_DEVICE_HTTP=1

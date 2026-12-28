@@ -10,7 +10,7 @@ def test_terminal_job_keeps_raw_status_after_failed_or_overlapping_refresh():
     assert node, "Hosted job polling regression requires Node"
     harness = """
 const assert=require('node:assert/strict');
-let rawJobStatus='completed',jobLoadInFlight=false,jobPollTimer=null,timers=0;
+let rawJobStatus='completed',jobLoadInFlight=false,jobPollTimer=null,timers=0,resyncAttempts=0,jobRevision=0;
 const terminalJobStatuses=new Set(['completed','completed_with_errors','failed','cancelled','budget_exceeded']);
 const jobStatus={textContent:'已完成'};
 const document={hidden:false,querySelector:()=>({textContent:''})};

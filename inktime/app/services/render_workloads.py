@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inktime.app.domain.rendering.palette import quantization_parameters
+
 from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -57,15 +59,15 @@ def _atomic_png_file(path: Path, image: Image.Image) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _open_saved_upload(path_value: str, suffix: str) -> tuple[Image.Image, str]:
+def _open_saved_upload(path_value: str, suffix: str, *, apply_exif: bool = True) -> tuple[Image.Image, str]:
     path = Path(path_value)
     with safe_image_open(path) as opened:
         source_size = f"{opened.width}x{opened.height}"
-        image = bounded_rgb(opened, 1600)
+        image = bounded_rgb(opened, 1600, apply_exif=apply_exif)
     return image, source_size
 
 
-def _photo_renderer_fit(image: Image.Image, fit: str) -> tuple[Image.Image, str]:
+def _photo_renderer_fit(image: Image.Image, fit: str, high_quality: bool = True) -> tuple[Image.Image, str]:
     """Adapt the shared fit contract to the legacy A/B renderer boundary.
 
     ``photo_renderer.prepare_photo_canvas`` intentionally accepts only its
@@ -74,7 +76,7 @@ def _photo_renderer_fit(image: Image.Image, fit: str) -> tuple[Image.Image, str]
     existing cover operation cannot crop or letterbox any pixels.
     """
     if fit == "stretch_fill":
-        return image.resize((480, 800), Image.Resampling.LANCZOS), "cover"
+        return image.resize((480, 800), Image.Resampling.LANCZOS if high_quality else Image.Resampling.BICUBIC), "cover"
     return image, fit
 
 
@@ -157,9 +159,13 @@ def _prepare_compare_child(
 ) -> dict[str, Any]:
     prepared = Path(prepared_path)
     prepared.mkdir(mode=0o700, parents=True)
-    image, source_size = _open_saved_upload(input_path, str(settings["input_suffix"]))
+    from inktime.app.domain.rendering.photo_renderer import resolve_photo_options
     configuration = dict(settings["configuration"])
-    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]))
+    options = resolve_photo_options(str(configuration["preset"]), dict(configuration["overrides"]))
+    image, source_size = _open_saved_upload(
+        input_path, str(settings["input_suffix"]), apply_exif=bool(options.get("exif_orientation", True))
+    )
+    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]), bool(options["high_quality_resize"]))
     result = render_photo(
         renderer_image,
         profile_key=str(settings["profile"]),
@@ -214,7 +220,8 @@ def _prepare_compare_child(
         "dither": result.options["dither"],
         "color_distance": result.options["color_distance"],
         "linear_light": bool(result.options.get("linear_light")),
-        "palette_version": profile.palette_version,
+        **quantization_parameters(profile, result.options["dither"], result.options["color_distance"],
+                                  float(result.options.get("error_strength", 1.0))),
         "palette": RenderWorkloadService._palette_statistics(
             captioned_encoded.preview, captioned_encoded.palette
         ),
@@ -277,9 +284,13 @@ def _prepare_test_release_child(
 ) -> dict[str, Any]:
     prepared = Path(prepared_path)
     prepared.mkdir(mode=0o700, parents=True)
-    image, source_size = _open_saved_upload(input_path, str(settings["input_suffix"]))
+    from inktime.app.domain.rendering.photo_renderer import resolve_photo_options
     configuration = dict(settings["configuration"])
-    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]))
+    options = resolve_photo_options(str(configuration["preset"]), dict(configuration["overrides"]))
+    image, source_size = _open_saved_upload(
+        input_path, str(settings["input_suffix"]), apply_exif=bool(options.get("exif_orientation", True))
+    )
+    renderer_image, renderer_fit = _photo_renderer_fit(image, str(settings["fit"]), bool(options["high_quality_resize"]))
     result = render_photo(
         renderer_image,
         profile_key=str(settings["profile"]),
@@ -315,7 +326,8 @@ def _prepare_test_release_child(
         "color_distance": str(result.options["color_distance"]),
         "dither_strength": float(result.options["error_strength"]),
         "linear_light": bool(result.options.get("linear_light")),
-        "palette_version": profile.palette_version,
+        **quantization_parameters(profile, result.options["dither"], result.options["color_distance"],
+                                  float(result.options.get("error_strength", 1.0))),
         "palette": [
             {"code": color.code, "name": color.name, "rgb": list(color.rgb)}
             for color in encoded.palette
@@ -383,11 +395,18 @@ def _prepare_library_preview_child(
     orientation_key = str(
         arguments.get("orientation") or settings_repository.get("render.frame_orientation", "landscape")
     )
-    if ("portrait" if layout_key in PORTRAIT_ONLY_LAYOUTS else orientation_key) == "landscape":
+    plan = arguments.get("render_plan") or {}
+    layout_key = plan.get("layout") or layout_key
+    orientation_key = plan.get("orientation") or ("portrait" if layout_key in PORTRAIT_ONLY_LAYOUTS else orientation_key)
+    if orientation_key == "landscape":
         image = image.transpose(Image.Transpose.ROTATE_90)
     _atomic_png_file(prepared / "preview.png", image)
     return {
         "stage": "preview_completed",
+        "layout": layout_key,
+        "orientation": orientation_key,
+        "geometry": plan.get("geometry"),
+        "auto_pair_spacing": plan.get("auto_pair_spacing"),
         "width": image.width,
         "height": image.height,
         "quantized": quantized,
@@ -629,7 +648,7 @@ class RenderWorkloadService:
 
     def result_path(self, token: str, name: str) -> Path:
         self._validate_token(token)
-        if name not in {"original", "legacy", "new", "preview"}:
+        if name not in {"original", "legacy", "new", "preview", "pair0", "pair1", "pair2", "pair3"}:
             raise ValueError("invalid render result name")
         return self.result_root / token / f"{name}.png"
 
@@ -716,6 +735,17 @@ class RenderWorkloadService:
 
         if cancelled():
             raise ProcessCallError("library preview lease lost")
+        if settings.get("resolve_preview"):
+            fingerprint = render_service.preview_fingerprint(
+                **{key: arguments.get(key) for key in ("photo_id", "layout", "crop_x", "crop_y",
+                                                       "secondary_photo_id", "orientation", "fit_mode", "profile")},
+                dither=arguments.get("requested_dither"),
+            )
+            fingerprint["preview_quantized"] = bool(arguments.get("quantized"))
+            arguments.update(render_plan=fingerprint["render_plan"],
+                             effective_dither=fingerprint["render_plan"]["effective_dither"],
+                             color_distance=fingerprint["render_settings"]["color_distance"],
+                             dither_strength=fingerprint["render_settings"]["strength"])
         plan = arguments.get("render_plan")
         if plan is None:
             display_day = arguments.get("calendar_display_date")
@@ -729,6 +759,18 @@ class RenderWorkloadService:
             )
             arguments["render_plan"] = plan
             fingerprint["render_plan"] = plan
+        def check_snapshot(connection):
+            expected = fingerprint.get("snapshot_revision")
+            if expected and render_service.preview_revision(connection, plan) != expected:
+                raise ValueError("RENDER-005 照片或渲染設定已變更，請重新預覽")
+            font_sha = (fingerprint.get("font_version") or {}).get("sha256")
+            if font_sha:
+                font = render_service.fonts.resolve(str(self.settings.get("render.font_path", "")))
+                if render_service.fonts.digest(font) != font_sha:
+                    raise ValueError("RENDER-005 字型已變更，請重新預覽")
+
+        with self.jobs.database.session() as connection:
+            check_snapshot(connection)
         image = render_cache.get(fingerprint)
         if image is not None:
             if cancelled():
@@ -746,12 +788,13 @@ class RenderWorkloadService:
             }
 
         prepared = self.prepared_root / uuid4().hex
-        cache_path: Path | None = None
         result_path: Path | None = None
         try:
             prepared.mkdir(mode=0o700, parents=True)
             snapshot_path = prepared / "render.db"
             self._preview_database_snapshot(render_service.database.path, snapshot_path, [plan])
+            with closing(sqlite3.connect(snapshot_path)) as frozen:
+                check_snapshot(frozen)
             if cancelled():
                 raise ProcessCallError("library preview lease lost")
             child_result = self.process_boundary.call(
@@ -777,16 +820,16 @@ class RenderWorkloadService:
                 image = opened.convert("RGB")
             if cancelled():
                 raise ProcessCallError("library preview lease lost")
-            cache_key = render_cache.put(fingerprint, image)
-            cache_path = render_cache.root / f"{cache_key}.png"
+            with self.jobs.database.session() as connection:
+                check_snapshot(connection)
+            # Shared content-addressed entries outlive individual job leases.
+            render_cache.put(fingerprint, image)
             if cancelled():
-                cache_path.unlink(missing_ok=True)
                 raise ProcessCallError("library preview lease lost")
             preview_url = self.save_background_preview(image)
             result_token = preview_url.split("/")[-2]
             result_path = self.result_root / result_token
             if cancelled():
-                cache_path.unlink(missing_ok=True)
                 shutil.rmtree(result_path, ignore_errors=True)
                 raise ProcessCallError("library preview lease lost")
             return {
@@ -796,8 +839,6 @@ class RenderWorkloadService:
             }
         except Exception:
             if cancelled():
-                if cache_path is not None:
-                    cache_path.unlink(missing_ok=True)
                 if result_path is not None:
                     shutil.rmtree(result_path, ignore_errors=True)
             raise
@@ -809,9 +850,12 @@ class RenderWorkloadService:
     ) -> dict[str, Any]:
         """One frozen background job produces all four formal renderer previews."""
         context = dict(commit_context)
-        if not self.jobs.can_commit_item(
-            context["job_id"], context["item_id"], context["worker_id"], context["idempotency_key"]
-        ):
+        def cancelled() -> bool:
+            return not self.jobs.can_commit_item(
+                context["job_id"], context["item_id"], context["worker_id"], context["idempotency_key"]
+            )
+
+        if cancelled():
             raise ProcessCallError("dual preview lease lost")
         prepared = self.prepared_root / uuid4().hex
         try:
@@ -833,13 +877,33 @@ class RenderWorkloadService:
                     "font_builtin_root": str(render_service.fonts.builtin_root),
                     "location_csv": str(render_service.locations.csv_path),
                 },
+                cancel_requested=cancelled,
                 process_name="inktime-dual-pair-preview-child",
             )
+            if cancelled() or len(result["previews"]) != 4:
+                raise ProcessCallError("dual preview cancelled or incomplete")
             previews = []
-            for item in result["previews"]:
+            token = uuid4().hex
+            group = prepared / "group"
+            group.mkdir(mode=0o700)
+            for index, item in enumerate(result["previews"]):
+                if cancelled():
+                    raise ProcessCallError("dual preview lease lost")
+                name = f"pair{index}"
                 with Image.open(prepared / item["name"]) as opened:
-                    preview_url = self.save_background_preview(opened.convert("RGB"))
-                previews.append({**item, "preview_url": preview_url})
+                    self._atomic_png(group / f"{name}.png", opened.convert("RGB"))
+                previews.append({**item, "preview_url": self._result_url(token, name)})
+            with self._files.exclusive(self._files_lock):
+                if cancelled():
+                    raise ProcessCallError("dual preview lease lost")
+                os.rename(group, self.result_root / token)
+                try:
+                    if cancelled():
+                        raise ProcessCallError("dual preview lease lost")
+                except Exception:
+                    shutil.rmtree(self.result_root / token, ignore_errors=True)
+                    raise
+            self.cleanup()
             return {"stage": result["stage"], "previews": previews}
         finally:
             shutil.rmtree(prepared, ignore_errors=True)
@@ -902,15 +966,23 @@ class RenderWorkloadService:
         total = image.width * image.height
         return [
             {
-                "name": color.name,
+                "name": " / ".join(c.name for c in colors if c.rgb == color.rgb),
                 "rgb": list(color.rgb),
                 "pixels": counts[color.rgb],
                 "ratio": round(counts[color.rgb] / total, 6),
             }
-            for color in colors
+            for color in {c.rgb: c for c in colors}.values()
         ]
 
+    @staticmethod
+    def _check_font(settings):
+        if settings.get("font_version"):
+            fonts = FontManager(Path(settings["font_root"]), Path(settings["font_builtin_root"]))
+            if fonts.digest(fonts.resolve(settings["font_reference"])) != settings["font_version"]:
+                raise ValueError("RENDER-005 字型已變更，請重新預覽")
+
     def compare(self, settings: dict) -> dict:
+        self._check_font(settings)
         input_token = self._validate_token(str(settings["input_token"]))
         suffix = str(settings["input_suffix"])
         fingerprint = json.dumps(
@@ -939,6 +1011,7 @@ class RenderWorkloadService:
                 process_name="inktime-render-child",
             )
             response.update({name: self._result_url(token, name) for name in ("original", "legacy", "new")})
+            self._check_font(settings)
             self._atomic_json(prepared / "result.json", response)
             with self._files.exclusive(self._files_lock):
                 cached = self._cached_compare(token)
@@ -987,7 +1060,8 @@ class RenderWorkloadService:
         except Exception:
             shutil.rmtree(prepared, ignore_errors=True)
             raise
-        self.delete_input(token, suffix=suffix)
+        # The input lease remains live until the worker commits the job result.
+        # Normal maintenance reclaims terminal inputs after the retention window.
         self.cleanup()
         result.update(
             {
@@ -995,6 +1069,51 @@ class RenderWorkloadService:
             }
         )
         return result
+
+    def _commit_test_assignment(self, context, device_id, release_id, **options):
+        from inktime.app.domain.rendering.release import release_metadata_guard
+
+        operation = context["idempotency_key"]
+        identity = (context["item_id"], device_id, release_id, operation)
+        with release_metadata_guard(self.release_dir):
+            # The durable reservation and cancel use the same SQLite writer.
+            # File publication follows under the metadata lock, outside the writer.
+            with self.jobs.database.transaction() as connection:
+                live = connection.execute(
+                    """SELECT i.id FROM job_items i JOIN jobs j ON j.id=i.job_id
+                       JOIN devices d ON d.id=? AND d.enabled=1 AND d.delivery_mode='legacy_online'
+                       AND d.panel_profile=? WHERE i.id=? AND i.job_id=? AND i.worker_id=?
+                       AND i.idempotency_key=? AND i.status='running' AND j.status IN ('running','retrying','pausing')
+                       AND julianday(i.lease_until)>julianday('now')""",
+                    (device_id, options["profile_key"], context["item_id"], context["job_id"],
+                     context["worker_id"], operation),
+                ).fetchone()
+                if not live:
+                    raise ProcessCallError("test release commit lease is no longer valid")
+                connection.execute(
+                    "INSERT OR IGNORE INTO test_assignment_commits(item_id,device_id,release_id,operation_id) VALUES (?,?,?,?)",
+                    identity,
+                )
+                row = connection.execute(
+                    "SELECT sequence,result_json FROM test_assignment_commits WHERE item_id=? AND device_id=? "
+                    "AND release_id=? AND operation_id=?", identity,
+                ).fetchone()
+                if not row:
+                    raise ValueError("IDEMPOTENCY_CONFLICT")
+                if row["result_json"]:
+                    return json.loads(row["result_json"])
+                if connection.execute(
+                    "SELECT 1 FROM test_assignment_commits WHERE device_id=? AND sequence>?",
+                    (device_id, row["sequence"]),
+                ).fetchone():
+                    raise ValueError("DEVICE-006 已由較新的測試指派取代")
+            assignment = DeviceTestReleaseStore(self.release_dir).assign(
+                device_id, release_id, operation_id=operation, **options
+            )
+            with self.jobs.database.transaction() as connection:
+                connection.execute("UPDATE test_assignment_commits SET result_json=? WHERE sequence=?",
+                                   (json.dumps(assignment), row["sequence"]))
+            return assignment
 
     def test_release(self, settings: dict, commit_context: dict[str, str]) -> dict:
         token = self._validate_token(str(settings["input_token"]))
@@ -1015,11 +1134,20 @@ class RenderWorkloadService:
             )
 
         def validate_device() -> dict:
+            self._check_font(settings)
+            if settings.get("operation") == "history_test_release":
+                from inktime.app.services.device_releases import DeviceReleaseService
+                if not DeviceReleaseService(self.jobs.database, self.release_dir).history_source_current(
+                    settings["source_photo_id"], settings["photo_sha"]
+                ):
+                    raise ValueError("HISTORY-002 相片版本或資格已變更，請重新預覽")
             current = self.devices.get(device_id)
             if current is None or not bool(current["enabled"]):
                 raise ValueError("DEVICE-006 找不到可用測試裝置")
             if profile_key != str(current["panel_profile"]):
                 raise ValueError("DEVICE-006 測試色盤與裝置面板 Profile 不相容")
+            if not stock_direct and current["delivery_mode"] == "stock_compat":
+                raise ValueError("DEVICE-008 Stock 裝置請選擇官方韌體")
             if not stock_direct and str(current["delivery_mode"] or "") == "inktime_offline_schedule":
                 raise ValueError("DEVICE-008 離線排程裝置尚不支援一次性 Custom 測試")
             if stock_direct and str(current["delivery_mode"] or "") != "stock_compat":
@@ -1133,6 +1261,7 @@ class RenderWorkloadService:
                             "pipeline": prepared_result["pipeline"],
                             "source_size": prepared_result["source_size"],
                             "source_sha256": str(settings.get("photo_sha", "")),
+                            "history_photo_id": settings.get("source_photo_id") if settings.get("operation") == "history_test_release" else None,
                             "caption": prepared_result.get("caption", ""),
                             "font_reference": prepared_result.get("font_reference", ""),
                             "transport": transport,
@@ -1164,9 +1293,8 @@ class RenderWorkloadService:
             preset, preset_payload, preset_saved, preset_error = prepare_preset()
             if preset_payload is not None:
                 try:
-                    self.settings.update(
-                        "render.custom_photo_presets",
-                        preset_payload,
+                    preset = self.settings.merge_render_preset(
+                        preset, only_new=True,
                         changed_by=str(settings.get("created_by", "system")),
                         source_ip="background-job",
                     )
@@ -1176,8 +1304,8 @@ class RenderWorkloadService:
                     record_preset_warning(preset_error, type(exc).__name__)
             elif preset_error is not None:
                 record_preset_warning(preset_error, "PresetValidation")
-            self.delete_input(token, suffix=suffix)
             if stock_direct:
+                self.delete_input(token, suffix=suffix)
                 payload_entry = payload_entry_from_manifest(manifest)
                 return {
                     "release_id": manifest["release_id"],
@@ -1192,14 +1320,14 @@ class RenderWorkloadService:
                     "server_rendered": True,
                     "stage": "stock_test_release_completed",
                 }
-            assignment = DeviceTestReleaseStore(self.release_dir).assign(
-                device_id,
-                manifest["release_id"],
+            assignment = self._commit_test_assignment(
+                context, device_id, manifest["release_id"],
                 profile_key=profile_key,
                 delivery=str(settings["delivery"]),
                 one_time=bool(settings["one_time"]),
                 restore_formal=bool(settings["restore_formal"]),
             )
+            self.delete_input(token, suffix=suffix)
             return {
                 "release_id": manifest["release_id"],
                 "release_kind": "device_test",
@@ -1280,20 +1408,33 @@ class RenderWorkloadService:
         cutoff = datetime.now(timezone.utc) - self.retention
         removed = 0
         input_files = [path for path in self.input_root.iterdir() if path.is_file()]
-        prepared_files = list(self.prepared_root.glob("*/*"))
-        for path in input_files + list(self.result_root.glob("*/*")) + prepared_files:
+        import logging
+        import re
+
+        for path in input_files + list(self.result_root.glob("*/*")) + list(self.prepared_root.iterdir()):
             if path.parent == self.input_root and self._input_file_token(path) in protected:
                 continue
-            try:
-                modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-            except OSError:
+            if path.parent.parent == self.result_root and path.parent.name in protected:
                 continue
-            if modified_at < cutoff:
-                path.unlink(missing_ok=True)
+            try:
+                if path.is_symlink() or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc) >= cutoff:
+                    continue
+                if path.parent == self.prepared_root:
+                    if not path.is_dir() or not re.fullmatch("[0-9a-f]{32}", path.name):
+                        continue
+                    # A live render may still hold the private snapshot.
+                    with self.jobs.database.session() as connection:
+                        if connection.execute("SELECT 1 FROM job_items WHERE status='running' "
+                                              "AND julianday(lease_until)>julianday('now') LIMIT 1").fetchone():
+                            continue
+                    shutil.rmtree(path)
+                elif path.is_file():
+                    path.unlink(missing_ok=True)
+                else:
+                    continue
                 removed += 1
-        for directory in self.prepared_root.iterdir():
-            if directory.is_dir() and not any(directory.iterdir()):
-                directory.rmdir()
+            except OSError:
+                logging.getLogger(__name__).warning("Unable to remove stale render staging", exc_info=True)
         inputs: list[tuple[Path, float, int]] = []
         for path in self.input_root.iterdir():
             if not path.is_file():

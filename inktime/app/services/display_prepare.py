@@ -272,12 +272,30 @@ class DisplayPreparationService:
 
     def prepare(self, raw_config: Any, *, created_by: str) -> dict:
         config = DisplayPrepareConfig.from_mapping(raw_config)
+        defaults = self.render_service.settings
+        default_layout = str(defaults.get("render.layout", "auto_photo"))
+        default_orientation = str(defaults.get("render.frame_orientation", "landscape"))
+        targets = {(default_layout, default_orientation)}
+        if config.device_ids:
+            with self.database.session() as connection:
+                targets = {(str(row["layout_mode"] or default_layout), str(row["frame_orientation"] or default_orientation))
+                           for row in connection.execute(
+                               "SELECT layout_mode,frame_orientation FROM devices WHERE enabled=1 AND id IN "
+                               "(SELECT value FROM json_each(?))", (json.dumps(config.device_ids),)
+                           )}
+            self._profiles(config)
+        paired = any(layout in {"photo_pair", "photo_pair_caption"} for layout, _ in targets)
         candidates = self.render_service.select_candidates_details(
-            config.output_count,
-            device_ids=list(config.device_ids),
-            candidate_years=list(config.candidate_years),
+            config.output_count * (2 if paired else 1), paired_sources=paired,
+            device_ids=list(config.device_ids), candidate_years=list(config.candidate_years),
             record_history=True,
-        )
+        ) if any(layout != "auto_photo" for layout, _ in targets) else []
+        for layout, orientation in sorted(targets):
+            if layout == "auto_photo":
+                candidates.extend(self.render_service.select_auto_photo_candidates(
+                    config.output_count, frame_orientation=orientation, device_ids=list(config.device_ids),
+                    candidate_years=list(config.candidate_years), record_history=True,
+                ))
         if not candidates:
             if config.ai_fallback == "fail":
                 raise NoContentError("DISPLAY-003 AI 尚未完成，排程依設定失敗")
@@ -298,10 +316,11 @@ class DisplayPreparationService:
                 "preparation_times": config.preparation_times(target),
                 "output_count": 0,
             }
-        photo_ids = [str(row["id"]) for row in candidates]
+        photo_ids = list(dict.fromkeys(str(row["id"]) for row in candidates))
         target = self.render_service._today()
         try:
             publish_kwargs: dict[str, Any] = {
+                "quantity_override": config.output_count,
                 "history": {
                     "history_date": target.isoformat(),
                     "selection_method": "scheduled_display_prepare",
@@ -322,12 +341,21 @@ class DisplayPreparationService:
                     code="DISPLAY-005",
                 ) from exc
             raise
+        from inktime.app.domain.rendering.release_sources import release_source_photo_ids
+        outputs = [
+            {"release_id": manifest["release_id"], "output_count": len(manifest.get("files", [])),
+             "photo_ids": release_source_photo_ids(manifest)}
+            for manifest in result.get("releases", [result])
+        ]
+        count = min((output["output_count"] for output in outputs), default=0)
         return {
             "release": result,
-            "photo_ids": photo_ids,
+            "outputs": outputs,
+            "shortage_reason": "可組成的完整畫面不足" if count < config.output_count else None,
+            "photo_ids": list(dict.fromkeys(photo for output in outputs for photo in output["photo_ids"])),
             "target_display_times": config.target_times(target),
             "preparation_times": config.preparation_times(target),
-            "output_count": len(photo_ids),
+            "output_count": count,
         }
 
     @staticmethod

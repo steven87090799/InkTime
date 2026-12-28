@@ -31,9 +31,12 @@ class ProviderRepository:
         self.database = database
         self.secrets = secrets
 
-    def list(self):
+    def list(self, *, routing_only: bool = False):
         with self.database.session() as connection:
             rows = connection.execute("SELECT * FROM providers ORDER BY priority,name").fetchall()
+        configured = self.secrets.configured_keys(
+            row["api_key_secret"] for row in rows if row["api_key_secret"]
+        ) if routing_only else set()
         values = []
         for row in rows:
             item = dict(row)
@@ -44,10 +47,13 @@ class ProviderRepository:
                 str(item.get("stored_kind") or "").casefold() == "openai_compatible"
                 and is_openrouter_base_url(str(item.get("base_url") or ""))
             )
-            secret = self.secrets.get(row["api_key_secret"]) if row["api_key_secret"] else None
-            item["api_key_masked"] = mask_secret(secret or "")
-            item["api_key_configured"] = bool(secret)
-            item["pricing"] = self.pricing(str(row["id"]))
+            if routing_only:
+                item["api_key_configured"] = item.pop("api_key_secret", None) in configured
+            else:
+                secret = self.secrets.get(row["api_key_secret"]) if row["api_key_secret"] else None
+                item["api_key_configured"] = bool(secret)
+                item["api_key_masked"] = mask_secret(secret or "")
+                item["pricing"] = self.pricing(str(row["id"]))
             values.append(item)
         return values
 
@@ -140,7 +146,7 @@ class ProviderRepository:
                     secret_key if api_key else None,
                     int(json_bool(payload, "enabled", default=True)),
                     int(payload.get("priority", 100)),
-                    int(json_bool(payload, "supports_vision", default=capabilities.vision)),
+                    int(json_bool(payload, "supports_vision", default=bool(previous_row["supports_vision"]) if previous_row else capabilities.vision)),
                     int(requested_batch),
                     int(capabilities.json_schema),
                     payload.get("rate_limit_rpm"),
