@@ -1,4 +1,4 @@
-"""Attest exact, vendor-fixed Debian packages from this image's raw report.
+"""Attest exact Debian packages and the source-verified SQLite backport from this image's raw report.
 
 Trivy 0.60 treats a missing Trixie FixedVersion as affected regardless of
 installed version. Signed Debian snapshots supply the reviewed fixes.
@@ -31,7 +31,19 @@ OPENSSL_FIXED_VERSION = "3.5.10-1~deb13u1"
 OPENSSL_PACKAGES = {
     name: OPENSSL_FIXED_VERSION for name in ("libssl3t64", "openssl", "openssl-provider-legacy")
 }
+SQLITE_BACKPORT = "3.55.0-0inktime1"
+SQLITE_CVES = {
+    "CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379",
+    "CVE-2026-119586", "CVE-2026-154739", "CVE-2026-154740",
+}
+SID_FIXES = {
+    "CVE-2026-146838": ("glibc", "2.44-6", {
+        name: "2.44-6" for name in ("libc6", "libc-bin", "libc-gconv-modules-extra")
+    }),
+    "CVE-2026-91094": ("dpkg", "1.23.12", {"dpkg": "1.23.12"}),
+}
 FIXES = {
+    **SID_FIXES,
     **{code: ("openssl", OPENSSL_FIXED_VERSION, OPENSSL_PACKAGES) for code in OPENSSL_CVES},
     **{code: ("util-linux", "2.42.4-1", UTIL_PACKAGES) for code in (
         "CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410",
@@ -75,16 +87,19 @@ def build_vex(report: dict, image_id: str) -> dict:
             or not re.fullmatch(r"13(?:\.\d+)*", str(operating_system.get("Name")))
             or not isinstance(report.get("Results"), list)):
         raise ValueError("Raw scan must identify the exact Debian 13 image")
-    products: dict[str, set[str]] = {}
+    products: dict[tuple[str, str], set[str]] = {}
     for result in report["Results"]:
         if result.get("Class") != "os-pkgs" or result.get("Type") != "debian":
             continue
         packages = {pkg["ID"]: pkg for pkg in result.get("Packages", []) if pkg.get("ID")}
         for finding in result.get("Vulnerabilities", []):
             code = finding.get("VulnerabilityID")
-            if code not in FIXES:
+            if code in SQLITE_CVES and finding.get("InstalledVersion") == SQLITE_BACKPORT:
+                source_name, source_version, binaries = "sqlite3", SQLITE_BACKPORT, {"libsqlite3-0": SQLITE_BACKPORT}
+            elif code in FIXES:
+                source_name, source_version, binaries = FIXES[code]
+            else:
                 continue
-            source_name, source_version, binaries = FIXES[code]
             package = packages.get(finding.get("PkgID"), {})
             name = finding.get("PkgName")
             approved = binaries.get(name)
@@ -104,12 +119,20 @@ def build_vex(report: dict, image_id: str) -> dict:
                     or qualifiers.get("distro") != ["debian-" + str(operating_system["Name"])]
                     or qualifiers.get("epoch", ["0"]) != [epoch]):
                 continue
-            products.setdefault(code, set()).add(purl)
+            products.setdefault((code, source_version), set()).add(purl)
     statements = [{
         "vulnerability": {"name": code},
         "products": [{"@id": purl} for purl in sorted(purls)],
         "status": "fixed",
         "status_notes": (
+            f"Exact InkTime SQLite {SQLITE_BACKPORT} source/binary; image {image_id}. "
+            "SQLite 3.55.0 with upstream FTS5 commits 2e21a28e8d6f579abceae3e995797a866e83356e "
+            "and 2f98790dd224128726c92a5771334d50fbab5f3a. Source and patched files verified "
+            "by scripts/ci/native/build.sh. This is a local build, not a Debian vendor fix."
+            if version == SQLITE_BACKPORT else
+            f"Signed Debian sid 20261225T000000Z source/binary {version}; image {image_id}. "
+            f"Vendor evidence: https://security-tracker.debian.org/tracker/{code}"
+            if code in SID_FIXES else
             f"Exact Debian 20261103T023120Z sqlite3 3.54.1-1 source/binary; image {image_id}. "
             "Upstream FTS5 allocation/cast fix verified in the Debian source archive; "
             "Debian tracker still lists unfixed and is not the basis of this statement. "
@@ -121,7 +144,7 @@ def build_vex(report: dict, image_id: str) -> dict:
             f"https://security-tracker.debian.org/tracker/{code}; "
             "https://bugs.debian.org/1152790"
             if code in {"CVE-2026-119374", "CVE-2026-119379"} else
-            f"Exact Debian 20261103T023120Z sid zlib 1:1.3.dfsg+really1.3.2-4 source/binary; image {image_id}. "
+            f"Exact Debian 20261225T000000Z sid zlib 1:1.3.dfsg+really1.3.2-4 source/binary; image {image_id}. "
             "Vendor fix: https://bugs.debian.org/1153063; "
             "https://security-tracker.debian.org/tracker/CVE-2026-76844"
             if code == "CVE-2026-76844" else
@@ -133,7 +156,7 @@ def build_vex(report: dict, image_id: str) -> dict:
             f"Exact signed Debian 20261012 snapshot binary/source versions; image {image_id}. "
             f"Vendor evidence: https://security-tracker.debian.org/tracker/{code}"
         ),
-    } for code, purls in sorted(products.items())]
+    } for (code, version), purls in sorted(products.items())]
     identity = hashlib.sha256(json.dumps([image_id, statements], sort_keys=True).encode()).hexdigest()
     return {
         "@context": "https://openvex.dev/ns/v0.2.0",

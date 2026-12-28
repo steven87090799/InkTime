@@ -1,0 +1,72 @@
+--- a/ext/fts5/fts5_buffer.c
++++ b/ext/fts5/fts5_buffer.c
+@@ -192,2 +192,7 @@
+-      if( iVal<2 ){
+-        /* This is a corrupt record. So stop parsing it here. */
++      if( iVal<2 || i>n ){
++        /* This is a corrupt record. The "iVal<2" case is a malformed
++        ** position. The "i>n" case is a column marker that is the last
++        ** thing in the position list, so that the two varints above were
++        ** read from the bytes that follow it (the next entry's rowid delta
++        ** and size, or buffer padding) instead of from this position list.
++        ** Either way, stop parsing the record here. */
+--- a/ext/fts5/fts5_index.c
++++ b/ext/fts5/fts5_index.c
+@@ -310,8 +309,0 @@
+-
+-/*
+-** Each time a blob is read from the %_data table, it is padded with this
+-** many zero bytes. This makes it easier to decode the various record formats
+-** without overreading if the records are corrupt.
+-*/
+-#define FTS5_DATA_ZERO_PADDING 8
+-#define FTS5_DATA_PADDING 20
+@@ -2301,0 +2294,6 @@
++      /* Advancing the scan finalizes the size field of the position list
++      ** just stepped over (see sqlite3Fts5HashScanEntry()), so it can no
++      ** longer be appended to. Clear the bDelete flag here for the same
++      ** reason it is cleared in fts5SegIterHashInit(): to prevent a
++      ** subsequent write from appending to a finalized posting. */
++      p->bDelete = 0;
+@@ -2378,0 +2377,2 @@
++      /* See the comment on the same assignment in fts5SegIterNext_None(). */
++      p->bDelete = 0;
+@@ -4523,0 +4524 @@
++  assert_nc( pPage->buf.n<=0xFFFF );
+--- a/ext/fts5/fts5Int.h
++++ b/ext/fts5/fts5Int.h
+@@ -95,0 +96,8 @@
++
++/*
++** Each time a blob is read from the %_data table, it is padded with this
++** many zero bytes. This makes it easier to decode the various record formats
++** without overreading if the records are corrupt.
++*/
++#define FTS5_DATA_ZERO_PADDING 8
++#define FTS5_DATA_PADDING 20
+--- a/ext/fts5/fts5_config.c
++++ b/ext/fts5/fts5_config.c
+@@ -940 +940,8 @@
+-      pConfig->pgsz = pgsz;
++      /* In practice, a leaf page may be larger than the configured maximum
++      ** size by up to 14 bytes - a rowid varint (9 bytes) followed by a
++      ** position-list size varint (5 bytes). Because the size of the leaf is
++      ** stored in an unsigned 16-bit field, the configured size must be
++      ** small enough that this cannot overflow. FTS5_DATA_PADDING is the
++      ** number of bytes by which leaf buffers are over-allocated to allow
++      ** for the same thing.  */
++      pConfig->pgsz = MIN(pgsz, (0xFFFF - FTS5_DATA_PADDING));
+--- a/ext/fts5/fts5_expr.c
++++ b/ext/fts5/fts5_expr.c
+@@ -936 +936,10 @@
+-        fts5BufferSet(&rc, &pPhrase->poslist, pIter->nData, pIter->pData);
++        Fts5Buffer *pBuf = &pPhrase->poslist;
++
++        /* Add zero padding following the position list, so that decoding a
++        ** corrupt list that ends with a truncated varint does not read past
++        ** the end of the buffer.  */
++        pBuf->n = 0;
++        if( 0==fts5BufferGrow(&rc, pBuf, pIter->nData+FTS5_DATA_ZERO_PADDING) ){
++          fts5BufferSet(&rc, pBuf, pIter->nData, pIter->pData);
++          memset(&pBuf->p[pBuf->n], 0, FTS5_DATA_ZERO_PADDING);
++        }
