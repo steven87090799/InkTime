@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from inktime.app.domain.analysis.execution_mode import execution_mode, permits_manual_ai
+from inktime.app.domain.analysis.execution_mode import execution_mode, permits_automatic_ai, permits_manual_ai
 from inktime.app.domain.analysis.plan import stored_analysis_fingerprint
 from inktime.app.domain.analysis.plan import FULL_ANALYSIS_TOKEN_CAP, analysis_output_token_cap
 from inktime.app.domain.rendering.content_mode import content_mode
@@ -285,6 +285,8 @@ class ComplementaryAnalysisService:
                                           display_from=today, nearby_days=window, ranked_only=ranked_only)
 
     def ensure(self):
+        if not permits_automatic_ai(execution_mode(self.settings)):
+            return {"reason": "disabled", "job_id": None}
         if not self.settings.get("analysis.complementary_enabled", False) or not self.settings.get("analysis.openai_backfill_enabled", False):
             return {"reason": "disabled", "job_id": None}
         lock = self.repository.database.try_acquire_operation_lock("openai-backfill-enqueue")

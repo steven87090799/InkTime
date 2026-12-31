@@ -55,7 +55,7 @@ def test_weather_service_is_opt_in_cached_and_returns_traditional_chinese(app):
 
 @pytest.mark.parametrize("invalid", [[], {"current": [1]}, {"daily": "invalid"},
     {"daily": {"temperature_2m_min": []}}, {"current": {"temperature_2m": float("nan")}},
-    {"current": {"weather_code": float("inf")}}])
+    {"current": {"relative_humidity_2m": 130}}, {"current": {"weather_code": float("inf")}}])
 def test_invalid_weather_keeps_stale_data_and_allows_next_refresh(app, invalid):
     settings = app.extensions["inktime_settings_repository"]
     settings.update("render.weather_enabled", True, changed_by="test", source_ip="127.0.0.1")

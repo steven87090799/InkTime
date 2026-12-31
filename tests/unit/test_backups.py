@@ -577,3 +577,38 @@ def test_same_version_restore_stops_before_replacement_on_orphan(tmp_path):
         service._validate_restore_database(orphan)
     with database.session() as connection:
         assert connection.execute("SELECT library_id FROM photos WHERE id='photo'").fetchone()[0] == "lib"
+
+
+def test_restore_rejects_missing_login_table_before_swap(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    database, service = make_service(tmp_path)
+    invalid = tmp_path / "missing-users.sqlite3"
+    with database.session() as source, closing(sqlite3.connect(invalid)) as target:
+        source.backup(target)
+        target.execute("DROP TABLE users")
+        target.commit()
+    with pytest.raises(ValueError, match="users"):
+        service.restore_sqlite_snapshot(invalid)
+    with database.session() as connection:
+        connection.execute("SELECT username FROM users LIMIT 1")
+    assert not database.path.with_suffix(database.path.suffix + ".paid-reconciliation-required").exists()
+
+
+def test_restore_to_empty_volume_and_insufficient_space(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import shutil
+
+    database, service = make_service(tmp_path)
+    archive = service.create()
+    target = Database(tmp_path / "fresh.db")
+    restore = BackupService(target, service.backup_dir)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+        with pytest.raises(ValueError, match="BACKUP-004"):
+            restore.restore(archive)
+        assert not target.path.exists()
+    assert restore.restore(archive)["safety_copy"] is None
+    assert target.schema_version() == database.schema_version()
+    assert target.integrity_check(full=True) == "ok"

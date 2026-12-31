@@ -153,9 +153,9 @@ def settings_page():
         snapshots=current_app.extensions["inktime_settings_repository"].snapshots(30),
         deployment={
             "docker": Path("/.dockerenv").exists(),
-            "port": os.environ.get("INKTIME_PORT", "8765"),
-            "data_dir": os.environ.get("INKTIME_DATA_DIR", "data"),
-            "photo_dir": os.environ.get("INKTIME_PHOTO_DIR", "未設定"),
+            "port": str(current_app.extensions["inktime_runtime_config"].port),
+            "data_dir": str(current_app.extensions["inktime_runtime_config"].data_dir),
+            "photo_dir": str(current_app.extensions["inktime_runtime_config"].photo_dir),
             "access_log": os.environ.get("INKTIME_ACCESS_LOG", "0") == "1",
             "revision": os.environ.get("INKTIME_GIT_REVISION", "unknown"),
         },
@@ -355,17 +355,17 @@ def _confirmation_reasons(
         str(changed["observability.activity_retention_days"])
     ) < int(str(current["observability.activity_retention_days"])):
         reasons.append("縮短重要 Activity 保留期間")
-    if int(str(impact["affected_device_count"])) >= 10 and any(
+    if (impact["affected_device_count"] is None or int(str(impact["affected_device_count"])) >= 10) and any(
         SETTING_DEFINITIONS[key]["device_override_allowed"] for key in changed
     ):
         reasons.append("影響大量裝置的系統預設")
-    if int(str(impact["affected_release_count"])) >= 50 and impact["rerender_required"]:
+    if (impact["affected_release_count"] is None or int(str(impact["affected_release_count"])) >= 50) and impact["rerender_required"]:
         reasons.append("影響大量既有 Release 的渲染判讀")
     return list(dict.fromkeys(reasons))
 
 
 @bp.post("/api/v1/settings/preview")
-@login_required
+@administrator_required
 def preview_settings():
     payload = _payload()
     repository = current_app.extensions["inktime_settings_repository"]
@@ -772,6 +772,11 @@ def test_provider(provider_id: str):
     level = payload.get("level", 1)
     if type(level) is not int or level not in {1, 2, 3}:
         abort(400, description="SET-005 level 必須是 1、2 或 3")
+    if level > 1:
+        from inktime.app.domain.analysis.execution_mode import execution_mode, permits_manual_ai
+        policy = current_app.extensions["inktime_settings_repository"].get_many(["analysis.execution_mode"], fresh=True)
+        if not permits_manual_ai(execution_mode(policy)):
+            abort(409, description="目前模式不允許付費測試，可使用連線檢查")
     config = current_app.extensions["inktime_provider_repository"].get(provider_id, include_secret=True)
     if config is None:
         abort(404)

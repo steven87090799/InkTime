@@ -649,3 +649,13 @@ def test_reconciliation_discards_snapshot_if_publication_completes_during_payloa
     assert result["pointer_recovered"] == 0
     assert (publisher.root / "latest.safe_4c").read_text().strip() == incoming["release_id"]
     assert (publisher.root / "latest").read_text().strip() == incoming["release_id"]
+
+
+def test_reconcile_does_not_promote_unactivated_publication(app):
+    publisher = app.extensions["inktime_release_publisher"]
+    coordinator = app.extensions["inktime_release_coordinator"]
+    first = _stage(publisher, "safe_4c")
+    coordinator.publish([first], created_by="test", photo_ids=[], activate_pointers=False)
+    coordinator.reconcile()
+    assert not (publisher.root / "latest").exists()
+    assert not (publisher.root / "latest.safe_4c").exists()

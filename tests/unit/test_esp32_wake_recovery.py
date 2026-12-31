@@ -71,7 +71,7 @@ def test_completed_duration_is_consumed_only_after_server_acceptance():
     source = (FIRMWARE / "ink-display-7C-photo.ino").read_text(encoding="utf-8")
     draw = section(source, "bool drawFromFrameData(const Config &cfg) {", "void sleepUntilNextSchedule")
     assert "if (updated) saveCompletedRefresh(lastRefreshDurationMs);" in draw
-    assert "display.hibernate();\n  saveCompletedRefresh(lastRefreshDurationMs);" in draw
+    assert "display.hibernate();\n  if (panelWaitFailed) return false;\n  saveCompletedRefresh(lastRefreshDurationMs);" in draw
     report = section(source, "void reportDeviceStatus(Config &cfg, bool displayUpdated) {", "void initDisplay")
     assert 'payload["display_updated"] = displayUpdated;' in report
     assert 'payload["last_refresh_duration_ms"] = pendingDuration ? pendingDuration : lastRefreshDurationMs;' in report

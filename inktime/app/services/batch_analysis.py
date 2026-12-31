@@ -1142,13 +1142,32 @@ class BatchAnalysisService:
                 "OR COALESCE(p.sha256,'')<>i.content_sha256) LIMIT 1",
                 (batch_id,),
             ).fetchone()
+            if any(is_confirmed_screenshot(dict(photo)) for photo in connection.execute(
+                "SELECT p.relative_path,p.exif_json,p.screenshot_likelihood FROM analysis_batch_items i "
+                "JOIN photos p ON p.id=i.photo_id WHERE i.batch_id=?", (batch_id,),
+            )):
+                raise BatchLifecycleError("分片含已確認的截圖，未送出", "BATCH-INPUT-002")
             batch = connection.execute("SELECT job_id FROM analysis_batches WHERE id=?", (batch_id,)).fetchone()
-            job = connection.execute("SELECT status FROM jobs WHERE id=?", (batch["job_id"],)).fetchone() if batch and batch["job_id"] else None
+            job = connection.execute("SELECT status,settings_json FROM jobs WHERE id=?", (batch["job_id"],)).fetchone() if batch and batch["job_id"] else None
+            if job and json.loads(job["settings_json"]).get("complementary_lane") == "openai_backfill":
+                from inktime.app.repositories.openai_backfill import OpenAIBackfillRepository
+
+                if not OpenAIBackfillRepository.enabled(connection):
+                    raise BatchLifecycleError("自動補齊已停用，未送出 Batch", "BATCH-EXECUTION-MODE")
             if blocked or (batch and batch["job_id"] and (job is None or job["status"] in
                     {"cancelled", "paused", "pausing", "failed", "budget_exceeded"})):
                 raise BatchLifecycleError("Batch 照片已禁止上傳、移除或工作已停止；本次請求未送出", "BATCH-INPUT-002")
 
+    @staticmethod
+    def _submission_lock_name(batch_id: str) -> str:
+        # Bound the number of persistent lock files across the life of a library.
+        return "batch-send-" + hashlib.sha256(batch_id.encode()).hexdigest()[:3]
+
     def _submit_one(self, batch_id: str, plan: dict[str, Any]) -> None:
+        with self.database.operation_lock(self._submission_lock_name(batch_id)):
+            self._submit_one_locked(batch_id, plan)
+
+    def _submit_one_locked(self, batch_id: str, plan: dict[str, Any]) -> None:
         batch = self.batches.get(batch_id)
         parent = self.jobs.get(str(batch["job_id"])) if batch and batch["job_id"] else None
         if parent is None or json.loads(parent["settings_json"]).get("complementary_lane") != "openai_backfill":
@@ -1237,6 +1256,7 @@ class BatchAnalysisService:
         owner = f"submit:{uuid4()}"
         upload_attempt: str | None = None
         submission_attempt: str | None = None
+        accepted_file_id = None
         remote_created = False
         try:
             self._assert_submission_allowed(batch_id)
@@ -1275,6 +1295,7 @@ class BatchAnalysisService:
                     input_file_id = upload_method(input_path)
                 if not isinstance(input_file_id, str) or not input_file_id:
                     raise BatchLifecycleError("上傳回應缺少 file id", "BATCH-UPLOAD-UNKNOWN")
+                accepted_file_id = input_file_id
                 if not self.batches.complete_upload(
                     batch_id,
                     upload_attempt,
@@ -1322,6 +1343,13 @@ class BatchAnalysisService:
                 "BATCH-SUBMISSION-UNKNOWN",
                 "BATCH-UPLOAD-UNKNOWN",
             }
+            if accepted_file_id and not has_uploaded_file and upload_attempt and not submission_attempt:
+                # Only the original claimant can record the receipt. Never POST again.
+                if self.batches.retain_upload_for_cleanup(
+                    batch_id, upload_attempt, owner, accepted_file_id, input_file_bytes,
+                ):
+                    self.budgets.release("batch:" + batch_id)
+                raise
             if code == "BATCH-ALREADY-CLAIMED" or (code == "BATCH-CLAIM-STALE" and not remote_created):
                 # A losing claimant must not release the winner's budget hold.
                 raise
@@ -1788,10 +1816,16 @@ class BatchAnalysisService:
             batch_id = str(batch["id"])
             owner = f"poll:{uuid4()}"
             lease_until = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
-            if not self.batches.claim_poll(
-                batch_id, owner, lease_until, int(batch.get("side_effect_version") or 0)
-            ):
+            # A remote POST can outlive its DB lease. Leave the sender free
+            # to save its receipt, even after the lease deadline.
+            fence = self.database.try_acquire_operation_lock(self._submission_lock_name(batch_id), shared=True)
+            if fence is None:
                 continue
+            with fence:
+                if not self.batches.claim_poll(
+                    batch_id, owner, lease_until, int(batch.get("side_effect_version") or 0)
+                ):
+                    continue
             try:
                 current = self.batches.get(batch_id)
                 if current is None:
@@ -2651,6 +2685,29 @@ class BatchAnalysisService:
         actual_cost = usage.provider_reported_cost
         recorded_cost = actual_cost if actual_cost is not None else estimated_cost
         raw_line = json.dumps(line, ensure_ascii=False, separators=(",", ":"))
+        # Check large files without holding the SQLite writer. Recheck both
+        # eligibility and file identity immediately before saving each copy.
+        def duplicate_identity(row):
+            try:
+                path = safe_join(Path(str(row["root_path"])), str(row["relative_path"]), decode_url=False)
+                info = path.stat()
+                return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            except (OSError, ValueError):
+                return None
+
+        with self.database.session() as reader:
+            duplicates = reader.execute(
+                "SELECT p.*,l.root_path FROM photos p JOIN libraries l ON l.id=p.library_id WHERE p.sha256=? AND p.id<>? "
+                "AND p.lifecycle_status='active' AND p.eligible=1 AND COALESCE(p.never_upload,0)=0 "
+                "AND NOT EXISTS(SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id AND a.analysis_fingerprint=?)",
+                (str(item["content_sha256"]), str(item["photo_id"]), str(batch["analysis_fingerprint"])),
+            ).fetchall()
+        verified_duplicates = []
+        for duplicate in duplicates:
+            identity = duplicate_identity(duplicate)
+            if identity is not None and self._current_content_sha(duplicate) == item["content_sha256"]:
+                verified_duplicates.append((duplicate, identity))
+
         with self.database.transaction(operation="analysis_batch_import") as connection:
             current_item = connection.execute(
                 "SELECT status,error_code FROM analysis_batch_items WHERE id=?",
@@ -2703,14 +2760,15 @@ class BatchAnalysisService:
                 vision_input_spec_json=str(item["vision_input_spec_json"]),
                 connection=connection,
             )
-            duplicates = connection.execute(
-                "SELECT p.*,l.root_path FROM photos p JOIN libraries l ON l.id=p.library_id WHERE p.sha256=? AND p.id<>? "
-                "AND p.lifecycle_status='active' AND p.eligible=1 AND COALESCE(p.never_upload,0)=0 "
-                "AND NOT EXISTS(SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id AND a.analysis_fingerprint=?)",
-                (str(item["content_sha256"]), str(item["photo_id"]), str(batch["analysis_fingerprint"])),
-            ).fetchall()
-            for duplicate in duplicates:
-                if self._current_content_sha(duplicate) != item["content_sha256"]:
+            for original, identity in verified_duplicates:
+                duplicate = connection.execute(
+                    "SELECT p.*,l.root_path FROM photos p JOIN libraries l ON l.id=p.library_id "
+                    "WHERE p.id=? AND p.sha256=? AND p.lifecycle_status='active' AND p.eligible=1 "
+                    "AND COALESCE(p.never_upload,0)=0 AND NOT EXISTS "
+                    "(SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id AND a.analysis_fingerprint=?)",
+                    (original["id"], item["content_sha256"], batch["analysis_fingerprint"]),
+                ).fetchone()
+                if duplicate is None or dict(duplicate) != dict(original) or duplicate_identity(duplicate) != identity:
                     continue
                 self._finalize_cached_photo(
                     duplicate, {"result": canonical_result, "raw_json": raw_content}, plan=plan,

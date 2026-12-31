@@ -90,6 +90,10 @@ class JobService:
             expected_hashes=expected_hashes,
         )
 
+    def start_if_pending(self, job_id: str) -> None:
+        # Idempotent creation endpoints may return the same job to two callers.
+        self.repository.transition(job_id, {"pending"}, "running", "started")
+
     def start(self, job_id: str) -> None:
         if not self.repository.transition(job_id, {"pending"}, "running", "started"):
             raise InvalidJobTransition("目前狀態無法啟動")

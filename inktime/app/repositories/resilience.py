@@ -853,6 +853,16 @@ class ResilienceRepository:
         )
         return result
 
+    def downloadable_item(self, device_id: str, item_id: str):
+        with self.database.session() as connection:
+            return connection.execute(
+                "SELECT i.release_id FROM device_content_queue_items i "
+                "JOIN device_content_queues q ON q.device_id=i.device_id "
+                "WHERE i.id=? AND i.device_id=? AND i.status NOT IN ('CANCELLED','EXPIRED','FAILED') "
+                "AND (i.expires_at IS NULL OR julianday(i.expires_at)>julianday('now'))",
+                (item_id, device_id),
+            ).fetchone()
+
     def _queue_item(self, item_id: str):
         with self.database.session() as connection:
             return connection.execute(
@@ -903,6 +913,9 @@ class ResilienceRepository:
                 stored_release = str(stored_payload.get("release_id", "")).strip()
                 if incoming_release and incoming_release != stored_release:
                     raise ValueError("QUEUE-005 ACK replay release_id 身分不一致")
+                for field in ("queue_version", "ack_mode", "event_epoch", "error_code"):
+                    if stored_payload.get(field) != payload.get(field):
+                        raise ValueError("QUEUE-005 ACK replay 事件內容不一致")
                 if str(existing_event["device_id"]) != device_id:
                     raise PermissionError("QUEUE-002 ACK replay 裝置身分不一致")
                 if should_log_rate_limited(
@@ -981,7 +994,11 @@ class ResilienceRepository:
             event_at = now
             timestamp_source = "server_fallback"
             device_zone = connection.execute("SELECT timezone FROM devices WHERE id=?", (device_id,)).fetchone()
-            history_date = datetime.fromisoformat(now).astimezone(DeviceZoneInfo(str(device_zone[0] or "UTC"))).date().isoformat()
+            try:
+                device_tz = DeviceZoneInfo(str(device_zone[0] or "UTC"))
+            except (ValueError, KeyError):
+                device_tz = timezone.utc
+            history_date = datetime.fromisoformat(now).astimezone(device_tz).date().isoformat()
             if delayed_terminal:
                 slot = connection.execute(
                     """
@@ -1071,6 +1088,8 @@ class ResilienceRepository:
                         should_advance_pointer = True
                     elif incoming_displayed_at == current_displayed and current_release_id != str(item["release_id"]):
                         raise ValueError("QUEUE-005 相同 displayed_at 不可綁定不同 Release")
+                if item["displayed_at"] or (stale_progress_ack and current_release_id and not delayed_terminal):
+                    should_advance_pointer = False
                 if should_advance_pointer:
                     connection.execute(
                         "UPDATE device_content_queues SET current_release_id=?,current_displayed_at=?,last_known_good_release_id=?,last_known_good_displayed_at=?,updated_at=? WHERE device_id=?",
@@ -1376,7 +1395,7 @@ class ResilienceRepository:
                             now=datetime.now(timezone.utc),
                         )
                         ids = connection.execute(
-                            "SELECT id FROM api_usage WHERE started_at<? AND started_at<? "
+                            "SELECT id FROM api_usage WHERE julianday(started_at)<julianday(?) AND julianday(started_at)<julianday(?) "
                             "AND cost_source<>'unknown' AND operation_id IS NULL AND batch_item_id IS NULL "
                             "ORDER BY started_at,id LIMIT ?",
                             (cutoff, periods["month_start"], int(policy["cleanup_batch_size"])),
@@ -1520,7 +1539,7 @@ class ResilienceRepository:
                 """
                 UPDATE device_content_queue_items
                 SET status='EXPIRED',updated_at=?
-                WHERE status NOT IN ('DISPLAYED','EXPIRED','CANCELLED')
+                WHERE status NOT IN ('DISPLAYED','EXPIRED','CANCELLED','FAILED')
                   AND expires_at IS NOT NULL
                   AND julianday(expires_at)<=julianday(?)
                   AND NOT (
@@ -1825,8 +1844,15 @@ class ResilienceRepository:
             {"target_percent": 100},
         ]
         for stage in defaults:
+            if not isinstance(stage, dict):
+                raise ValueError("ROLLOUT-002 每個階段必須是物件")
+            for key in ("target_percent", "minimum_observation_minutes", "minimum_successful_devices", "ack_timeout_minutes"):
+                if key in stage and type(stage[key]) is not int:
+                    raise ValueError(f"ROLLOUT-002 {key} 必須是整數")
+            if "manual_approval_required" in stage and type(stage["manual_approval_required"]) is not bool:
+                raise ValueError("ROLLOUT-002 manual_approval_required 必須是布林值")
             for key, default in (("maximum_failure_rate", 0.1), ("maximum_timeout_rate", 0.1), ("minimum_ack_rate", 0.9)):
-                if not 0 <= float(stage.get(key, default)) <= 1:
+                if type(stage.get(key, default)) not in (int, float) or not 0 <= stage.get(key, default) <= 1:
                     raise ValueError("ROLLOUT-002 健康門檻必須介於 0 與 1")
         with self.database.transaction() as connection:
             if not connection.execute(

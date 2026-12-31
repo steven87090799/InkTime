@@ -474,3 +474,16 @@ def test_golden_types_require_nonempty_unique_bounded_legal_values(types):
                 "visual_orientation": {"rotation_cw": 0, "ambiguous": False}}
     with pytest.raises(BenchmarkError, match="expected.types"):
         _validate_manifest_expected(expected)
+
+
+def test_benchmark_bills_served_model_and_stops_on_unknown_price():
+    from collections import defaultdict
+    from unittest.mock import Mock
+
+    provider = Mock()
+    provider.estimate_cost.return_value = None
+    metrics = defaultdict(int)
+    response = ProviderResponse(content="{}", usage=Usage(input_tokens=12), served_model="served")
+    assert ModelBenchmarkService._accumulate_usage(metrics, provider, "requested", response) == (None, False)
+    provider.estimate_cost.assert_called_once_with("served", response.usage)
+    assert metrics["unknown_cost_count"] == 1

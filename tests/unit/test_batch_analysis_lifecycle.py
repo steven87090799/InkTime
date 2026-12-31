@@ -3544,3 +3544,45 @@ def test_batch_estimate_counts_byte_bound_and_reports_sampling_limits(app):
     assert estimate["estimated_jsonl_bytes"] == 1750000
     assert estimate["estimated_shard_count"] == 3
     assert "100000" in estimate["estimate_scope_note"]
+
+
+def test_upload_receipt_survives_local_completion_failure(app, tmp_path, monkeypatch):
+    _prepare_photos(app, tmp_path, count=1)
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+
+    def fail_save(*args, **kwargs):
+        raise OSError("temporary local write failure")
+
+    monkeypatch.setattr(service.batches, "complete_upload", fail_save)
+    result = service.submit(scope="sample", sample_count=1, created_by="tester")
+    batch = service.batches.get(result["prepared_batch_ids"][0])
+    assert batch["status"] == "cleanup_pending"
+    assert batch["cleanup_final_action"] == "fail"
+    assert batch["input_file_id"] == "file-counted"
+    assert fake.upload_calls == 1 and fake.create_calls == 0
+
+
+@pytest.mark.parametrize("receipt", [{}, {"id": "wrong", "deleted": True},
+                                     {"id": "file-test", "deleted": False},
+                                     {"id": "file-test", "deleted": 1}])
+def test_file_deletion_requires_matching_affirmative_receipt(receipt):
+    from unittest.mock import Mock
+    from inktime.app.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
+
+    provider = Mock()
+    provider._json_response.return_value = receipt
+    with pytest.raises(ProviderHTTPError, match="無法確認"):
+        OpenAICompatibleProvider.delete_remote_file(provider, "file-test")
+
+
+def test_poll_cannot_claim_while_sender_is_alive_after_lease_expiry(app, monkeypatch):
+    _insert_batch(app, "slow-post", "in_progress")
+    service = _wire_fake(app, CountingBatchProvider())
+    claims = []
+    monkeypatch.setattr(service.batches, "claim_poll", lambda *args: claims.append(args) or False)
+    with service.database.operation_lock(service._submission_lock_name("slow-post")):
+        service.poll_due(limit=1)
+        assert not claims
+    service.poll_due(limit=1)
+    assert claims[0][0] == "slow-post"

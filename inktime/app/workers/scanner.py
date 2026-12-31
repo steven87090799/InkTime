@@ -48,6 +48,7 @@ class DiskPhoto:
     relative_path: str
     file_size: int
     modified_time: float
+    changed_time: float = 0.0
 
 
 def iter_media(
@@ -60,16 +61,25 @@ def iter_media(
     """
     pending = [root]
     ignored_directories = {"@eaDir", "@tmp", "#recycle", ".git", ".Trash", ".Trashes", ".snapshot", ".snapshots"}
+    ignored = {name.casefold() for name in ignored_directories | {
+        "@Recycle", ".@__thumb", ".stversions", "$RECYCLE.BIN", "System Volume Information",
+        ".AppleDouble", ".Trash-1000", ".thumbnails", ".@__qini", ".@__thumbs",
+    }}
+    visited = set()
     while pending:
         directory = pending.pop()
         try:
+            info = directory.lstat()
+            if directory.is_symlink() or (info.st_dev, info.st_ino) in visited:
+                continue
+            visited.add((info.st_dev, info.st_ino))
             with os.scandir(directory) as entries:
                 for entry in entries:
                     try:
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name not in ignored_directories:
+                            if entry.name.casefold() not in ignored:
                                 pending.append(Path(entry.path))
                             continue
                         if not entry.is_file(follow_symlinks=False) or entry.name.startswith("._") or entry.name in {"Thumbs.db", "desktop.ini"}:
@@ -375,7 +385,7 @@ class PhotoScanner:
                 try:
                     relative_path = path.relative_to(root).as_posix()
                     stat = path.stat()
-                    entry = DiskPhoto(path, relative_path, int(stat.st_size), float(stat.st_mtime))
+                    entry = DiskPhoto(path, relative_path, int(stat.st_size), float(stat.st_mtime), getattr(stat, "st_ctime", 0.0))
                     presence_entries.append(entry)
                     if int(stat.st_size) > max_file_bytes:
                         safety_skipped.add(relative_path)
@@ -424,6 +434,8 @@ class PhotoScanner:
                     processing_failures.append((stored.id, True, True))
 
             for entry in disk_entries:
+                if limit is not None and counts["processed"] + counts["failed"] + len(prepared) >= limit:
+                    break
                 if cancel_requested():
                     cancelled = True
                     break
@@ -435,6 +447,13 @@ class PhotoScanner:
                 signature_changed = not bool(
                     stored and stored.matches(file_size=entry.file_size, modified_time=entry.modified_time)
                 )
+                # A replacement can preserve mtime and size. Verify bytes if
+                # inode metadata changed since the prior census began.
+                if stored and not signature_changed and entry.changed_time > stored.seen_since:
+                    try:
+                        signature_changed = ThumbnailCache._content_sha256(entry.path) != stored.sha256
+                    except (OSError, ValueError):
+                        signature_changed = True
                 metadata, local = self._sections(mode, stored, signature_changed=signature_changed)
                 if not metadata and not local:
                     if stored is not None:
@@ -450,7 +469,18 @@ class PhotoScanner:
                 else:
                     classification = "incomplete"
                 try:
+                    before = entry.path.lstat()
+                    if (entry.path.is_symlink() or before.st_size != entry.file_size
+                            or before.st_mtime != entry.modified_time):
+                        raise OSError("掃描期間檔案已變更")
                     features = self._analyze(entry, metadata=metadata, local=local)
+                    after = entry.path.lstat()
+                    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                    ):
+                        raise OSError("掃描期間檔案已變更")
+                    if classification == "incomplete" and stored.sha256 and features.sha256 != stored.sha256:
+                        classification = "changed"
                     prepared.append(
                         PreparedScanPhoto(
                             entry.relative_path,

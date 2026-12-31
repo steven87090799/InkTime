@@ -604,6 +604,10 @@ def job_detail(job_id: str):
 @administrator_required
 def create_job():
     payload = _payload()
+    if "photo_ids" in payload:
+        ids = payload["photo_ids"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 100_000 or any(not isinstance(v, str) or not v.strip() for v in ids):
+            return {"message": "photo_ids 必須是非空文字清單"}, 400
     if payload.get("photo_ids") is not None and payload.get("limit") is not None:
         return {"message": "指定照片清單與張數上限請擇一使用"}, 400
     try:
@@ -709,6 +713,10 @@ def create_job():
 @administrator_required
 def selection_preview():
     payload = _payload()
+    if "photo_ids" in payload:
+        ids = payload["photo_ids"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 100_000 or any(not isinstance(v, str) or not v.strip() for v in ids):
+            return {"message": "photo_ids 必須是非空文字清單"}, 400
     if payload.get("photo_ids") is not None and payload.get("limit") is not None:
         return {"message": "指定照片清單與張數上限請擇一使用"}, 400
     mode = str(payload.get("selection_mode", "pending"))
@@ -738,6 +746,7 @@ def selection_preview():
     except ValueError as exc:
         return {"error_code": "VLM-001", "message": str(exc)}, 409
     preview = _repository().selection_preview(
+        photo_ids=payload.get("photo_ids"),
         analysis_fingerprint=stored_analysis_fingerprint(_plan),
         alternate_analysis_fingerprint=fingerprint(_plan),
         selection_mode=mode,

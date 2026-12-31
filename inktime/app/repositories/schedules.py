@@ -252,8 +252,9 @@ class ScheduledTaskRepository:
         next_run = self._next_run(task["cron"], now, task["weekdays"], semantics=task.get("cron_semantics", "legacy_v1")).isoformat()
         with self.database.session() as connection:
             connection.execute(
-                "UPDATE scheduled_tasks SET retry_occurrence_at=NULL,next_run=?,error_status=NULL,updated_at=? WHERE key=?",
-                (next_run, utc_now(), task["key"]),
+                "UPDATE scheduled_tasks SET retry_occurrence_at=NULL,next_run=?,error_status=NULL,updated_at=? "
+                "WHERE key=? AND enabled=1 AND next_run IS ? AND updated_at=?",
+                (next_run, utc_now(), task["key"], task["next_run"], task["updated_at"]),
             )
 
     def record_success(
@@ -330,8 +331,9 @@ class ScheduledTaskRepository:
         with self.database.session() as connection:
             connection.execute(
                 "UPDATE scheduled_tasks SET last_failure=?,error_status=?,retry_occurrence_at=COALESCE(retry_occurrence_at,next_run),"
-                "next_run=?,updated_at=? WHERE key=?",
-                (utc_now(), message[:1000], retry_at.isoformat(), utc_now(), task["key"]),
+                "next_run=?,updated_at=? WHERE key=? AND enabled=1 AND next_run IS ? AND updated_at=?",
+                (utc_now(), message[:1000], retry_at.isoformat(), utc_now(), task["key"],
+                 task["next_run"], task["updated_at"]),
             )
 
     def record_terminal(

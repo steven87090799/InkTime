@@ -47,6 +47,9 @@ def _verified_parts(path, service):
     parts = [archive, key, meta]
     if set(path.iterdir()) != {*parts, marker} or any(p.is_symlink() or not p.is_file() for p in parts):
         return None
+    local_key = service.database.path.parent / "session.key"
+    if local_key.is_symlink() or not local_key.is_file() or _sha(local_key) != info["session_key_sha256"]:
+        return None
     if _sha(key) != info["session_key_sha256"] or _sha(archive) != info["backup_archive_sha256"]:
         return None
     service.validate(archive)
@@ -54,6 +57,8 @@ def _verified_parts(path, service):
 
 
 def plan(root, database, keep, days):
+    if root != database.parent / "backups":
+        raise ValueError("備份目錄必須是此站台資料目錄下的 backups")
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         history = db.execute("SELECT backup_path,migration_status FROM migration_history").fetchall()
     blocked = any(status == "running" for _, status in history)

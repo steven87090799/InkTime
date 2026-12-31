@@ -640,7 +640,8 @@ def test_unused_audio_keeps_pa_low_without_disabling_shared_audio_rail():
     )
     assert begin.index("digitalWrite(board_.audio.paEnable, LOW)") < begin.index("Wire.begin(")
     assert "impl_->power.powerDownUnusedAudio()" not in begin
-    assert "const bool audioReady = true;" in begin
+    assert "const bool audioReady = pmicReady;" in begin
+    assert "PMIC-ALDO3-OFF" in support
     assert "if (audioReady)" in begin
     sleep = _between(
         support,

@@ -22,7 +22,10 @@ def test_missing_usage_never_becomes_zero_cost(payload):
 def test_explicit_zero_usage_and_provider_cost_remain_distinct():
     zero = OpenAICompatibleProvider._usage({"usage": {"prompt_tokens": 0, "completion_tokens": 0}})
     assert zero.tokens_reported
-    assert calculate_usage_cost({}, zero) == 0
+    assert calculate_usage_cost({}, zero) is None
+    assert calculate_usage_cost({}, zero, batch=True) is None
+    free = OpenAICompatibleProvider._usage({"usage": {"cost": 0}})
+    assert free.provider_reported_cost == 0
     reported = OpenAICompatibleProvider._usage({"usage": {"cost": 0.05}})
     assert not reported.tokens_reported
     assert reported.provider_reported_cost == 0.05

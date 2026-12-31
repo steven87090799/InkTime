@@ -186,6 +186,8 @@ class AtomicReleasePublisher:
     ) -> dict:
         if not images:
             raise ValueError("RENDER-001 至少需要一張圖片")
+        if (width, height) != (480, 800):
+            raise ValueError("RENDER-002 正式輸出必須為 480×800")
         if orientation not in {"portrait", "landscape"}:
             raise ValueError("RENDER-005 不支援的相框方向")
         profile = profile_override or get_display_profile(profile_key)
@@ -904,13 +906,23 @@ class AtomicReleasePublisher:
             raise ValueError("RENDER-010 Release Manifest 格式不合法")
         if str(manifest.get("release_id")) != release_id:
             raise ValueError("RENDER-010 Release ID 與 Manifest 不一致")
-        get_display_profile(str(manifest.get("render_profile", "")))
+        profile = get_display_profile(str(manifest.get("render_profile", "")))
+        if (manifest.get("width") != 480 or manifest.get("height") != 800
+                or manifest.get("pixel_format") != profile.pixel_format
+                or manifest.get("display_type") != profile.display_type
+                or manifest.get("schema_version") != (1 if profile.pixel_format == "2bpp" else 2)):
+            raise ValueError("RENDER-010 Release 與面板規格不符")
         files = manifest.get("files")
         if not isinstance(files, list) or not files:
             raise ValueError("RENDER-010 Release 沒有 Payload")
+        seen_names = set()
         for entry in files:
             if not isinstance(entry, dict):
                 raise ValueError("RENDER-010 Release 檔案描述不合法")
+            name = entry.get("name")
+            if not isinstance(name, str) or name.casefold() in seen_names or entry.get("size") != profile.bytes_per_image:
+                raise ValueError("RENDER-010 Release 檔名重複或 Payload 大小不符")
+            seen_names.add(name.casefold())
             name = str(entry.get("name", ""))
             path = release_dir / name
             size = entry.get("size")

@@ -419,6 +419,11 @@ class ProbePowerManager final : public PowerManager {
       type_ = PmicType::Unknown;
       return false;
     }
+    if ((ldoState & (1U << 2U)) == 0U) {
+      type_ = PmicType::Unknown;
+      lastError_ = "PMIC-ALDO3-OFF";
+      return false;
+    }
     // Rev2.0 identifies UP1 as TG28. Do not use the AXP2101-only 0x03 chip-ID
     // test: TG28 does not document that register, while 0x90/0x95 are defined.
     type_ = PmicType::TG28;
@@ -841,7 +846,7 @@ bool PhotoPainterSupport::begin() {
     // next TG28 REG95 read then fails before EPD power can be prepared. The PA
     // remains disabled on GPIO7, so this restores the previously safe rail
     // state without enabling audio output or changing ALDO4.
-    const bool audioReady = true;
+    const bool audioReady = pmicReady;
     if (audioReady) {
       const auto sensorSleep = impl_->sensor.disableMeasurements();
       if (sensorSleep != photopainter_sensor::SleepResult::CommandAccepted) {

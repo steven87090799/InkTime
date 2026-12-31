@@ -470,15 +470,7 @@ def device_queue_acks():
 @bp.get("/api/device/v1/queue/items/<item_id>/files/<path:filename>")
 def queue_item_file(item_id: str, filename: str):
     device = authenticate_device_request()
-    queue = _repo().queue(str(device["id"]))
-    item = next(
-        (
-            entry
-            for entry in (queue or {}).get("items", [])
-            if str(entry["id"]) == item_id and str(entry["status"]) not in {"CANCELLED", "EXPIRED", "FAILED"}
-        ),
-        None,
-    )
+    item = _repo().downloadable_item(str(device["id"]), item_id)
     if item is None:
         abort(403, description="QUEUE-002 Queue Item 不屬於此裝置或已失效")
     service = current_app.extensions["inktime_device_release_service"]
@@ -554,6 +546,8 @@ def list_rollouts():
 @administrator_required
 def create_rollout():
     payload = _payload()
+    if "stages" in payload and (not isinstance(payload["stages"], list) or not payload["stages"]):
+        abort(400, description="stages 必須是非空清單")
     try:
         return _repo().create_rollout(
             release_id=str(payload.get("release_id", "")).strip(),

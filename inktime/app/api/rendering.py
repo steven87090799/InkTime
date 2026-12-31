@@ -651,6 +651,9 @@ def publish_test_release():
     delivery = str(request.form.get("delivery", "next_wake"))
     if delivery not in {"immediate", "next_wake"}:
         abort(400, description="DEVICE-006 測試傳送時機不合法")
+    for flag in ("one_time", "restore_formal"):
+        if request.form.get(flag, "true").lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            abort(400, description=f"DEVICE-006 {flag} 必須是布林值")
     one_time = str(request.form.get("one_time", "true")).lower() in {"1", "true", "yes", "on"}
     restore_formal = str(request.form.get("restore_formal", "true")).lower() in {
         "1",
@@ -880,6 +883,14 @@ def background_render_result(token: str, name: str):
 def publish_release():
     payload = _payload()
     repository = current_app.extensions["inktime_job_repository"]
+    for key in ("profile_keys", "device_ids", "photo_ids"):
+        if key not in payload:
+            continue
+        values = payload[key]
+        if not isinstance(values, list) or not values or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            abort(400, description=f"RENDER-003 {key} 必須是非空文字清單")
     profile_keys = [str(value) for value in payload.get("profile_keys", [])]
     if profile_keys and any(value not in DISPLAY_PROFILES for value in profile_keys):
         abort(400, description="RENDER-003 包含不支援的顯示 Profile")
@@ -930,9 +941,7 @@ def publish_release():
         )
     except ValueError as exc:
         abort(409, description=str(exc))
-    current = repository.get(job_id)
-    if current is not None and str(current["status"]) == "pending":
-        current_app.extensions["inktime_job_service"].start(job_id)
+    current_app.extensions["inktime_job_service"].start_if_pending(job_id)
     return {"id": job_id, "detail_url": f"/jobs/{job_id}"}, 202
 
 

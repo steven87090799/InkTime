@@ -324,9 +324,21 @@
       // this result on screen if the image or its parameters have since changed.
       const body=await waitForJob(created,{signal:controller.signal});
       if (!current()) return;
+      const keys=['original','legacy','new'];
+      await Promise.all(keys.map(async key=>{
+        const image=document.getElementById(`${key}-image`);
+        if(typeof body[key]!=='string'||!body[key]) throw Error('預覽缺少圖片');
+        image.src=body[key];
+        await image.decode();
+        if(!image.naturalWidth) throw Error('預覽圖片未能載入');
+      }));
+      if(!current()) return;
+      for(const key of keys) {
+        document.getElementById(`${key}-image`).hidden=false;
+        document.getElementById(`${key}-empty`).hidden=true;
+      }
       lastResult=body;
       lastResultRevision=revision;
-      for(const key of ['original','legacy','new']) { const image=document.getElementById(`${key}-image`); image.src=body[key]; image.hidden=false; document.getElementById(`${key}-empty`).hidden=true; }
       document.getElementById('simulator-meta').hidden=false; document.getElementById('meta-source').textContent=`${currentSource.kind==='generated_default_sample'?'內建預設樣本':'使用者上傳'}／${body.source_size}`; document.getElementById('meta-bytes').textContent=`${body.payload_bytes.toLocaleString()} bytes`; document.getElementById('meta-time').textContent=`${body.render_ms} / ${body.legacy_render_ms} ms`; document.getElementById('meta-renderer').textContent=`${body.preset}／${body.dither}`;
       downloadResult.href=body.new;
       downloadResult.hidden=false;

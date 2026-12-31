@@ -745,11 +745,15 @@ def stock_photopainter_display(device_id: str):
             "host": host,
             "rotate180": int(device["rotation"] or 0) == 180,
         }
-        result = (
-            service.display_stock_test_release(**display_arguments)
-            if transport == "stock_direct"
-            else service.display_release(**display_arguments)
-        )
+        if transport == "stock_direct":
+            database = current_app.extensions["inktime_database"]
+            lock = database.try_acquire_operation_lock("stock-test-upload")
+            if lock is None:
+                abort(409, description="DEVICE-009 測試傳送進行中，請先確認結果")
+            with lock:
+                result = service.display_stock_test_release(**display_arguments)
+        else:
+            result = service.display_release(**display_arguments)
     except PermissionError as exc:
         _repository().record_stock_upload_event(
             device_id,

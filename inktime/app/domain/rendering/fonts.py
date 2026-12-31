@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 import shutil
@@ -94,6 +95,12 @@ class FontManager:
 
     @staticmethod
     def digest(path: Path) -> str:
+        info = path.stat()
+        return FontManager._cached_digest(path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _cached_digest(path: Path, device, inode, size, mtime, ctime) -> str:
         import hashlib
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()

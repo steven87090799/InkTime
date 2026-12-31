@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +122,6 @@ def _blur_variance(image: Image.Image) -> float:
 
 
 def _gps_coordinate(values, reference, *, latitude: bool) -> float | None:
-    import math
 
     try:
         if isinstance(reference, bytes):
@@ -212,11 +212,24 @@ class PhotoPreprocessor:
             if captured:
                 parsed_captured = parse_photo_datetime(str(captured))
                 if parsed_captured is not None:
+                    suffix = "Original" if exif_named.get("DateTimeOriginal") else ""
+                    fraction = str(exif_named.get("SubsecTime" + suffix)
+                                   or exif_named.get("SubSecTime" + suffix) or "").strip()
+                    if re.fullmatch(r"[0-9]+", fraction):
+                        parsed_captured = parsed_captured.replace(microsecond=int(fraction[:6].ljust(6, "0")))
                     captured_at = parsed_captured.isoformat()
+                    offset = str(exif_named.get("OffsetTime" + suffix) or "").strip()
+                    if parsed_captured.tzinfo is None and re.fullmatch(r"[+-](?:0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00", offset):
+                        captured_at += offset
                 _captured_date, _month_day, capture_date_status = materialized_capture_fields(
                     str(captured), warn=False
                 )
-            orientation = int(opened.info.get("original_orientation") or exif.get(274, 1) or 1)
+            try:
+                orientation = int(opened.info.get("original_orientation") or exif.get(274, 1) or 1)
+            except (ValueError, TypeError, OverflowError):
+                orientation = 1
+            if orientation not in range(1, 9):
+                orientation = 1
             camera_make = str(exif_named.get("Make", "")).strip() or None
             camera_model = str(exif_named.get("Model", "")).strip() or None
             lens_model = str(exif_named.get("LensModel", "")).strip() or None

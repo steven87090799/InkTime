@@ -16,7 +16,7 @@ docker compose --env-file .env -f docker-compose.nas.yml up -d --no-build
 docker compose --env-file .env -f docker-compose.nas.yml ps
 ```
 
-- [ ] **先掃描，再複核**：維持 `analysis.execution_mode=local_only`，在「維護」掃描容器內 `/photos`，在照片庫確認照片數、年／月分布、方向、拍攝時間、重複檔與掃描失敗。先解決權限／解碼錯誤，不能把 `completed_with_warnings` 當成全庫完整驗收。拍攝日期取照片資訊，資料夾名稱本身不保證是拍攝年月。
+- [ ] **先掃描，再複核**：新安裝預設為 `seasonal_ai`。若希望先掃描而不送出模型請求，請在設定選擇 `analysis.execution_mode=local_only`，在「維護」掃描容器內 `/photos`，在照片庫確認照片數、年／月分布、方向、拍攝時間、重複檔與掃描失敗。先解決權限／解碼錯誤，不能把 `completed_with_warnings` 當成全庫完整驗收。拍攝日期取照片資訊，資料夾名稱本身不保證是拍攝年月。
 - [ ] **送出前排除**：保留 `analysis.prefilter_enabled`、`analysis.prefilter_screenshots`、`analysis.prefilter_low_quality`，先複核截圖、低品質與人工排除清單。所有已排除／禁止上傳的照片都不能以強制分析繞過；要送出必須先明確恢復。自動判斷有誤判與漏判的可能，無法宣稱任意照片百分之百分類正確。
 - [ ] **需要模型時才設定**：在「模型與 API」啟用支援 Vision 的 Provider，填妥 Base URL、模型 ID、Key、價格。在「設定」使用 `analysis.execution_mode=automatic_ai`、`analysis.ai_mode=full_library`、`analysis.strategy=single`，讓每張合格照片建立描述；純本機模式不需要 Key。設定每日／每月張數與預算停用上限，先用少量非敏感照片核對實際費用及保存結果。連線或圖片測試也可能計費。
 - [ ] **先建立可還原備份**：建立一次應用程式資料庫備份，另將完整 `/data` 與原始照片安排獨立的異機備份。保留 `/data/session.key`、資料庫、分析輸入輸出檔與部署 `.env`；Key 與備份請限制讀取權限。網頁 ZIP 主要保存資料庫，不等於整個 `/data` 備份，也不包含原始照片。複製 live SQLite 主檔時不可漏掉 WAL；請使用應用程式的一致性備份，或停止三個服務後再完整備份資料目錄。

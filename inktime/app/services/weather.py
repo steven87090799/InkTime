@@ -117,7 +117,7 @@ class WeatherService:
         )
         with self._lock:
             entry = self._cache.get(location)
-            if entry is None or entry.value is None:
+            if entry is None or entry.value is None or entry.stale_until <= datetime.now(timezone.utc):
                 return {"location": list(location), "snapshot": None}
             canonical = json.dumps(entry.value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             return {
@@ -229,6 +229,8 @@ class WeatherService:
                 "temperature_c", "humidity_percent", "apparent_temperature_c", "minimum_c", "maximum_c"
             )):
                 raise ValueError("weather response has non-finite observations")
+            if not 0 <= candidate["humidity_percent"] <= 100:
+                raise ValueError("weather humidity outside 0–100%")
             result = candidate
         except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError) as exc:
             failure = exc

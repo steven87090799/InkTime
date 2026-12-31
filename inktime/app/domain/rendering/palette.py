@@ -552,7 +552,7 @@ def _quantize_diffusion(
     current = [0.0] * row_size
     following = [0.0] * row_size
     second = [0.0] * row_size
-    mask = cast(Any, protected_mask.convert("1").load()) if protected_mask is not None else None
+    mask = cast(Any, protected_mask.convert("1", dither=Image.Dither.NONE).load()) if protected_mask is not None else None
     monochrome = [index for index, color in enumerate(profile.colors) if color.name in {"black", "white"}]
 
     def protected(x: int, y: int) -> bool:
@@ -626,6 +626,8 @@ def encode_image(
         raise ValueError("RENDER-004 抖動強度必須介於 0 到 2")
     if dither == "natural_d" and image.width * image.height > 480 * 800:
         raise ValueError("RENDER-004 D 色彩模式僅接受不超過 480×800 像素的已排版圖片")
+    if image.width * image.height > 480 * 800:
+        raise ValueError("RENDER-004 輸入超過面板像素上限")
     rgb = image.convert("RGB")
     preview_palette = profile.colors
     if dither == "natural_d":

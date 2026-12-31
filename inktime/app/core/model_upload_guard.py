@@ -1,4 +1,5 @@
 """Recheck mutable upload consent immediately before handing a request to transport."""
+import json
 from pathlib import Path
 from inktime.app.db import Database
 from inktime.app.domain.photos.quality_policy import is_confirmed_screenshot
@@ -32,6 +33,13 @@ def assert_upload_allowed(database_path, photo_id, job_id=None, operation_id=Non
             or (expected_content_sha256 is not None and photo["sha256"] != expected_content_sha256)
         ):
             raise UploadNotAllowedError("照片目前已排除、禁止上傳或已移除；請先檢查並明確恢復，請求未送出")
+        mode_row = connection.execute(
+            "SELECT value_json FROM settings WHERE key='analysis.execution_mode'"
+        ).fetchone()
+        if mode_row is not None and json.loads(mode_row[0]) not in {
+            "automatic_ai", "seasonal_ai", "local_with_manual_ai"
+        }:
+            raise UploadPausedError("目前模式已停止模型上傳")
         if job_id:
             job = connection.execute("SELECT status,json_extract(settings_json,'$.complementary_lane') AS lane,"
                                      "json_extract(settings_json,'$.openai_account_pause') AS account_pause "

@@ -302,6 +302,8 @@ def _validate_manifest_expected(expected: Any) -> dict[str, Any]:
     for field, maximum in (("memory_score", 100), ("visual_score", 100), ("special_level", 4)):
         if type(expected.get(field)) not in (int, float) or not 0 <= expected[field] <= maximum:
             raise BenchmarkError(f"golden manifest expected.{field} 不合法")
+    if not float(expected["special_level"]).is_integer():
+        raise BenchmarkError("golden manifest expected.special_level 必須是整數")
     if not isinstance(expected.get("should_keep"), bool):
         raise BenchmarkError("golden manifest expected.should_keep 必須是 Boolean")
     types = expected.get("types")
@@ -652,7 +654,8 @@ class ModelBenchmarkService:
             and usage.cache_write_tokens <= 0
             and usage.reasoning_tokens <= 0
         )
-        estimated = None if usage_missing else provider.estimate_cost(model, usage)
+        billed_model = getattr(response, "served_model", None) or model
+        estimated = None if usage_missing else provider.estimate_cost(billed_model, usage)
         if estimated is not None:
             cost = max(0.0, float(estimated))
             metrics["estimated_cost"] = float(metrics["estimated_cost"] or 0) + cost

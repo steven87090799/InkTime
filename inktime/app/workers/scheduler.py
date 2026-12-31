@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import signal
 import threading
 import time
@@ -717,6 +718,15 @@ class SchedulerRunner:
         request_key: str | None = None,
     ) -> dict | None:
         is_scheduled = trigger_source == "scheduler"
+        if is_scheduled and not force:
+            latest = self.app.extensions["inktime_schedule_repository"].get(task["key"])
+            if not latest or not latest["enabled"] or not latest["next_run"] or (
+                latest["next_run"] != task.get("next_run")
+                or latest["updated_at"] != task.get("updated_at")
+                or datetime.fromisoformat(latest["next_run"]) > now
+            ):
+                return None
+            task = latest
         config = dict(task["config"])
         if not force and not self._within_window(task, now):
             self.app.extensions["inktime_schedule_repository"].record_failure(
@@ -752,6 +762,10 @@ class SchedulerRunner:
             root_path = str(
                 config.get("root_path") or self.app.extensions["inktime_runtime_config"].photo_dir
             )
+            root = Path(root_path).resolve()
+            if not root.is_relative_to(Path(self.app.extensions["inktime_runtime_config"].photo_dir).resolve()):
+                raise ValueError("SCAN-003 掃描路徑必須位於照片掛載目錄內")
+            root_path = str(root)
             mode = str(config.get("mode", "incremental"))
             job_id = repository.create_maintenance(
                 kind="scan",

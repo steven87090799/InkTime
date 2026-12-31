@@ -85,9 +85,9 @@ document.querySelectorAll('.schedule-task').forEach(panel=>{
   preview.onclick=async()=>{
     const requested=++revision;
     let device='';
-    window.inktimeSetStatus(status,'正在選擇預覽裝置…');
+    window.inktimeSetStatus(status,'正在依已儲存的排程選擇預覽裝置…');
     try{
-      const config=window.inktimeFormJson(form,{config:'json'}).config;
+      const config=JSON.parse(form.elements.namedItem('config').defaultValue);
       const ids=Array.isArray(config?.device_ids)?[...new Set(config.device_ids.map(id=>String(id).trim()).filter(Boolean))]:[];
       if(!ids.length)throw Error('排程設定沒有指定裝置，無法預覽。');
       const id=await choosePreviewDevice(ids);

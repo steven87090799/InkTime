@@ -60,8 +60,15 @@ class ReleaseCoordinator:
             profile = intent["profile"]
             get_display_profile(profile)
             snapshot = intent["pointers"]
-            if (intent["version"] != 1 or not isinstance(snapshot, dict)
-                    or set(snapshot) != {"latest", f"latest.{profile}"}
+            profiles = intent.get("profiles", [profile])
+            if not isinstance(profiles, list) or profile not in profiles:
+                raise ValueError("invalid publication profiles")
+            for key in profiles:
+                if not isinstance(key, str):
+                    raise ValueError("invalid publication profile")
+                get_display_profile(key)
+            if (intent["version"] not in (1, 2) or not isinstance(snapshot, dict)
+                    or set(snapshot) != {"latest", *(f"latest.{key}" for key in profiles)}
                     or not isinstance(intent["published_at"], str)
                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", intent["release_id"])):
                 raise ValueError("invalid rollback intent")
@@ -75,6 +82,10 @@ class ReleaseCoordinator:
             row = connection.execute("SELECT status,published_at FROM releases WHERE id=?",
                                      (intent["release_id"],)).fetchone()
         if row and row["status"] == "published" and row["published_at"] == intent["published_at"]:
+            if intent["version"] == 2:
+                # All pointers were activated before the atomic DB commit.
+                self._clear_rollback_intent()
+                return True
             manifest = self.publisher.validate(intent["release_id"])
             if manifest.get("release_kind", "formal") != "formal" or manifest["render_profile"] != profile:
                 raise ValueError("RENDER-010 回復目標不符，保留待人工核對")
@@ -130,7 +141,7 @@ class ReleaseCoordinator:
                         "UPDATE releases SET status='superseded' WHERE render_profile=? "
                         "AND status='published' AND id<>?", (profile, release_id),
                     )
-                    connection.execute("UPDATE releases SET status='published',published_at=? WHERE id=?",
+                    connection.execute("UPDATE releases SET status='published',published_at=?,reconciliation_status='ok' WHERE id=?",
                                        (now, release_id))
                     self.publisher.activate_manifests([manifest])
                 committed = True
@@ -217,14 +228,23 @@ class ReleaseCoordinator:
                 if activate_pointers
                 else None
             )
+            publish_global = activate_pointers and not device_assignments
+            if publish_global:
+                self._write_rollback_intent({
+                    "version": 2, "release_id": verified[0]["release_id"], "published_at": now,
+                    "profile": verified[0]["render_profile"], "profiles": [m["render_profile"] for m in verified],
+                    "pointers": snapshot,
+                })
             try:
-                if activate_pointers and not device_assignments:
+                if publish_global:
                     self.publisher.activate_manifests(verified)
                 with self.database.transaction() as connection:
                     for manifest in verified:
                         connection.execute(
-                            "UPDATE releases SET status='published',published_at=?,failure_reason=NULL WHERE id=?",
-                            (now, manifest["release_id"]),
+                            "UPDATE releases SET status='published',published_at=?,failure_reason=NULL,"
+                            "reconciliation_status=? WHERE id=?",
+                            (now, "ok" if activate_pointers and not device_assignments else "skipped",
+                             manifest["release_id"]),
                         )
                     if device_assignments:
                         connection.executemany(
@@ -286,14 +306,17 @@ class ReleaseCoordinator:
                     retryable=False,
                     details={"release_count": len(verified)},
                 )
-                if activate_pointers and snapshot is not None:
+                if publish_global and snapshot is not None:
                     self.publisher.restore_pointers(snapshot)
+                    self._clear_rollback_intent()
                 with self.database.transaction() as connection:
                     connection.executemany(
                         "UPDATE releases SET status='staged_failed',failure_reason=? WHERE id=?",
                         [(str(exc)[:500], item["release_id"]) for item in verified],
                     )
                 raise
+            if publish_global:
+                self._clear_rollback_intent()
         log_event(
             LOGGER,
             logging.INFO,
@@ -312,13 +335,14 @@ class ReleaseCoordinator:
         identifiers = list(dict.fromkeys(str(value) for value in release_ids if str(value)))
         if not identifiers:
             return
-        with self.database.transaction() as connection:
-            connection.executemany(
-                "UPDATE releases SET status='staged_failed',failure_reason=?,reconciliation_status='aborted' WHERE id=? AND status IN ('staged','published')",
-                [(str(reason)[:500], release_id) for release_id in identifiers],
-            )
-        for release_id in identifiers:
-            self.publisher.mark_orphan(release_id, "offline_prepare_aborted")
+        with release_metadata_guard(self.publisher.root):
+            with self.database.transaction() as connection:
+                aborted = [identifier for identifier in identifiers if connection.execute(
+                    "UPDATE releases SET status='staged_failed',failure_reason=?,reconciliation_status='aborted' "
+                    "WHERE id=? AND status='staged'", (str(reason)[:500], identifier),
+                ).rowcount]
+            for release_id in aborted:
+                self.publisher.mark_orphan(release_id, "offline_prepare_aborted")
 
     def reconcile(self) -> dict[str, int]:
         started = time.monotonic()
@@ -359,7 +383,7 @@ class ReleaseCoordinator:
                 diagnostics["payload_missing"] += 1
                 missing.append(release_id)
             else:
-                if str(row["status"]) == "published":
+                if str(row["status"]) == "published" and row["reconciliation_status"] != "skipped":
                     valid.setdefault(str(row["render_profile"]), []).append(
                         (str(row["created_at"]), release_id)
                     )
@@ -375,7 +399,7 @@ class ReleaseCoordinator:
             else:
                 with self.database.transaction() as connection:
                     connection.executemany(
-                        "UPDATE releases SET reconciliation_status='payload_missing' WHERE id=?",
+                        "UPDATE releases SET reconciliation_status='payload_missing' WHERE id=? AND reconciliation_status!='skipped'",
                         [(release_id,) for release_id in missing],
                     )
                 self._repair_reconciled_pointers(known, valid, diagnostics)
@@ -397,7 +421,7 @@ class ReleaseCoordinator:
         """Apply verified snapshot decisions while the metadata guard is held."""
         for manifest in self.publisher.list():
             release_id = str(manifest.get("release_id", ""))
-            if release_id and release_id not in known:
+            if release_id and release_id not in known and manifest.get("release_kind") != "device_test":
                 diagnostics["orphan"] += 1
                 self.publisher.mark_orphan(release_id, "filesystem_release_without_database_row")
         expected_pointers = {"latest", *(f"latest.{profile}" for profile in valid)}

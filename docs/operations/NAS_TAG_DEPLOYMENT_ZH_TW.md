@@ -58,7 +58,7 @@ docker login ghcr.io -u YOUR_GITHUB_USERNAME
 
 ## 3. NAS 首次設定（只做一次）
 
-UGREEN Compose 專案的一鍵方式需要準備 Compose 設定與它使用的 `.env`。`scripts/update_nas.sh` 另外需要 Docker Engine 24+、Compose v2、`realpath`、`flock` 及主機 Python 3（3.8 以上）。更新器會在建立鎖及復原目錄前，以 Linux 掛載資訊確認資料目錄與原始圖庫彼此獨立。首次取得本專案只需一次。
+UGREEN Compose 專案的一鍵方式需要準備 Compose 設定與它使用的 `.env`。`scripts/update_nas.sh` 另外需要 Docker Engine 24+、Compose v2、`realpath`、`flock` 及主機 Python 3.11 以上。請使用該版本完整原始碼，更新器會匯入 `inktime.app.core.preflight`。更新器會在建立鎖及復原目錄前，以 Linux 掛載資訊確認資料目錄與原始圖庫彼此獨立。首次取得本專案只需一次。
 
 ```bash
 git clone https://github.com/steven87090799/InkTime.git
@@ -180,7 +180,7 @@ sudo ./scripts/update_nas.sh v1.2.2
 | `NAS-UPDATE-004` | `.env.nas` 仍有 `/CHANGE_ME` 或範例網域，替換後再執行。 |
 | `NAS-UPDATE-PATH-*` | 路徑不存在、不是 canonical、使用 symlink、不可讀／寫，或 data/photos 相同或巢狀；修正 host 目錄，不要建立替身空目錄。 |
 | `NAS-UPDATE-MARKER-*` | 首次未用 `--initialize`、marker 損壞或路徑改變；先人工確認 root，只有真實搬移才使用 `--accept-path-change`。 |
-| `NAS-UPDATE-CONTRACT-001`／`NAS-UPDATE-MARKER-006` | 映像、本機部署檔或既有 marker 契約不同；同步同一 Release 的四份部署檔，人工核對後以 `--accept-path-change` 接受契約更新，或改用相容 Tag。 |
+| `NAS-UPDATE-CONTRACT-001`／`NAS-UPDATE-MARKER-006` | 映像、本機部署檔或既有 marker 契約不同；同步同一 Release 的完整原始碼與部署檔，人工核對後以 `--accept-path-change` 接受契約更新，或改用相容 Tag。 |
 | `NAS-UPDATE-IDENTITY-001` | Compose resolved data、photos、Tag 或 image identity 與 updater 已驗證值不同；檢查同版 `.env.nas`／Compose／updater，勿繞過更新器。 |
 | `NAS-UPDATE-RECOVERY-*`／`NAS-RECOVERY-*` | 唯讀 SQLite snapshot、source／destination mount、Session Key 或 metadata 驗證失敗；既有容器尚未被替換，修正安全前置條件後再更新，不可改用 RW fallback。 |
 | `NAS-UPDATE-LOCK-002` | 另一個更新程序持有相同 data root 的 lock；等待該程序結束，不要刪 lock file。 |

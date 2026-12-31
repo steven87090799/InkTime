@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -3047,6 +3048,7 @@ def backup_database(database: Database, backup_dir: Path) -> Path | None:
         event="migration_backup_started",
         phase="backup",
     )
+    os.close(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     source = sqlite3.connect(database.path)
     target = sqlite3.connect(destination)
     try:
@@ -3056,6 +3058,13 @@ def backup_database(database: Database, backup_dir: Path) -> Path | None:
     finally:
         target.close()
         source.close()
+    with destination.open("rb") as stream:
+        os.fsync(stream.fileno())
+    directory_fd = os.open(backup_dir, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
     log_event(
         LOGGER,
         logging.INFO,
@@ -3767,6 +3776,14 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
         legacy_seasonal = _draft_seasonal_migration(database)
         if legacy_seasonal:
             applied_versions = (applied_versions - {72}) | {74}
+        # Reject gaps and renamed migrations before applying any DDL. The two
+        # recognized draft layouts have their own explicit remapping below.
+        if applied_versions and not (legacy_natural_d or legacy_seasonal):
+            with database.session() as connection:
+                stored = dict(connection.execute("SELECT version,name FROM schema_migrations"))
+            expected = {m.version: m.name for m in MIGRATIONS if m.version <= max(applied_versions)}
+            if stored != expected:
+                raise MigrationError("MIGRATION-004 遷移歷史缺漏或名稱不符")
         has_pending_migrations = any(migration.version not in applied_versions for migration in MIGRATIONS)
         if not has_pending_migrations:
             log_event(

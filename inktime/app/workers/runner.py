@@ -102,6 +102,9 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         result["render_duration_ms"] = int((time.perf_counter() - started) * 1000)
         return result
     if job["kind"] == "scan":
+        source_root = Path(settings["root_path"]).resolve()
+        if not source_root.is_relative_to(Path(app.extensions["inktime_runtime_config"].photo_dir).resolve()):
+            raise ValueError("SCAN-003 掃描路徑必須位於照片掛載目錄內")
         scanner = PhotoScanner(
             app.extensions["inktime_photo_repository"],
             PhotoPreprocessor(),
@@ -110,7 +113,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         )
         scan_result = scanner.scan(
             settings.get("library_name", "主要照片庫"),
-            Path(settings["root_path"]),
+            source_root,
             mode=str(settings.get("mode", "incremental")),
             trigger_source=str(settings.get("trigger_source", "api")),
             build_thumbnails=bool(settings.get("build_thumbnails", True)),
@@ -257,6 +260,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         cache = app.extensions["inktime_thumbnail_cache"]
         inventory = cache.inventory()
         return cache.cleanup(
+            clean_orphans=settings.get("clean_orphans", True),
             retained_lookup=app.extensions["inktime_photo_repository"].active_hashes_for,
             max_bytes=int(settings.get("max_bytes", 5 * 1024 * 1024 * 1024)),
             retention_days=int(settings.get("retention_days", 30)),
@@ -720,6 +724,12 @@ class WorkerRunner:
                 if only_job_id is None:
                     self.current.max_items_per_run = max(16, self.current.concurrency * 2)
                 self.current.run_job(job["id"])
+            except Exception as exc:
+                if only_job_id is not None:
+                    raise
+                log_event(LOGGER, logging.ERROR, "工作執行異常，繼續處理其他工作",
+                          event="worker_job_failed", job_id=job["id"], failure_class=type(exc).__name__)
+                continue
             finally:
                 close_provider = getattr(provider, "close", None)
                 if callable(close_provider):

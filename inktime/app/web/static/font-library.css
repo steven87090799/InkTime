@@ -4,7 +4,7 @@
 
 .font-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
   gap: 16px;
   margin-top: 22px;
 }
@@ -41,7 +41,7 @@
 
 .font-preview-error { margin-top: 15px; padding: 18px; border-radius: 10px; background: var(--danger-bg); color: var(--danger); }
 .font-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: 12px; }
-.font-meta span { overflow-wrap: anywhere; }
+.font-meta span, .font-meta small, .font-meta code { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .font-card button { align-self: flex-start; margin-top: 16px; }
 .font-card button:disabled { cursor: default; opacity: .72; }
 
@@ -57,6 +57,6 @@
 @media (max-width: 720px) {
   .font-panel-head { display: block; }
   .font-panel-head .status { display: inline-block; margin-top: 12px; }
-  .font-grid { grid-template-columns: 1fr; }
+  .font-grid { grid-template-columns: minmax(0, 1fr); }
   .font-upload button { width: 100%; }
 }

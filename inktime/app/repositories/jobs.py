@@ -57,6 +57,7 @@ class JobRepository:
     def selection_preview(
         self, *, analysis_fingerprint: str | None, selection_mode: str = "pending", limit: int | None = None,
         alternate_analysis_fingerprint: str | None = None, created_before=None, library_root=None,
+        photo_ids: list[str] | None = None,
     ) -> dict:
         """Bounded SQLite-only pending selector; it never touches image files."""
         fingerprint = str(analysis_fingerprint or "")
@@ -69,10 +70,16 @@ class JobRepository:
             predicate = f"NOT {current} AND EXISTS (SELECT 1 FROM photo_analysis a WHERE a.photo_id=p.id)"
         else:
             predicate = f"NOT {current}"
+        selection = ""
+        selected_params = []
+        if photo_ids is not None:
+            selection = "AND p.id IN (SELECT value FROM json_each(?))"
+            selected_params.append(json.dumps(photo_ids))
+            predicate = "1=1"
         with self.database.session() as connection:
             # Bind the repeated fingerprint predicates in their SQL order.
             params = [fingerprint, alternate]
-            if selection_mode != "force_all":
+            if photo_ids is None and selection_mode != "force_all":
                 params.extend((fingerprint, alternate))
             row = connection.execute(
                 f"""
@@ -93,9 +100,10 @@ class JobRepository:
                 FROM photos p WHERE p.lifecycle_status='active'
                 AND (? IS NULL OR julianday(p.created_at)<=julianday(?))
                 AND (? IS NULL OR p.library_id IN (SELECT id FROM libraries WHERE root_path=?))
+                {selection}
                 """,
                 [*params, fingerprint, alternate, fingerprint, fingerprint, alternate,
-                 created_before, created_before, library_root, library_root],
+                 created_before, created_before, library_root, library_root, *selected_params],
             ).fetchone()
             missing = int(
                 connection.execute("SELECT COUNT(*) FROM photos WHERE lifecycle_status='missing'").fetchone()[
@@ -115,7 +123,7 @@ class JobRepository:
             **dict(row),
             "missing": missing,
             "pending_total": int(row["pending_total"] or 0),
-            "limited_to": limited_to,
+            "limited_to": len(set(photo_ids)) if photo_ids is not None else limited_to,
             "failed": int(row["failed"] or 0),
             "stale": int(row["stale"] or 0),
             "last_successful_scan_at": str(scan["completed_at"]) if scan else None,
@@ -587,7 +595,7 @@ class JobRepository:
                 """
                 SELECT id,status FROM jobs
                 WHERE dedupe_key=?
-                  AND status IN ('pending','preparing','running','pausing','retrying')
+                  AND status IN ('pending','preparing','running','pausing','retrying','paused','budget_exceeded')
                 ORDER BY created_at DESC,id DESC
                 LIMIT 1
                 """,
@@ -707,7 +715,7 @@ class JobRepository:
                         else (
                         "status NOT IN ('failed','cancelled')"
                         if kind == "backup" and dedupe_key != "manual-backup"
-                        else "status IN ('pending','preparing','running','pausing','retrying')"
+                        else "status IN ('pending','preparing','running','pausing','retrying','paused','budget_exceeded')"
                         )
                     )
                     existing = connection.execute(
@@ -725,6 +733,15 @@ class JobRepository:
                             )
                         connection.execute("COMMIT")
                         return str(existing["id"])
+                if settings.get("scheduled_task") and settings.get("scheduled_occurrence_at"):
+                    previous = connection.execute(
+                        "SELECT id FROM jobs WHERE dedupe_key=? AND status NOT IN ('failed','cancelled') "
+                        "AND json_extract(settings_json,'$.scheduled_occurrence_at')=? LIMIT 1",
+                        (dedupe_key, settings["scheduled_occurrence_at"]),
+                    ).fetchone()
+                    if previous:
+                        connection.execute("COMMIT")
+                        return str(previous["id"])
                 if transaction_guard is not None and not transaction_guard(connection):
                     connection.execute("COMMIT")
                     return None
@@ -1099,13 +1116,16 @@ class JobRepository:
     def transition(self, job_id: str, from_statuses: set[str], to_status: str, event: str) -> bool:
         now = utc_now()
         placeholders = ",".join("?" for _ in from_statuses)
-        with self.database.session() as connection:
+        with self.database.transaction() as connection:
             cursor = connection.execute(
                 f"UPDATE jobs SET status=?, heartbeat_at=? WHERE id=? AND status IN ({placeholders})",  # noqa: S608 -- only placeholder count is dynamic
                 (to_status, now, job_id, *sorted(from_statuses)),
             )
-        if cursor.rowcount:
-            self.add_event(job_id, event, f"工作狀態已變更為 {to_status}")
+            if cursor.rowcount:
+                connection.execute(
+                    "INSERT INTO job_events(job_id,event,message,details_json,created_at) VALUES (?,?,?,'{}',?)",
+                    (job_id, event, f"工作狀態已變更為 {to_status}", now),
+                )
         return bool(cursor.rowcount)
 
     def request_pause(self, job_id: str) -> bool:
@@ -1182,12 +1202,14 @@ class JobRepository:
                         "UPDATE job_items SET status='cancelled', completed_at=? WHERE job_id=? AND status IN ('pending','retrying')",
                         (now, job_id),
                     )
+                    connection.execute(
+                        "INSERT INTO job_events(job_id,event,message,details_json,created_at) VALUES (?,?,?,'{}',?)",
+                        (job_id, "cancelled", "工作已取消，不會再送出新請求", now),
+                    )
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
                 raise
-        if cursor.rowcount:
-            self.add_event(job_id, "cancelled", "工作已取消，不會再送出新請求")
         return bool(cursor.rowcount)
 
     def claim(self, job_id: str, worker_id: str, limit: int, lease_seconds: int = 300):
@@ -1596,7 +1618,7 @@ class JobRepository:
                                json_extract(j.settings_json,'$.seasonal_analysis') END AS seasonal_analysis
                     FROM job_items i JOIN jobs j ON j.id=i.job_id
                     WHERE i.status='running' AND (i.lease_until IS NULL OR i.lease_until<?)
-                    ORDER BY i.job_id,i.id
+                    ORDER BY i.job_id,i.id LIMIT 500
                     """,
                     (now,),
                 ).fetchall()

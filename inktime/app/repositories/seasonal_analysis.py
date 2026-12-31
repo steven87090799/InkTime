@@ -260,7 +260,10 @@ class SeasonalAnalysisRepository:
                 if current is None or current["sha256"] != row["sha256"]:
                     raise AnalysisReservationConflict("照片內容已變更，請重新取得同期範圍")
                 prior = connection.execute(
-                    "SELECT * FROM seasonal_analysis_tasks WHERE content_sha256=? ORDER BY id DESC LIMIT 1", (row["sha256"],)
+                    "SELECT * FROM seasonal_analysis_tasks WHERE content_sha256=? "
+                    "AND (? OR NOT (status='failed' AND COALESCE(error_code,'')='DAILY-DEFERRED')) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (row["sha256"], retry_task is not None or confirmation is not None),
                 ).fetchone()
                 if prior is not None and (prior["status"] in {"queued", "running"} or
                     (retry_task is None and confirmation is None) or

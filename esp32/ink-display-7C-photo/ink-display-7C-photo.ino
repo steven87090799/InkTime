@@ -565,6 +565,7 @@ bool offlineDeliveryModeMismatchDetected = false;
 bool offlineScheduleTransientFailure = false;
 #if !INKTIME_PHOTOPAINTER_ENABLED
 static bool displayPairingCode(const Config &cfg, const String &pairingCode);
+static bool displayPortalCredentials(const Config &cfg, const String &ssid, const String &password);
 #endif
 #if INKTIME_PHOTOPAINTER_ENABLED
 bool offlineScheduleTxnBlocked = false;
@@ -643,7 +644,7 @@ static String randomApPassword() {
   return candidate;
 }
 
-static void clearConfigNVS() {
+static bool clearConfigNVS() {
 #if DEBUG_LOG
   DBG_PRINTLN("[NVS] clearConfigNVS()");
 #endif
@@ -684,6 +685,7 @@ static void clearConfigNVS() {
     lastDeviceErrorCode = "PAIRING-NVS-006";
     lastDeviceErrorMessage = storeError.length() > 0U ? storeError : "NVS clear/readback 失敗";
   }
+  return storeCleared && legacyCleared;
 }
 
 static bool isFactoryResetRequestedAtBoot() {
@@ -2942,6 +2944,10 @@ void startConfigPortal() {
     } else {
       INK_LOG_ERROR("pairing_display_failed", photoPainter.lastError());
     }
+  }
+#else
+  if (apOk && !displayPortalCredentials(g_cfg, apSsid, apPassword)) {
+    INK_LOG_ERROR("pairing_display_failed", "EPD unavailable");
   }
 #endif
 
@@ -6498,7 +6504,16 @@ static bool deliverTestResult(Config &cfg) {
   prefs.end();
   if (!pending) return true;
   JsonDocument saved;
-  if (deserializeJson(saved, body) || saved.overflowed()) return false;
+  const DeserializationError decodeError = deserializeJson(saved, body);
+  if (decodeError == DeserializationError::NoMemory || saved.overflowed()) return false;
+  if (decodeError || !saved["test_display_result"]["assigned_at"].is<const char*>()
+      || !saved["test_display_result"]["release_id"].is<const char*>()) {
+    // Keep the original bytes intact. An invalid receipt cannot be posted
+    // or acknowledged, but must not indefinitely block formal updates.
+    lastDeviceWarningCode = "DEVICE-TEST-RECEIPT";
+    lastDeviceWarningMessage = "測試回報資料損壞，已略過回報";
+    return true;
+  }
   if (String(saved["origin"] | "") != cfg.backend_hostport
       || String(saved["device"] | "") != cfg.device_id) return true;
   saved.remove("origin");
@@ -6808,6 +6823,23 @@ void reportDeviceStatus(Config &cfg, bool displayUpdated) {
 // =======================
 //  墨水屏显示
 // =======================
+#if !INKTIME_PHOTOPAINTER_ENABLED
+// GxEPD2 1.6.9 logs BUSY timeouts without returning an error. Observe
+// each active-low wait and latch failure through power-off and hibernate.
+static bool panelWaitFailed = false;
+static void observePanelBusy(const void*) {
+  const uint32_t started = millis();
+  const uint32_t timeoutMs = INKTIME_PANEL_GDEP073E01 ? 20000U : 60000U;
+  do {
+    delay(1);
+    if (millis() - started >= timeoutMs - 10U) {
+      panelWaitFailed = true;
+      break;
+    }
+  } while (digitalRead(kBoardConfig.display.busy) == LOW);
+}
+#endif
+
 void initDisplay(const Config &cfg) {
 #if INKTIME_PHOTOPAINTER_ENABLED
   (void)cfg;
@@ -6823,6 +6855,8 @@ void initDisplay(const Config &cfg) {
     kBoardConfig.display.spi.cs
   );
 
+  panelWaitFailed = false;
+  display.epd2.setBusyCallback(observePanelBusy);
   display.init(0, true, 2, false);
 
   if (cfg.rotate180) display.setRotation(3);
@@ -6831,7 +6865,33 @@ void initDisplay(const Config &cfg) {
 }
 
 #if !INKTIME_PHOTOPAINTER_ENABLED
+static bool displayPortalCredentials(const Config &cfg, const String &ssid, const String &password) {
+  if (!beginPanelMutation()) return false;
+  initDisplay(cfg);
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    display.setTextSize(3);
+    display.setCursor(20, 80);
+    display.print("INKTIME WI-FI");
+    display.setCursor(20, 180);
+    display.print(ssid);
+    display.setCursor(20, 260);
+    display.print("Password:");
+    display.setCursor(20, 310);
+    display.print(password);
+    display.setTextSize(2);
+    display.setCursor(20, 420);
+    display.print("http://192.168.4.1");
+  } while (display.nextPage());
+  display.hibernate();
+  return !panelWaitFailed;
+}
+
 static bool displayPairingCode(const Config &cfg, const String &pairingCode) {
+  if (!beginPanelMutation()) return false;
   initDisplay(cfg);
   const uint32_t refreshStarted = millis();
   display.setFullWindow();
@@ -6853,12 +6913,21 @@ static bool displayPairingCode(const Config &cfg, const String &pairingCode) {
   } while (display.nextPage());
   display.hibernate();
   lastRefreshDurationMs = millis() - refreshStarted;
-  return true;
+  return !panelWaitFailed;
 }
 #endif
 
 bool drawFromFrameData(const Config &cfg) {
   (void)cfg;
+#if !INKTIME_PHOTOPAINTER_ENABLED
+  if (!frameData || frameDataSize != (size_t)FB_WIDTH * FB_HEIGHT / (frameIndexed4 ? 2 : 4)) return false;
+  if (frameIndexed4) {
+    const uint8_t maxIndex = INKTIME_PANEL_GDEP073E01 ? 5 : 6;
+    for (size_t i = 0; i < frameDataSize; ++i) {
+      if ((frameData[i] >> 4) > maxIndex || (frameData[i] & 15) > maxIndex) return false;
+    }
+  }
+#endif
   if (!beginPanelMutation()) return false;
 
 #if INKTIME_PHOTOPAINTER_ENABLED
@@ -6918,6 +6987,7 @@ bool drawFromFrameData(const Config &cfg) {
   lastRefreshDurationMs = millis() - refreshStarted;
   runtimeTelemetry.epd_transfer_ms = lastRefreshDurationMs;
   display.hibernate();
+  if (panelWaitFailed) return false;
   saveCompletedRefresh(lastRefreshDurationMs);
   return true;
 #endif
@@ -7369,7 +7439,12 @@ void setup() {
   DBG_PRINT("[BOOT] factory reset GPIO=");
   DBG_PRINTLN((int)kBoardConfig.buttons.factoryReset);
 #endif
-  clearConfigNVS();
+  if (!clearConfigNVS()) {
+    // Never use pre-reset credentials during a failed reset.
+    WiFi.mode(WIFI_OFF);
+    goDeepSleepMinutes(5);
+    return;
+  }
 
   WiFi.disconnect(true, true);
   WiFi.mode(WIFI_OFF);

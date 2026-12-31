@@ -152,7 +152,7 @@ Compose 還啟用非 root、唯讀 root filesystem、`no-new-privileges`、PID �
 
 1. 「設定」：確認 `analysis.concurrency=1`、`worker.queue_multiplier=1`、`worker.poll_seconds=15`、`scheduler.poll_seconds=60`。
 2. 「模型」：新增 Provider、API Key、模型與逾時；先測試連線。
-3. 「設定」：新安裝為 `local_only`；需要一般 AI 工作才明確選 `automatic_ai`。「維護」以容器路徑 `/photos` 建立掃描工作。
+3. 「設定」：新安裝預設為 `seasonal_ai`。未設定可用的模型服務時不會送出模型請求。只做本機處理可選 `local_only`。「維護」以容器路徑 `/photos` 建立掃描工作。
 4. 「工作」：先用 10～100 張與小額預算驗證，再增加數量。
 5. 「渲染」：預覽並選擇內建手寫／文青繁中字型，或上傳自訂字型，再發布 480×800 版本。
 6. 「裝置」：設定 ESP32 的時區／每日刷新／旋轉；新自製板由自動配對取得一次性 Device Secret，既有 Legacy 裝置才使用相容 Token。

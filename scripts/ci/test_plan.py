@@ -928,6 +928,7 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
         "nas-deployment-contract.version",
         ".github/workflows/publish-container.yml",
         "scripts/build_release_image.sh",
+        "scripts/ci/verify_release_platforms.sh",
         "scripts/update_nas.sh",
         "scripts/create_update_recovery.py",
         "scripts/ci/nas_update_e2e.sh",
@@ -1030,13 +1031,14 @@ def _classify_path(path: str) -> tuple[set[str], set[str], set[str], bool]:
         gates.add("playwright")
         return domains, suites, gates, False
 
-    if path.startswith("Dockerfile") or path in {".dockerignore", ".trivyignore"}:
+    image_input = path.startswith(("Dockerfile", "scripts/ci/native/")) or path == "scripts/ci/fetch_debian_packages.py"
+    if image_input or path in {".dockerignore", ".trivyignore"}:
         domains.add("docker")
         suites.add("container_configuration_owner")
-        if path.startswith("Dockerfile"):
+        if image_input:
             suites.add("docker_runtime_owner")
         gates.add("container_security")
-        if path.startswith("Dockerfile"):
+        if image_input:
             gates.add("nas_update_e2e")
         return domains, suites, gates, False
 

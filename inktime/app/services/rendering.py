@@ -856,6 +856,7 @@ class RenderService:
                 "sha256": self.fonts.digest(font_path),
             },
             "weather_snapshot": weather_snapshot,
+            "indoor_snapshot": self._latest_indoor() if layout_key == "weather_sensor" else None,
             "location_snapshot": hashlib.sha256(location_text.encode("utf-8")).hexdigest(),
             "renderer_version": RENDERER_VERSION,
         }

@@ -252,4 +252,6 @@ def packed_frame_to_stock_payload(
     image = _rgb_from_packed(
         payload, profile_key=profile_key, width=source_width, height=source_height
     )
+    if rotate180:
+        image = image.transpose(Image.Transpose.ROTATE_180)
     return rgb_image_to_stock_payload(image, mode=mode)

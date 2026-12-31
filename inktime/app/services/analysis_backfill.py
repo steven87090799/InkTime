@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 
-from inktime.app.domain.analysis.execution_mode import execution_mode, permits_manual_ai
+from inktime.app.domain.analysis.execution_mode import execution_mode, permits_automatic_ai, permits_manual_ai
 from inktime.app.domain.analysis.plan import canonical_json, stored_analysis_fingerprint
 from inktime.app.providers.openai_compatible import ProviderHTTPError
 from inktime.app.repositories.analysis_reservations import AnalysisReservationConflict
@@ -106,6 +106,8 @@ class AnalysisBackfillService:
                                         scoring_profile_id=str(self.scoring.current()["id"]))
 
     def ensure(self) -> dict:
+        if not permits_automatic_ai(execution_mode(self.settings)):
+            return {"reason": "disabled", "job_id": None}
         if self.settings.get("analysis.complementary_enabled", False):
             self.repository.release_for_complementary()
             self._pause_jobs()
@@ -160,6 +162,8 @@ class AnalysisBackfillService:
             lock.close()
 
     def can_run(self, job_id: str) -> bool:
+        if not permits_automatic_ai(execution_mode(self.settings)):
+            return False
         if self.settings.get("analysis.complementary_enabled", False):
             return False
         control = self.repository.control()

@@ -286,7 +286,7 @@ pre { white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow
   .photo-card img { height: 150px; }
   .score-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .calibration-explainer { grid-template-columns: 1fr; }
-  .composition-grid { grid-template-columns: 1fr; }
+  .composition-grid { grid-template-columns: minmax(0, 1fr); }
   .frame-layout-grid { grid-template-columns: 1fr; }
   .e6-score-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trace-summary-grid { grid-template-columns: 1fr; }

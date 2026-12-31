@@ -240,7 +240,7 @@ function confirmProductionPublish(profileKeys) {
 async function publishProfiles(button, profileKeys){
   return window.inktimeRunAction({button,status:'#release-action-status',unknownMessage:'請先到工作中心查看是否已建立發布，再決定是否重試。'},async()=>{
     if (!await confirmProductionPublish(profileKeys)) return;
-    const body={photo_ids:[], profile_keys:profileKeys};
+    const body=profileKeys.length ? {profile_keys:profileKeys} : {};
     const key=window.inktimeOperationKey('publish-release',body);
     const response=await window.inktimeFetch('/api/v1/releases',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify(body)});
     const data=await window.inktimeDecodeJson(response);

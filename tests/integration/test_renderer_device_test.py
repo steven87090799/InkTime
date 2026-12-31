@@ -603,6 +603,10 @@ def test_preview_fingerprint_tracks_all_render_versions(app, tmp_path, monkeypat
     monkeypatch.setattr(service.weather, "snapshot_fingerprint", lambda: {"snapshot": "weather-b"})
     weather_after = key(layout="weather_sensor")
     assert weather_after != weather_before
+    monkeypatch.setattr(service, "_latest_indoor", lambda: {"temperature_c": 17})
+    indoor_before = key(layout="weather_sensor")
+    monkeypatch.setattr(service, "_latest_indoor", lambda: {"temperature_c": 22})
+    assert key(layout="weather_sensor") != indoor_before
 
     unrelated_before = key()
     settings.update("backup.retention", 15, changed_by="test", source_ip="local")

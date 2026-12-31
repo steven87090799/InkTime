@@ -425,6 +425,8 @@ def main() -> int:
                 peak[field] = max(int(peak[field]), int(current[field]))
 
         work_finished = time.monotonic()
+        if args.duration_seconds is not None and work_finished - work_started < args.duration_seconds:
+            failures.append("duration-not-reached")
         if not completed_iterations:
             failures.append("zero-iterations")
         deadline = min(started + args.timeout_seconds, work_finished + 15)

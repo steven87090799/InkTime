@@ -425,6 +425,12 @@ class PhotoAnalysisService:
             (execution_policy or {}).get("execution_mode")
             or (execution_mode(self.settings) if self.settings is not None else "automatic_ai")
         )
+        if self.settings is not None and hasattr(self.settings, "get_many"):
+            live = execution_mode(self.settings.get_many(
+                ["analysis.execution_mode", "analysis.ai_mode", "analysis.prefilter_enabled"], fresh=True,
+            ))
+            if not (permits_manual_ai(live) if force_ai else permits_automatic_ai(live)):
+                return False
         if force_ai:
             return permits_manual_ai(execution)
         if not permits_automatic_ai(execution):

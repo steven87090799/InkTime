@@ -417,6 +417,8 @@ def configure_web_application(
             return response
         response = jsonify({"error_code": error_code, "message": message})
         response.status_code = exc.code or 500
+        if exc.code == 405 and exc.get_response().headers.get("Allow"):
+            response.headers["Allow"] = exc.get_response().headers["Allow"]
         retry_after = exc.get_response().headers.get("Retry-After")
         if retry_after is not None:
             response.headers["Retry-After"] = retry_after

@@ -470,7 +470,10 @@ def resolve_error(error_id: int):
 def backups_page():
     backups = []
     for path in current_app.extensions["inktime_backup_service"].list():
-        stat = path.stat()
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
         backups.append(
             {
                 "name": path.name,
@@ -770,9 +773,7 @@ def enqueue_scan():
         )
     except ValueError as exc:
         abort(409, description=str(exc))
-    current = repository.get(job_id)
-    if current is not None and str(current["status"]) == "pending":
-        current_app.extensions["inktime_job_service"].start(job_id)
+    current_app.extensions["inktime_job_service"].start_if_pending(job_id)
     return {"id": job_id, "detail_url": f"/jobs/{job_id}"}, 202
 
 

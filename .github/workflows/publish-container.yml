@@ -12,6 +12,7 @@ concurrency:
 permissions:
   contents: read
   checks: read
+  actions: read
   packages: write
   attestations: write
   id-token: write
@@ -23,7 +24,7 @@ jobs:
   publish:
     name: Publish multi-architecture GHCR image
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
     outputs:
       digest: ${{ steps.push.outputs.digest || steps.existing.outputs.digest }}
       commit: ${{ steps.release.outputs.commit }}
@@ -97,6 +98,23 @@ jobs:
               echo "Exact commit ${RELEASE_COMMIT} requires successful ${required_check}; observed ${result}." >&2
               exit 1
             fi
+            job_url=$(jq -er --arg name "$required_check" --arg sha "$RELEASE_COMMIT" '
+              [.check_runs[] | select(.name==$name)] | max_by(.id)
+              | select(.head_sha==$sha and .app.slug=="github-actions") | .details_url' <<<"$response")
+            [[ "$job_url" =~ /actions/runs/[0-9]+/job/([0-9]+)($|[?]) ]]
+            job_id="${BASH_REMATCH[1]}"
+            job=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id")
+            jq -e --arg name "$required_check" --arg sha "$RELEASE_COMMIT" '
+              .name==$name and .head_sha==$sha and .conclusion=="success"' <<<"$job"
+            run_id=$(jq -er '.run_id' <<<"$job")
+            workflow=ci.yml
+            if [[ "$required_check" == "Container security gate" ]]; then workflow=container-security.yml; fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" | jq -e \
+              --arg path ".github/workflows/$workflow" --arg sha "$RELEASE_COMMIT" \
+              --argjson attempt "$(jq -er '.run_attempt' <<<"$job")" '
+              .path==$path and .head_sha==$sha and .event=="push" and .head_branch=="main"
+              and .run_attempt==$attempt and .conclusion=="success"'
+            echo "$required_check verified in $workflow run $run_id job $job_id" >> "$GITHUB_STEP_SUMMARY"
           done
 
       - name: Set up QEMU
@@ -175,6 +193,20 @@ jobs:
           cache-from: type=gha,scope=inktime-release
           cache-to: type=gha,mode=max,scope=inktime-release
 
+      - name: Verify shipped platform digests, Web readiness and security
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest || steps.existing.outputs.digest }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: bash scripts/ci/verify_release_platforms.sh
+
+      - name: Preserve platform verification reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-platforms-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-platforms/
+          if-no-files-found: warn
+
       - name: Attest the published image provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -220,10 +252,10 @@ jobs:
             echo "- Commit: \`${RELEASE_COMMIT}\`"
             echo "- Digest: \`${IMAGE_DIGEST}\`"
             echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
-            if [ "${STABLE_RELEASE}" = "true" ]; then
+            if [ "${{ steps.alias.outputs.publish_latest }}" = "true" ]; then
               echo "- Stable alias: \`${IMAGE_NAME}:latest\`"
             else
-              echo "- Stable alias: unchanged (pre-release tag)"
+              echo "- Stable alias: unchanged"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
 

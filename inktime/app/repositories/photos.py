@@ -101,6 +101,7 @@ class StoredPhotoSignature:
     local_features_status: str
     feature_version: str
     status: str
+    seen_since: float = 0.0
 
     def matches(self, *, file_size: int, modified_time: float) -> bool:
         return bool(self.sha256) and self.file_size == file_size and self.modified_time == modified_time
@@ -162,7 +163,9 @@ class PhotoRepository:
                     connection.execute(
                         f"""
                         SELECT id,relative_path,file_size,modified_time,sha256,lifecycle_status,
-                               metadata_status,local_features_status,feature_version,status
+                               metadata_status,local_features_status,feature_version,status,
+                               (SELECT (julianday(started_at)-2440587.5)*86400.0
+                                FROM scan_runs WHERE id=photos.last_seen_scan_id) AS seen_since
                         FROM photos
                         WHERE library_id=? AND relative_path IN ({placeholders})
                         """,  # noqa: S608 -- placeholders are generated; values remain bound
@@ -181,6 +184,7 @@ class PhotoRepository:
                 local_features_status=str(row["local_features_status"]),
                 feature_version=str(row["feature_version"] or ""),
                 status=str(row["status"]),
+                seen_since=float(row["seen_since"] or 0.0),
             )
             for row in rows
         }

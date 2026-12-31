@@ -230,3 +230,25 @@ def test_new_analysis_job_selects_preprocessed_scan_results(app, tmp_path):
     )
 
     assert app.extensions["inktime_job_repository"].get(job_id)["total_items"] == 1
+
+
+def test_same_size_and_mtime_replacement_and_nas_trash(app, tmp_path):
+    root = tmp_path / "replacement"
+    trash = root / "@Recycle"
+    trash.mkdir(parents=True)
+    source = root / "photo.bmp"
+    Image.new("RGB", (80, 60), "red").save(source)
+    (trash / "removed.bmp").write_bytes(source.read_bytes())
+    scanner, _ = make_scanner(app, tmp_path)
+    first = scanner.scan("replacement", root, build_thumbnails=False)
+    assert first["checked"] == first["new"] == 1
+    before = source.stat()
+    Image.new("RGB", (80, 60), "blue").save(source)
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert source.stat().st_size == before.st_size
+    expected = source.read_bytes()
+    second = scanner.scan("replacement", root, build_thumbnails=False)
+    assert second["changed"] == 1
+    assert source.read_bytes() == expected
+    with scanner.repository.database.session() as connection:
+        assert connection.execute("SELECT sha256 FROM photos WHERE relative_path='photo.bmp'").fetchone()[0] == sha256(expected).hexdigest()

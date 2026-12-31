@@ -750,6 +750,10 @@ def test_weather_cold_failure_retry_ttl_suppresses_repeated_calls(app):
 
 def test_sql_detection_covers_comments_cte_scripts_and_write_pragma():
     requires = ManagedConnection._requires_writer
+    assert not requires("BEGIN")
+    assert not requires("BEGIN DEFERRED; SELECT 1; COMMIT")
+    assert requires("BEGIN IMMEDIATE")
+    assert requires("BEGIN; UPDATE example SET value=1; COMMIT")
     assert requires("-- comment\n INSERT INTO example VALUES (1)")
     assert requires("/* comment */ WITH x AS (SELECT 1) UPDATE example SET value=1")
     assert requires("WITH x AS (SELECT 1) DELETE FROM example")

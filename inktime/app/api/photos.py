@@ -898,7 +898,9 @@ def update_photo(photo_id: str):
         ) or len(raw_types) != len(set(raw_types)):
             abort(400, description="IMG-004 照片類型不合法")
         types = raw_types
-    side_caption = str(payload["side_caption"]).strip() if "side_caption" in payload else None
+    if "side_caption" in payload and not isinstance(payload["side_caption"], str):
+        abort(400, description="side_caption 必須是文字")
+    side_caption = payload["side_caption"].strip() if "side_caption" in payload else None
     if side_caption is not None and len(side_caption) > 120:
         abort(400, description="IMG-004 電子紙短文案不可超過 120 字")
     raw_date = payload.get("captured_at")
@@ -955,7 +957,7 @@ def update_photo_orientation(photo_id: str):
     if "rotation_cw" not in payload:
         abort(400, description="IMG-004 缺少 rotation_cw")
     rotation = payload["rotation_cw"]
-    if isinstance(rotation, bool) or rotation not in {0, 90, 180, 270, None}:
+    if rotation is not None and (type(rotation) is not int or rotation not in {0, 90, 180, 270}):
         abort(400, description="IMG-004 旋轉角度不合法")
     try:
         _repository().set_manual_orientation(photo_id, rotation, str(g.user["id"]))

@@ -135,11 +135,9 @@ class DiagnosticsService:
         ):
             backup_dir = self.backup_dir
             try:
-                candidates = sorted(
-                    backup_dir.glob("inktime-backup-*.zip"),
-                    key=lambda item: item.stat().st_mtime,
-                    reverse=True,
-                )
+                from inktime.app.services.backups import backup_inventory
+
+                candidates = backup_inventory(backup_dir)
             except OSError:
                 candidates = []
             self._backup_inventory_value = candidates[0].name if candidates else None

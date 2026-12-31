@@ -13,9 +13,9 @@ window.inktimeBindCropEditor = ({photoSelect, x, y, saveButton, autoButton, stat
       });
       const data = await window.inktimeDecodeJson(response);
       if (!response.ok) throw Error(data.message || '裁切儲存失敗');
-      const crop = data.crop || {photo_id: photoId, focus_x: mode === 'manual' ? payload.x : Number(option.dataset.autoX ?? 0.5),
-        focus_y: mode === 'manual' ? payload.y : Number(option.dataset.autoY ?? 0.5), manual: mode === 'manual'};
-      if (crop.photo_id !== photoId || !Number.isFinite(crop.focus_x) || !Number.isFinite(crop.focus_y)) throw Error('裁切回覆身分或焦點不正確');
+      const crop = data.crop;
+      if (!crop || crop.photo_id !== photoId || crop.manual !== (mode === 'manual') ||
+          ![crop.focus_x, crop.focus_y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) throw Error('裁切回覆身分或焦點不正確');
       option.dataset.focusX = crop.focus_x; option.dataset.focusY = crop.focus_y;
       option.dataset.manualCrop = crop.manual ? '1' : '0';
       if (Number.isFinite(crop.auto_x)) option.dataset.autoX = crop.auto_x;

@@ -110,6 +110,16 @@ class ManagedConnection(sqlite3.Connection):
             if keyword_match is None:
                 return True
             keyword = keyword_match.group(1).upper()
+            if keyword == "BEGIN" and re.fullmatch(
+                r"BEGIN(?:\s+DEFERRED)?(?:\s+TRANSACTION)?\s*;?", statement.strip(), re.I
+            ):
+                # Deferred snapshots do not write. DML still takes the writer lock.
+                continue
+            if keyword in {"COMMIT", "ROLLBACK"} and re.fullmatch(
+                r"(?:COMMIT|ROLLBACK)(?:\s+TRANSACTION)?\s*;?", statement.strip(), re.I
+            ):
+                # Write transactions already hold the lock until SQLite exits.
+                continue
             if keyword in _WRITE_KEYWORDS:
                 return True
             if keyword == "WITH":
@@ -426,7 +436,7 @@ class Database:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             yield
 
-    def try_acquire_operation_lock(self, name: str) -> IO[bytes] | None:
+    def try_acquire_operation_lock(self, name: str, *, shared: bool = False) -> IO[bytes] | None:
         """Try to acquire a database-scoped cross-process maintenance lock.
 
         Callers that lose the race return immediately and let the lock holder
@@ -440,7 +450,8 @@ class Database:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock = lock_path.open("a+b")
         try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lock.fileno(), mode | fcntl.LOCK_NB)
         except BlockingIOError:
             lock.close()
             return None

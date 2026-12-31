@@ -1,7 +1,7 @@
 """Resolve a device-day schedule without changing the frame wire contract."""
 from datetime import date
 
-from .offline_schedule import validate_offline_schedule
+from .offline_schedule import schedule_minutes, validate_offline_schedule
 
 
 WEEKDAY_TIMES = "08:00,18:00,20:00,22:00"
@@ -26,6 +26,12 @@ def validate_weekly_device(connection, maximum: int, minimum_gap: int) -> None:
         "('display.weekly_schedule_enabled','display.weekday_times','display.weekend_times')"
     )}
     if policy.get("display.weekly_schedule_enabled", True):
-        for key, default in (("display.weekday_times", WEEKDAY_TIMES), ("display.weekend_times", WEEKEND_TIMES)):
+        schedules = [
             validate_offline_schedule(str(policy.get(key, default)).split(","),
                                       maximum=maximum, minimum_gap_minutes=minimum_gap)
+            for key, default in (("display.weekday_times", WEEKDAY_TIMES), ("display.weekend_times", WEEKEND_TIMES))
+        ]
+        weekday, weekend = schedules
+        for before, after in ((weekday, weekend), (weekend, weekday)):
+            if 1440 - schedule_minutes(before[-1]) + schedule_minutes(after[0]) < minimum_gap:
+                raise ValueError(f"DEVICE-008 平日與週末跨日排程間隔不得小於 {minimum_gap} 分鐘")

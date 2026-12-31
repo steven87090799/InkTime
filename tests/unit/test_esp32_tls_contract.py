@@ -127,7 +127,7 @@ def test_portal_normalizes_lan_origin_and_keeps_tls_ca_advanced_only():
 def test_ap_password_is_eight_random_digits_and_shared_by_every_surface():
     firmware = FIRMWARE.read_text(encoding="utf-8")
     generator = firmware[
-        firmware.index("static String randomApPassword()") : firmware.index("static void clearConfigNVS")
+        firmware.index("static String randomApPassword()") : firmware.index("static bool clearConfigNVS")
     ]
     portal = firmware[
         firmware.index("void startConfigPortal()") : firmware.index("bool runUsbServiceMode")

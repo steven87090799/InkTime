@@ -13,7 +13,7 @@ from PIL import Image
 from inktime.app.core.locks import fcntl
 from inktime.app.domain.analysis.plan import AI_IMAGE_JPEG_QUALITY
 from inktime.app.domain.photos.formats import (
-    DERIVATIVE_FORMAT, DERIVATIVE_SIZES, DERIVATIVE_VERSION, ImageSourceError, SourceVerification, load_rgb,
+    MAX_FILE_BYTES, DERIVATIVE_FORMAT, DERIVATIVE_SIZES, DERIVATIVE_VERSION, ImageSourceError, SourceVerification, load_rgb,
 )
 
 
@@ -100,8 +100,14 @@ class ThumbnailCache:
     @staticmethod
     def _content_sha256(path: Path) -> str:
         digest = sha256()
-        with path.open("rb") as stream:
+        import stat
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                raise ValueError("IMG-CHANGED 圖片來源不合法")
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if stream.tell() > MAX_FILE_BYTES:
+                    raise ValueError("IMG-CHANGED 圖片來源過大")
                 digest.update(chunk)
         return digest.hexdigest()
 
@@ -261,14 +267,14 @@ class ThumbnailCache:
         self, *, max_bytes: int, retention_days: int, active_hashes: set[str],
         max_files_per_run: int = 500, max_bytes_per_run: int = 512 * 1024 * 1024,
         inventory: list[tuple[Path, int, float, int, str]] | None = None,
-        retained_lookup=None,
+        retained_lookup=None, clean_orphans: bool = True,
     ) -> dict:
         with self._cleanup_lock() as acquired:
             if not acquired:
                 return {"files": 0, "bytes": 0, "skipped": "cleanup_locked"}
             entries = inventory if inventory is not None else self.inventory()
             limit = max(1, int(max_files_per_run))
-            candidates, _ = self._cleanup_candidates(max_bytes, retention_days, active_hashes, entries, limit, "cleanup")
+            candidates, _ = self._cleanup_candidates(max_bytes, retention_days, active_hashes, entries, limit, "cleanup", clean_orphans=clean_orphans)
             removed = released = 0
             for path, length, _, size, stem, identity in candidates[:limit]:
                 if released + length > max(1, int(max_bytes_per_run)):
@@ -278,6 +284,8 @@ class ThumbnailCache:
                         if not acquired or path.is_symlink() or _identity(path.stat()) != identity:
                             continue
                         retained = retained_lookup([stem]) if retained_lookup else active_hashes
+                        if not clean_orphans and stem not in retained:
+                            continue
                         if stem in retained and size in self.ALLOWED_SIZES:
                             if self._validate(path, size) and self._keep_preview(path, stem):
                                 continue
@@ -288,7 +296,7 @@ class ThumbnailCache:
                     continue
             return {"files": removed, "bytes": released}
 
-    def _cleanup_candidates(self, max_bytes, retention_days, active_hashes, inventory, limit, mode):
+    def _cleanup_candidates(self, max_bytes, retention_days, active_hashes, inventory, limit, mode, *, clean_orphans=True):
         retention_seconds = max(0, int(retention_days)) * 86400
         now = time.time()
         # Persist a separate cursor across worker restarts. A preview never
@@ -329,6 +337,8 @@ class ThumbnailCache:
                     if size == 512:
                         orphan = True
                 candidate = (*row, identity)
+                if orphan and not clean_orphans:
+                    continue
                 if orphan or (retention_seconds and now - accessed > retention_seconds):
                     selected[path] = candidate
                     total -= length
