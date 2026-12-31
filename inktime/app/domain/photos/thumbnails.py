@@ -38,16 +38,18 @@ class ThumbnailCache:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock_root = self.root / ".locks"
+        if self.lock_root.is_symlink():
+            raise ValueError("縮圖鎖定目錄不得為符號連結")
         self.lock_root.mkdir(mode=0o700, exist_ok=True)
         self.lock_root.chmod(0o700)
         self.cleanup_lock_path = self.lock_root / "cleanup.lock"
 
     @contextmanager
     def _cleanup_lock(self):
-        descriptor = os.open(self.cleanup_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        descriptor = os.open(self.cleanup_lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         acquired = False
         try:
-            os.chmod(self.cleanup_lock_path, 0o600)
+            os.fchmod(descriptor, 0o600)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
@@ -65,10 +67,10 @@ class ThumbnailCache:
 
         shard = int(sha256(cache_key.encode("ascii")).hexdigest()[:8], 16) % self.LOCK_SHARDS
         shard_path = self.lock_root / f"shard-{shard:03d}.lock"
-        shard_descriptor = os.open(shard_path, os.O_RDWR | os.O_CREAT, 0o600)
+        shard_descriptor = os.open(shard_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         acquired = False
         try:
-            os.chmod(shard_path, 0o600)
+            os.fchmod(shard_descriptor, 0o600)
             try:
                 fcntl.flock(shard_descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -267,7 +269,9 @@ class ThumbnailCache:
         candidates, checked = self._cleanup_candidates(
             max_bytes, retention_days, active_hashes, inventory, 500, "estimate"
         )
+        retained = sum(row[1] for row in inventory if row[4] in active_hashes and row[3] == 512)
         return {"files": len(candidates), "bytes": sum(row[1] for row in candidates),
+                "active_preview_bytes": retained, "active_previews_over_budget": retained > max_bytes,
                 "checked": checked, "inventory": len(inventory)}
 
     def cleanup(
@@ -310,7 +314,8 @@ class ThumbnailCache:
         # advances the real cleanup pass. Concurrent estimates are advisory.
         cursor = self.lock_root / (mode + ".cursor")
         try:
-            previous = cursor.read_text(encoding="utf-8")
+            with os.fdopen(os.open(cursor, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as source:
+                previous = source.read(256)
         except (OSError, UnicodeError):
             previous = ""
         ordered = sorted(inventory, key=lambda row: row[0].name)
@@ -318,7 +323,9 @@ class ThumbnailCache:
         window = (ordered[start:] + ordered[:start])[:limit]
         validate = {row[0] for row in window}
         if window:
-            cursor.write_text(window[-1][0].name, encoding="utf-8")
+            with tempfile.NamedTemporaryFile(dir=self.lock_root, mode="w", delete=False) as marker:
+                marker.write(window[-1][0].name)
+            os.replace(marker.name, cursor)
         entries = []
         total = sum(row[1] for row in inventory)
         selected = {}

@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import math
 import time
-from uuid import uuid4
+import json
+from pathlib import Path
 from urllib.parse import urlsplit
 from ipaddress import ip_address
 
@@ -340,34 +341,51 @@ class BudgetService:
         function = getattr(provider, method)
         if not callable(function):
             raise ValueError("diagnostic provider method must be callable")
-        request_key = "diagnostic:" + str(uuid4())
-        content_key = hashlib.sha256(request_key.encode()).hexdigest()
+        # Retry identity survives new temporary paths and new attempt objects.
+        # Only digests reach the ledger. Completed runs can be deliberately repeated.
+        inputs = {k: v for k, v in kwargs.items() if k not in {
+            "vision_attempt", "provider_request_context_id", "image_path"
+        }}
+        if kwargs.get("image_path") is not None:
+            with Path(kwargs["image_path"]).open("rb") as stream:
+                inputs["image_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        signature = json.dumps([getattr(provider, "provider_id", None), provider.name,
+                                getattr(provider, "base_url", ""), method, inputs], sort_keys=True)
+        content_key = hashlib.sha256(("diagnostic:" + signature).encode()).hexdigest()
+        request_key = "diagnostic:" + content_key
         model = str(kwargs["model"])
         operations = BillableOperationRepository(self.database)
         with self.database.operation_lock(paid_operation_lock_name(content_key)):
-            operation_id, _ = operations.begin(content_key, request_key,
+            operation_id, response = operations.begin(content_key, request_key,
                 context={"provider": provider.name, "model": model, "purpose": "diagnostic_" + method})
             reservation_id = "vision:" + operation_id
-            try:
-                self.reserve(reservation_id, self.estimate_reserve(
-                    provider, model, output_tokens=int(kwargs.get("max_tokens") or 2048)),
-                    provider_id=getattr(provider, "provider_id", None))
-            except Exception:
-                operations.finish(operation_id, not_sent=True)
-                raise
-            started_at = datetime.now(timezone.utc).isoformat()
-            started = time.monotonic()
-            try:
-                response = function(**kwargs)
-            except Exception as error:
-                if request_definitely_not_sent(error) or (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
-                    self.release(reservation_id)
-                    if (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
-                        operations.finish_rejected(operation_id, error)
-                    else:
-                        operations.finish(operation_id, not_sent=True)
-                raise
-            operations.save_response(operation_id, response)
+            if response is None:
+                try:
+                    self.reserve(reservation_id, self.estimate_reserve(
+                        provider, model, output_tokens=int(kwargs.get("max_tokens") or 2048)),
+                        provider_id=getattr(provider, "provider_id", None))
+                except Exception:
+                    operations.finish(operation_id, not_sent=True)
+                    raise
+                started_at = datetime.now(timezone.utc).isoformat()
+                started = time.monotonic()
+                try:
+                    response = function(**kwargs)
+                except Exception as error:
+                    if request_definitely_not_sent(error) or (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
+                        self.release(reservation_id)
+                        if (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
+                            operations.finish_rejected(operation_id, error)
+                        else:
+                            operations.finish(operation_id, not_sent=True)
+                    raise
+                operations.save_response(operation_id, response)
+            else:
+                started = time.monotonic()
+                with self.database.session() as connection:
+                    started_at = connection.execute(
+                        "SELECT created_at FROM billable_operations WHERE id=?", (operation_id,)
+                    ).fetchone()[0]
             usage = response.usage
             estimated = provider.estimate_cost(str(response.served_model or model), usage) if usage.tokens_reported else None
             actual = usage.provider_reported_cost

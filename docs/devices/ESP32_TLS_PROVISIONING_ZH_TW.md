@@ -10,7 +10,7 @@
   hostname，但沒有有效 trust anchor 時會 fail-closed。
 - 禁止 `WiFiClientSecure::setInsecure()`。
 - `HTTPClient` 停用 redirect follow；3xx 不會被裝置靜默導向其他 host。
-- HTTPS trust anchor 只能來自編譯期 `INKTIME_DEVICE_ROOT_CA` 或已驗證的 Root CA PEM 設定，不會從遠端 response 接受 CA。
+- HTTPS trust anchor 只能來自編譯期 `INKTIME_DEVICE_ROOT_CA` 或已驗證的 Root CA PEM 設定，不會從遠端 response 接受 CA。逐張檢查 CA 屬性與簽發用途，系統時鐘初始化後也檢查有效起訖時間。未同步時不以未授權的遠端時間取代裝置時間。實作參考 [Mbed TLS X.509 憑證](https://github.com/Mbed-TLS/mbedtls/blob/mbedtls-3.6.4/include/mbedtls/x509_crt.h)及[時間檢查](https://github.com/Mbed-TLS/mbedtls/blob/mbedtls-3.6.4/include/mbedtls/x509.h)。
 - Device Secret／Legacy Bearer credential 不會寫入 pairing screen、URL、序列埠、status payload 或診斷文字；短效 pairing code 只在裝置畫面出現，管理員核准表只提供輸入框，不回顯伺服器配對碼。
 
 編譯期 provisioning 的最小概念如下；實際建置系統應透過受控 secret／board-specific build property 注入，不要把私有 CA key 或任何裝置 credential commit 到 Git：
@@ -56,7 +56,7 @@ AP password 是短期配網資訊，不是後端 credential。使用者完成設
 | 錯誤碼 | 含義 | 處理 |
 |---|---|---|
 | `DEVICE-URL-INVALID` | scheme、host、userinfo 或 fragment 不符合 | 填完整 `https://host[:port]` URL，不要帶帳密。 |
-| `DEVICE-TLS-CA-INVALID` | HTTPS 沒有可解析的有效 CA | 重新注入 compile-time CA 或在 portal 貼正確 Root CA PEM。 |
+| `DEVICE-TLS-CA-INVALID` | HTTPS 缺少有效 CA，或不符合憑證用途、有效期 | 重新注入 compile-time CA 或在 portal 貼正確 Root CA PEM。 |
 | `DEVICE-TLS-BEGIN` | secure client 初始化失敗 | 先確認 CA、heap 與 server certificate chain；不要改成 `setInsecure()`。 |
 | `DEVICE-HTTP-DISALLOWED` | secure build 收到 HTTP | 改用 HTTPS；PhotoPainter 預設允許嚴格 RFC1918 HTTP，其他 Profile 需明確 LAN flag。 |
 | `DEVICE-HTTP-PUBLIC-DISALLOWED` | LAN build 收到公開 HTTP host | 改用 HTTPS 或嚴格 RFC1918 literal IPv4；HTTP hostname 不放行。 |

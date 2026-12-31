@@ -1,5 +1,7 @@
 # NAS 一鍵追蹤 latest 與安全更新 InkTime Docker
 
+> 注意：直接部署未指定版本的 Compose 會在重新拉取時跟隨可變的 `latest`，同一份設定可能取得不同程式及資料庫遷移。需要固定版本時，使用 Release 安裝包附的版本設定或以 `INKTIME_IMAGE_REF` 指定完整映像 digest。更新前保留可還原的資料備份。
+
 從 NAS 初次部署、Web 首張 Release 到 ESP32 配對與顯示驗收，請先看[完整上線指南](PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md)。
 
 使用共用唯讀照片庫、處理十萬張照片與重新安裝前，請完成[首次使用 Checklist](../getting-started/FIRST_USE_CHECKLIST_ZH_TW.md)。每次新版本映像發布成功後，GitHub Release 會提供 `inktime-nas-vX.Y.Z.zip` 安裝包，內含 Compose、已指定版本的 `.env.example`、Checklist 與映像 digest；NAS 不需要 clone 原始碼或自行 build。解壓、填妥環境檔後即可 pull／部署。需要固定版本時使用 `INKTIME_IMAGE_TAG=vX.Y.Z`；下方 `latest` 是另外可選的一鍵追蹤方式。

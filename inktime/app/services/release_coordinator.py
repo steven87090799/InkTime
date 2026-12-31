@@ -484,15 +484,18 @@ class ReleaseCoordinator:
         # A previous maintenance run may have committed the payload state but
         # failed while purging the quarantine directory.  Reconcile those
         # entries before selecting new candidates; rows not marked pruned are
-        # restored instead of being purged.  Missing rows retain compatibility
-        # with quarantines created by the former row-deleting GC contract.
+        # restored instead of being purged. A missing row alone cannot prove a
+        # committed prune after restoring a database or interrupting staging.
         quarantine: Path | None
         for release_id, quarantine in self.publisher.list_gc_quarantines(limit=limit):
             with self.database.session() as connection:
                 row = connection.execute(
                     "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
                 ).fetchone()
-            if row is not None and str(row["reconciliation_status"]) != "payload_pruned":
+            if row is None or (release_id in protected_ids and row["reconciliation_status"] == "payload_pruned"):
+                skipped += 1
+                continue
+            if str(row["reconciliation_status"]) != "payload_pruned":
                 if not self.publisher.restore_quarantined_release(quarantine, release_id):
                     skipped += 1
             elif not self.publisher.purge_gc_quarantine(quarantine):

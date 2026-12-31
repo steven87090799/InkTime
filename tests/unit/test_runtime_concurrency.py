@@ -808,6 +808,9 @@ def test_renderer_cache_fingerprint_is_bounded_atomic_and_corruption_safe(tmp_pa
     cache = BoundedRenderCache(
         tmp_path / "cache", max_entries=2, max_bytes=2 * 1024 * 1024, retention=timedelta(days=1)
     )
+    spec = {"render_settings": {"output_dimensions": [480, 800]}}
+    cache.put(spec, Image.new("RGB", (20, 20), "white"))
+    assert cache.get_bytes(spec) is None
     base = {
         "photo_sha": "a",
         "effective_orientation": 0,

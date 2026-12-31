@@ -549,7 +549,9 @@ def test_queue_manifest_excludes_missing_release_row(client, app):
         connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute("DELETE FROM releases WHERE id=?", (release["release_id"],))
 
-    assert _queue_manifest(client, token)["items"] == []
+    blocked = _queue_manifest(client, token)
+    assert blocked["items"] == []
+    assert blocked["head_blocked"] is True
 
 
 @pytest.mark.parametrize("status", ["withdrawn", "deleted", "staged", "staged_failed"])

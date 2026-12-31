@@ -63,6 +63,7 @@ class DeviceQueueManifestService:
             }
 
         items: list[dict[str, Any]] = []
+        blocked = False
         for row in queue["items"]:
             item_id = str(row["id"])
             if row["status"] not in _ADVERTISED_QUEUE_STATES:
@@ -90,6 +91,7 @@ class DeviceQueueManifestService:
                 release_id=str(row["release_id"]),
             )
             if not authorization.allowed:
+                blocked = not items
                 self._audit_skip(
                     device_id=device_id,
                     queue_item_id=item_id,
@@ -99,6 +101,7 @@ class DeviceQueueManifestService:
             try:
                 payload = self.release_service.payload_entry_for_authorization(authorization)
             except (OSError, PermissionError, UnsafePathError, ValueError):
+                blocked = not items
                 self._audit_skip(
                     device_id=device_id,
                     queue_item_id=item_id,
@@ -141,6 +144,8 @@ class DeviceQueueManifestService:
             "items": items,
             "last_known_good_release_id": queue["queue"]["last_known_good_release_id"],
         }
+        if blocked:
+            result["head_blocked"] = True
         if should_log_rate_limited(f"queue-manifest:{device_id}", interval_seconds=60):
             log_event(
                 LOGGER,

@@ -39,6 +39,10 @@ SUPPORTED_IMAGE_EXTENSIONS = frozenset(
         ".bmp",
     }
 )
+_EXPECTED_FORMAT = {
+    ".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP",
+    ".heic": "HEIF", ".heif": "HEIF", ".tif": "TIFF", ".tiff": "TIFF", ".bmp": "BMP",
+}
 SUPPORTED_PIL_FORMATS = ("JPEG", "PNG", "WEBP", "HEIF", "TIFF", "BMP")
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
 UNSUPPORTED_RAW_EXTENSIONS = frozenset({
@@ -223,6 +227,14 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
                 formats = [fmt for fmt in SUPPORTED_PIL_FORMATS if fmt != "HEIF" or available]
                 with Image.open(stream, formats=formats) as opened:
                     validate_dimensions(*opened.size, max_pixels=max_pixels, max_edge=max_edge)
+                    expected = _EXPECTED_FORMAT.get(path.suffix.casefold())
+                    if (expected and opened.format and expected != opened.format
+                            and should_log_rate_limited("image:format_mismatch", interval_seconds=60)):
+                        log_event(
+                            LOGGER, logging.WARNING, "照片副檔名與內容不一致，採用實際解碼格式",
+                            event="image_format_mismatch",
+                            details={"expected": expected, "decoded": opened.format},
+                        )
                     if digest is not None:
                         opened.info["inktime_source_sha256"] = digest
                     yield opened

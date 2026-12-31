@@ -78,7 +78,7 @@ Stock 原始碼使用相對秒數 timer，不足以證明支援 InkTime 的任�
   拉低、再回到高電位，避免面板未供電或命令未送達時被上拉電位誤判成功。未拉低或
   逾時都會停止傳輸、reset、盡力 power-off，且回報錯誤。
 - 每次 full refresh 完全沿用官方 `POWER_ON`、第二段 booster、`DISPLAY_REFRESH`、
-  `POWER_OFF` 與 BUSY 完成順序。官方 PhotoPainter driver 未使用的額外面板 sleep command
+  `POWER_OFF` 與 BUSY 完成順序。草稿在關電後先觀察最多 25 ms 的延遲 BUSY 訊號，再等 ready。若訊號很短而未取樣到，允許穩定 ready。25 ms 是未經實機量測的暫定觀察窗口，不是硬體保證。官方 PhotoPainter driver 未使用的額外面板 sleep command
   或 GPIO pulldown／hold 不會加入；沒有宣稱快速刷新。
 
 ## Internal Flash、FFat、快取與斷電恢復

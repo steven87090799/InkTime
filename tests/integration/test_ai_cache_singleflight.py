@@ -77,6 +77,8 @@ def test_ai_cache_reservation_has_one_owner_and_failed_lease_recovers(app):
     owner = "owner-a" if results[0] else "owner-b"
     repository.finish_ai_cache_reservation("same-cache-key", owner, error="provider failed")
     assert repository.acquire_ai_cache_reservation("same-cache-key", "takeover") is True
+    assert not repository.renew_ai_cache_reservation("same-cache-key", owner, 10)
+    assert repository.renew_ai_cache_reservation("same-cache-key", "takeover", 30)
 
 
 def test_vision_input_variants_keep_independent_cache_rows(app):

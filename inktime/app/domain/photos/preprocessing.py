@@ -23,7 +23,6 @@ _DCT_COS = tuple(
     for frequency in range(8)
 )
 _EXIF_JSON_MAX_BYTES = 64 * 1024
-_EXIF_BYTES_MAX = 1024
 
 
 @dataclass(frozen=True)
@@ -150,10 +149,8 @@ def _safe_exif_json(values: dict[str, Any]) -> str:
                                   "serialnumber", "42032", "42033", "42037", "37500"}:
             continue
         value = values[key]
-        if isinstance(value, bytes):
-            safe[key] = (
-                {"type": "bytes", "length": len(value)} if len(value) > _EXIF_BYTES_MAX else value.hex()
-            )
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            safe[key] = {"type": "bytes", "length": len(value)}
         else:
             text = str(value)
             safe[key] = text[:4096]

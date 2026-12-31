@@ -630,7 +630,8 @@ def queue_ai_mode_run():
             jobs, failures = [], []
             for batch in frozen_batches:
                 if not job_repository.renew_idempotent_request(
-                    request_scope, request_fp, owner_token, lease_seconds=IDEMPOTENCY_RESERVATION_LEASE_SECONDS
+                    request_scope, request_fp, owner_token,
+                    lease_seconds=IDEMPOTENCY_RESERVATION_LEASE_SECONDS,
                 ):
                     return {"error_code": "IDEMPOTENCY_RESERVATION_LOST", "message": "請稍後以相同識別碼續建"}, 409
                 try:

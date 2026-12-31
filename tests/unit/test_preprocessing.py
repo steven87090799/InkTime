@@ -10,6 +10,14 @@ from inktime.app.domain.analysis.plan import AI_IMAGE_JPEG_QUALITY
 from inktime.app.domain.photos import PhotoPreprocessor, ThumbnailCache
 
 
+def test_private_and_binary_exif_values_are_not_copied_to_sqlite():
+    import json
+    from inktime.app.domain.photos.preprocessing import _safe_exif_json
+
+    safe = json.loads(_safe_exif_json({"BodySerialNumber": "id", "MakerNote": b"secret", "UserComment": b"note"}))
+    assert safe == {"UserComment": {"type": "bytes", "length": 4}}
+
+
 def test_local_features_and_content_addressed_thumbnails(tmp_path):
     source = tmp_path / "photo.jpg"
     Image.new("RGB", (1200, 800), (180, 90, 40)).save(source)
@@ -32,6 +40,9 @@ def test_local_features_and_content_addressed_thumbnails(tmp_path):
         assert max(thumbnail.size) == 512
         assert thumbnail.size == (512, 341)
     assert cache.size_bytes() > 0
+    estimate = cache.estimate_cleanup(max_bytes=1, retention_days=1, active_hashes={features.sha256})
+    assert estimate["active_preview_bytes"] == second.stat().st_size
+    assert estimate["active_previews_over_budget"] is True
     assert cache.clear() == 1
 
 

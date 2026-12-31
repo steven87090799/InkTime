@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import sqlite3
 
 from PIL import Image
 import pytest
@@ -399,6 +400,9 @@ def test_canary_failure_creates_last_known_good_rollback_queue(client, app, mode
     second_id, second_token = app.extensions["inktime_device_repository"].create("Canary B")
     last_known_good = _published_release(app)
     canary_release = _published_release(app)
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT status FROM releases WHERE id=?",
+                                  (last_known_good["release_id"],)).fetchone()[0] == "superseded"
     repository = app.extensions["inktime_resilience_repository"]
     for device_id in (first_id, second_id):
         repository.ensure_queue(device_id)
@@ -585,3 +589,12 @@ def test_rollout_skips_enhanced_offline_devices_without_online_queue_items(clien
             "SELECT COUNT(*) FROM rollout_health_events WHERE rollout_id=? AND device_id=? AND error_code='ROLLOUT-005'",
             (rollout_id, offline_id),
         ).fetchone()[0] == 1
+
+
+def test_error_activity_clock_preserves_singleton(app):
+    with app.extensions["inktime_database"].session() as connection:
+        with pytest.raises(sqlite3.IntegrityError, match="already initialized"):
+            connection.execute("INSERT INTO error_activity_clock(seq) VALUES(0)")
+        with pytest.raises(sqlite3.IntegrityError, match="is required"):
+            connection.execute("DELETE FROM error_activity_clock")
+        assert connection.execute("SELECT COUNT(*) FROM error_activity_clock").fetchone()[0] == 1

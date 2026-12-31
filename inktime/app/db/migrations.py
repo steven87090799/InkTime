@@ -3919,6 +3919,7 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
                             ),
                         )
                         history_completed_in_transaction = True
+                    integrity_started = time.monotonic()
                     integrity = connection.execute("PRAGMA integrity_check").fetchone()
                     if integrity is None or str(integrity[0]) != "ok":
                         raise MigrationError(
@@ -3929,6 +3930,7 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
                         logging.DEBUG,
                         "Migration integrity check completed",
                         event="migration_integrity_check_completed",
+                        duration_ms=int((time.monotonic() - integrity_started) * 1000),
                         phase="integrity",
                         details={"schema_version": migration.version, "result": "ok"},
                     )

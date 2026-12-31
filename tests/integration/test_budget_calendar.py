@@ -69,6 +69,26 @@ def test_concurrent_paid_reservations_share_atomic_global_budget(app):
     assert budget.snapshot()["reserved"] == pytest.approx(0.6)
 
 
+def test_lost_diagnostic_response_never_reposts_after_temp_path_changes(app, tmp_path):
+    from types import SimpleNamespace
+    from inktime.app.repositories.billable_operations import UnreconciledOperationError
+
+    calls = []
+
+    def interrupted(**kwargs):
+        calls.append(kwargs["image_path"])
+        raise TimeoutError("unknown outcome")
+
+    budget = app.extensions["inktime_budget_service"]
+    provider = SimpleNamespace(name="benchmark", analyze=interrupted, estimate_cost=lambda *_: 0.01)
+    for name, error in (("first.jpg", TimeoutError), ("second.jpg", UnreconciledOperationError)):
+        image = tmp_path / name
+        image.write_bytes(b"synthetic")
+        with pytest.raises(error):
+            budget.call(provider, "analyze", model="test", image_path=image)
+    assert len(calls) == 1
+
+
 def test_paid_vision_overrun_blocks_diagnostic_repair(app):
     from tests.unit.test_provider_contracts import FakeContractProvider
     from inktime.app.services.provider_contracts import run_provider_contract

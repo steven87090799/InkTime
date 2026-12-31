@@ -69,13 +69,16 @@ class BoundedRenderCache:
         finally:
             os.close(fd)
 
-    def _read_png(self, path: Path, key: str) -> bytes:
+    def _read_png(self, path: Path, key: str, fingerprint: dict[str, Any]) -> bytes:
         limit = min(self.max_bytes, 32 * 1024 * 1024)
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
             payload = stream.read(limit + 1)
         if len(payload) > limit:
             raise ValueError("oversize PNG")
         with Image.open(BytesIO(payload)) as opened:
+            expected = fingerprint.get("render_settings", {}).get("output_dimensions")
+            if expected is not None and tuple(expected) != opened.size:
+                raise ValueError("cached dimensions disagree with render settings")
             binding = f"{key}:{opened.width}x{opened.height}"
             if (opened.format != "PNG" or max(opened.size) > 4096 or opened.width * opened.height > 8_000_000
                     or opened.info.get("InkTime") != binding):
@@ -97,7 +100,7 @@ class BoundedRenderCache:
                     path.unlink(missing_ok=True)
                     self._metrics["miss"] += 1
                     return None
-                payload = self._read_png(path, key)
+                payload = self._read_png(path, key, fingerprint)
                 with Image.open(BytesIO(payload)) as opened:
                     image = opened.convert("RGB")
                 os.utime(path, None, follow_symlinks=False)
@@ -125,7 +128,7 @@ class BoundedRenderCache:
                     path.unlink(missing_ok=True)
                     self._metrics["miss"] += 1
                     return None
-                payload = self._read_png(path, key)
+                payload = self._read_png(path, key, fingerprint)
                 os.utime(path, None, follow_symlinks=False)
             except (OSError, UnidentifiedImageError, ValueError, Image.DecompressionBombError, SyntaxError):
                 path.unlink(missing_ok=True)

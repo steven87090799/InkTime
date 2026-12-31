@@ -1,3 +1,5 @@
+# Development only. LAN access and insecure HTTP are intentional for physical device tests.
+# Do not include this override in NAS or production deployments.
 services:
   inktime-web:
     environment:

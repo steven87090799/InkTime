@@ -2200,6 +2200,17 @@ class PhotoRepository:
             )
             return True
 
+    def renew_ai_cache_reservation(self, cache_key: str, owner_id: str, lease_seconds: int) -> bool:
+        """Extend only the current owner under the paid operation lock."""
+        with self.database.transaction() as connection:
+            now = datetime.now(timezone.utc)
+            until = now + timedelta(seconds=max(5, lease_seconds))
+            return connection.execute(
+                "UPDATE ai_cache_reservations SET lease_until=?,updated_at=? "
+                "WHERE cache_key=? AND owner_id=? AND status='reserved'",
+                (until.isoformat(), now.isoformat(), cache_key, owner_id),
+            ).rowcount == 1
+
     def finish_ai_cache_reservation(self, cache_key: str, owner_id: str, *, error: str | None = None) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self.database.session() as connection:

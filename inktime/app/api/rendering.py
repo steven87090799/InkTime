@@ -39,6 +39,7 @@ from inktime.app.services.rendering import (
 from inktime.app.services.render_cache import RENDERER_VERSION
 from inktime.app.domain.analysis.execution_mode import execution_mode
 from inktime.app.domain.rendering.content_mode import content_mode
+from inktime.app.domain.rendering.manifest_io import read_release_manifest
 
 
 bp = Blueprint("rendering", __name__)
@@ -340,8 +341,8 @@ def _latest_virtual_manifest(profile_key: str) -> dict:
     if not manifest_path.is_file():
         abort(404, description="找不到虛擬墨水屏發布 Manifest")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        manifest = read_release_manifest(manifest_path)
+    except (OSError, ValueError):
         abort(500, description="DEVICE-002 發布 Manifest 無法讀取")
     if (
         manifest.get("release_id") != release_id

@@ -1,0 +1,13 @@
+{
+  "reviewed_inputs": {
+    "native/build.sh": "d3a556d6eebdaab61d1de7afe723dd8a1a0e5b06143a8cb33bd1ba4ec91e8103",
+    "native/pillow.patch": "7f93dbdc93124edef5b7d0479d6822861910a1da7ae09d92a2c676ee6679d59f",
+    "native/sqlite.patch": "a0e30633883fe2517c31988047ca05ee1899751b4d68096fccb736a814be82de",
+    "debian_sqlite_evidence.json": "f990d78ab7ed753ef7c3e17ee2898b041fac3f8d4aa327eecf88bfccf1dc0149"
+  },
+  "review_by": "2027-01-31",
+  "scope": "Review reminder aligned with check_audit.py. Inventory only, no scan exemption.",
+  "debian_archive": "debian_sqlite_evidence.json only covers Debian sqlite3 3.54.1-1. It does not attest the 3.55.0-0inktime1 backport.",
+  "pillow": "https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08",
+  "sqlite_source": "https://github.com/sqlite/sqlite/commit/65ceee7c97b1ec3db2c2e76a78f3c254abc1d473"
+}

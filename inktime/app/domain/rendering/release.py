@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - production containers are Linux/POSIX.
 
 from PIL import Image
 
+from .manifest_io import encode_release_manifest, read_release_manifest
 from .palette import DisplayProfile, encode_image, get_display_profile, quantization_parameters
 from .text_mask import render_plan_text_mask
 
@@ -296,7 +297,7 @@ class AtomicReleasePublisher:
                 # Additive metadata: device payload readers continue to use files.
                 if "photo_orientations" in metadata:
                     manifest["photo_orientations"] = metadata["photo_orientations"]
-            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            manifest_bytes = encode_release_manifest(manifest)
             (temporary / "manifest.json").write_bytes(manifest_bytes)
             for path in temporary.iterdir():
                 with path.open("rb") as stream:
@@ -329,7 +330,7 @@ class AtomicReleasePublisher:
             try:
                 if manifest_path.parent.is_symlink() or manifest_path.is_symlink():
                     continue
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest = read_release_manifest(manifest_path)
                 if (
                     not isinstance(manifest, dict)
                     or str(manifest.get("release_id") or "") != manifest_path.parent.name
@@ -864,9 +865,7 @@ class AtomicReleasePublisher:
                 ],
                 "render_options": dict(metadata, linear_light=bool(linear_light)),
             }
-            (temporary / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            (temporary / "manifest.json").write_bytes(encode_release_manifest(manifest))
             for path in temporary.iterdir():
                 with path.open("rb") as stream:
                     os.fsync(stream.fileno())
@@ -899,7 +898,7 @@ class AtomicReleasePublisher:
         ):
             raise ValueError("RENDER-010 Release Manifest 不存在")
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = read_release_manifest(manifest_path)
         except json.JSONDecodeError as exc:
             raise ValueError("RENDER-010 Release Manifest 無法解析") from exc
         if not isinstance(manifest, dict):

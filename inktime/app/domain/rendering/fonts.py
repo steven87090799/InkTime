@@ -207,9 +207,15 @@ class FontManager:
     def missing_characters(font_path: Path, text: str) -> list[str]:
         with TTFont(font_path, fontNumber=0, lazy=True) as font:
             cmap = font.getBestCmap() or {}
-        return sorted(
-            {character for character in text if not character.isspace() and ord(character) not in cmap}
-        )
+            candidates = {character for character in text if not character.isspace()}
+            missing = {char for char in candidates if cmap.get(ord(char)) in (None, ".notdef")}
+            if "glyf" in font and "loca" in font:
+                offsets = font["loca"].locations
+                for char in candidates - missing:
+                    index = font.getGlyphID(cmap[ord(char)])
+                    if index + 1 >= len(offsets) or offsets[index] == offsets[index + 1]:
+                        missing.add(char)
+        return sorted(missing)
 
     @staticmethod
     def family_and_version(font_path: Path) -> tuple[str, str]:

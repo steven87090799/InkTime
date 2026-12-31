@@ -167,7 +167,14 @@ class DisplayHistoryRepository:
                     ORDER BY h.displayed_at DESC,h.id DESC LIMIT ? OFFSET ?""",  # noqa: S608 -- fixed clauses
                     [*params, size, (number - 1) * size],
                 ).fetchall()
-            items = [{**dict(row), "confirmed": row["selection_method"] == "device_queue_ack"} for row in rows]
+            items = []
+            for row in rows:
+                confirmed = row["selection_method"] == "device_queue_ack"
+                items.append({
+                    **dict(row), "confirmed": confirmed,
+                    "confirmed_at": row["displayed_at"] if confirmed else None,
+                    "published_at": None if confirmed else row["displayed_at"],
+                })
         else:
             if target_date:
                 clauses.append("r.target_date=?")

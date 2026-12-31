@@ -2,6 +2,7 @@
 
 #include <mbedtls/x509_crt.h>
 #include <ctype.h>
+#include <time.h>
 
 #include <lwip/inet.h>
 #include <lwip/ip4_addr.h>
@@ -96,7 +97,20 @@ bool validCa(const String &ca) {
       &certificate,
       reinterpret_cast<const unsigned char*>(ca.c_str()),
       ca.length() + 1U);
-  const bool valid = result == 0 && certificate.raw.p != nullptr && certificate.raw.len > 0U;
+  bool valid = result == 0 && certificate.raw.p != nullptr && certificate.raw.len > 0U;
+  // The portal can accept a trust anchor before first clock sync. Recheck
+  // every anchor on every HTTPS use without disabling TLS peer verification.
+  const bool clockSet = time(nullptr) >= static_cast<time_t>(1700000000);
+  for (const mbedtls_x509_crt* crt = &certificate; valid && crt != nullptr; crt = crt->next) {
+#if defined(MBEDTLS_PRIVATE)
+    valid = crt->MBEDTLS_PRIVATE(ca_istrue) != 0;
+#else
+    valid = crt->ca_istrue != 0;
+#endif
+    valid = valid && mbedtls_x509_crt_check_key_usage(crt, MBEDTLS_X509_KU_KEY_CERT_SIGN) == 0;
+    if (clockSet && (mbedtls_x509_time_is_future(&crt->valid_from)
+                     || mbedtls_x509_time_is_past(&crt->valid_to))) valid = false;
+  }
   mbedtls_x509_crt_free(&certificate);
   return valid;
 }

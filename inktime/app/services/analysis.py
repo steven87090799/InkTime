@@ -69,6 +69,10 @@ from inktime.app.services.usage_periods import usage_periods
 
 
 
+class CacheReservationLost(TimeoutError):
+    """Another worker owns this request. Do not fall back to another provider."""
+
+
 class AnalysisDisabledError(RuntimeError):
     """Frozen disabled jobs must never create a new analysis record."""
 
@@ -1067,6 +1071,7 @@ class PhotoAnalysisService:
             with image_factory() as image:
                 result, raw, cost, usage, latency, checkpoint_reused = self._perform_uncached_model_call(
                     cache_reader=get_cache, fresh_generation=is_force_generation,
+                    reservation=(cache_key, owner_id, reservation_lease_seconds),
                     provider=provider,
                     selected_channel=selected_channel,
                     image=image,
@@ -1098,6 +1103,9 @@ class PhotoAnalysisService:
                         "analysis_spec_json": canonical_json(analysis_spec) if analysis_spec is not None else None,
                     },
                 )
+        except CacheReservationLost as exc:
+            self._trace_write("complete_run", trace_id, status="FAILED", error_message=str(exc))
+            raise
         except Exception as exc:
             self.photos.finish_ai_cache_reservation(cache_key, owner_id, error=str(exc))
             if getattr(exc, "code", None) == SavedModelResultAvailableError.code and request_definitely_not_sent(exc):
@@ -1204,7 +1212,7 @@ class PhotoAnalysisService:
             trace_id,
         )
 
-    def _perform_uncached_model_call(self, *, cache_reader=None, fresh_generation=None, **kwargs):
+    def _perform_uncached_model_call(self, *, cache_reader=None, fresh_generation=None, reservation=None, **kwargs):
         with self.photos.database.operation_lock(paid_operation_lock_name(kwargs["content_sha256"])):
             # A previous owner can finish while this caller waits for the paid lock.
             # Recheck here even on force, using the generation seen before waiting.
@@ -1212,6 +1220,8 @@ class PhotoAnalysisService:
                 latest = cache_reader()
                 if latest is not None and fresh_generation(latest):
                     return validate_analysis_result(latest["result"]), str(latest["raw_json"]), 0.0, Usage(), 0, True
+            if reservation is not None and not self.photos.renew_ai_cache_reservation(*reservation):
+                raise CacheReservationLost("AI-CACHE-001 其他工作已接手，未再次送出照片")
             return self._perform_uncached_model_call_locked(**kwargs)
 
     def _perform_uncached_model_call_locked(

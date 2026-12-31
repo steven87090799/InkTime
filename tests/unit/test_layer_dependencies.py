@@ -10,7 +10,15 @@ def _dependencies(root: Path) -> set[str]:
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
-                    modules = [node.module or ""]
+                    base = node.module or ""
+                    if node.level:
+                        package = path.parent.relative_to(root).parts
+                        base = ".".join(filter(None, (*package[:len(package) + 1 - node.level], base)))
+                    base = base.removeprefix("inktime.app.")
+                    if base in {"services", "repositories", "providers"}:
+                        modules = [base + "." + alias.name for alias in node.names]
+                    else:
+                        modules = [base]
                 elif isinstance(node, ast.Import):
                     modules = [alias.name for alias in node.names]
                 else:
@@ -65,3 +73,16 @@ def test_no_new_direct_data_or_provider_dependencies():
     }
     unexpected = _dependencies(root) - existing
     assert not unexpected, sorted(unexpected)
+
+
+def test_layer_guard_covers_delayed_relative_and_package_imports(tmp_path):
+    api = tmp_path / "api"
+    api.mkdir()
+    (api / "fixture.py").write_text(
+        "def delayed():\n    from ..repositories import photos\n    from inktime.app.providers import base\n",
+        encoding="utf-8",
+    )
+    assert _dependencies(tmp_path) == {
+        "api/fixture.py -> repositories.photos",
+        "api/fixture.py -> providers.base",
+    }

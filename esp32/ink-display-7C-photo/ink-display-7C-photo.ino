@@ -5623,6 +5623,11 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
     return QueueDownloadResult::Failed;
   }
   const JsonArrayConst items = rawItems.as<JsonArrayConst>();
+  if (manifest["head_blocked"] | false) {
+    lastDeviceErrorCode = "DEVICE-QUEUE-BLOCKED";
+    lastDeviceErrorMessage = "佇列第一張暫時無法下載，保留目前畫面";
+    return QueueDownloadResult::Failed;
+  }
   if (items.size() == 0U) return QueueDownloadResult::EmptyOrUnsupported;
   if (items.size() > 14U) {
     lastDeviceErrorCode = "DEVICE-QUEUE-COUNT";

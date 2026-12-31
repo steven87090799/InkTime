@@ -659,3 +659,14 @@ def test_reconcile_does_not_promote_unactivated_publication(app):
     coordinator.reconcile()
     assert not (publisher.root / "latest").exists()
     assert not (publisher.root / "latest.safe_4c").exists()
+
+
+def test_gc_preserves_quarantine_without_commit_evidence(app):
+    publisher = app.extensions["inktime_release_publisher"]
+    coordinator = app.extensions["inktime_release_coordinator"]
+    release_id = _stage(publisher, "safe_4c")["release_id"]
+    quarantine = publisher.quarantine_release(release_id)
+    assert quarantine is not None
+    result = coordinator.gc_unreferenced_releases(retention_days=1, max_items=1)
+    assert result["deleted"] == 0
+    assert (quarantine / "manifest.json").is_file()

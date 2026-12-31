@@ -21,7 +21,7 @@
   <tr><th>Docker CPU quota</th><td>{{ diagnostics.cgroup.cpu_max or '無 cgroup v2 資料' }}</td></tr>
 </tbody></table></div></section>
 <section class="panel"><div class="table-wrap"><table><tbody>
-  <tr><th>資料庫</th><td>{{ diagnostics.database.bytes }} bytes；WAL {{ diagnostics.database.wal_bytes }} bytes；完整性 {{ diagnostics.database.integrity }}</td></tr>
+  <tr><th>資料庫</th><td>{{ diagnostics.database.bytes }} bytes；WAL {{ diagnostics.database.wal_bytes }} bytes{% if diagnostics.database.wal_large %}（超過 64 MiB，若持續增長請檢查長時間讀取的工作，請勿手動刪檔）{% endif %}；完整性 {{ diagnostics.database.integrity }}</td></tr>
   <tr><th>縮圖快取</th><td>{{ diagnostics.cache_bytes }} bytes{% if diagnostics.cache_size_cached %}（使用快取值）{% endif %}</td></tr>
   <tr><th>照片資料夾</th><td>{{ diagnostics.libraries.readable }}／{{ diagnostics.libraries.configured }} 可讀</td></tr>
   <tr><th>Provider</th><td>{{ diagnostics.providers_enabled }} 個已啟用（連線測試請到模型頁）</td></tr>

@@ -46,6 +46,9 @@ def test_trusted_lan_http_is_strictly_rfc1918_and_https_remains_verified():
     assert "secure_client_.setCACert(effective_ca_pem_.c_str());" in transport
     assert "const String ca = effectiveCa(ca_pem_);" not in transport
     assert "setInsecure" not in transport
+    for check in ("ca_istrue", "MBEDTLS_X509_KU_KEY_CERT_SIGN", "mbedtls_x509_time_is_past",
+                  "mbedtls_x509_time_is_future", "crt = crt->next"):
+        assert check in transport
 
 
 def test_device_save_reports_nvs_write_and_readback_failures_before_restart():
