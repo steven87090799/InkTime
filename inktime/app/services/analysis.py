@@ -10,6 +10,7 @@ import threading
 from uuid import uuid4
 from typing import Any, Callable
 
+from inktime.app.repositories.analysis_eligibility import content_only_exclusion
 from inktime.app.core.paths import safe_join
 from inktime.app.core.logging import log_event
 from inktime.app.domain.jobs.failure_policy import JobConfigurationError
@@ -839,6 +840,7 @@ class PhotoAnalysisService:
         provider_prompt_contract_sha256: str | None = None,
         analysis_spec: dict | None = None,
         force_recompute: bool = False,
+        manual_request: bool = False,
         _excluded_providers: set[str] | None = None,
         _trace_id: str | None = None,
     ) -> tuple[dict, str, float, bool, str, str, str, str, Usage, int, str | None]:
@@ -1067,6 +1069,7 @@ class PhotoAnalysisService:
                     trace_id=trace_id,
                     reuse_completed=not force_recompute,
                     operation_context={
+                        "manual_request": manual_request,
                         "analysis_fingerprint": analysis_fingerprint,
                         "analysis_spec_json": canonical_json(analysis_spec) if analysis_spec is not None else None,
                     },
@@ -1144,6 +1147,7 @@ class PhotoAnalysisService:
                     provider_prompt_contract_sha256=provider_prompt_contract_sha256,
                     analysis_spec=analysis_spec,
                     force_recompute=force_recompute,
+                    manual_request=manual_request,
                     _excluded_providers=excluded,
                     _trace_id=trace_id,
                 )
@@ -1701,9 +1705,10 @@ class PhotoAnalysisService:
             )
             return {"analysis": result, "stage": "local", "_actual_cost": 0}
 
-        if not bool(photo["eligible"]) or str(photo["exclusion_status"] or "") in {
+        content_candidate = content_only_exclusion(photo)
+        if not content_candidate and (not bool(photo["eligible"]) or str(photo["exclusion_status"] or "") in {
             "auto_excluded", "manually_excluded"
-        }:
+        }):
             result = validate_analysis_result(
                 self._prefilter_result(
                     photo, policy_settings=plan_prefilter, schema_version=plan_schema_version,
@@ -1747,17 +1752,13 @@ class PhotoAnalysisService:
         if provider_error is not None:
             raise provider_error
 
-        confirmed_screenshot = is_confirmed_screenshot(photo)
-        prefiltered = (
-            None
-            if (force_ai or self.settings is None) and not confirmed_screenshot
-            else self._prefilter_result(
-                photo, policy_settings=plan_prefilter, schema_version=plan_schema_version,
-            )
-        )
-        if prefiltered is not None:
-            prefilter_evaluation = self.prefilter_snapshot(photo, policy_settings=plan_prefilter)
-            result = validate_analysis_result(prefiltered)
+        prefilter_evaluation = self.prefilter_snapshot(photo, policy_settings=plan_prefilter)
+        classify_content = content_candidate or prefilter_evaluation["primary_reason"] == "screenshot"
+        if (not force_ai and self.settings is not None and prefilter_evaluation["excluded"]
+                and not (classify_content and self._allow_ai_for_photo(
+                    photo_id, force_ai=False, execution_policy=execution_policy, job_id=job_id,
+                ))):
+            result = validate_analysis_result(self._local_result(photo, schema_version=plan_schema_version))
             raw = json.dumps(result, ensure_ascii=False)
             result = self._save_result(
                 photo_id=photo_id,
@@ -1824,6 +1825,7 @@ class PhotoAnalysisService:
                 result, raw, cost, cache_hit, actual_provider, actual_model, request_fingerprint,
                 input_spec_json, _usage, _latency, ai_trace_id,
             ) = self._model_call(
+                manual_request=force_ai,
                 provider=provider,
                 image_factory=lambda: self.thumbnails.acquire_for_use(
                     source, sha, image_max_side, verify_source=True, source_verification=source_verification,

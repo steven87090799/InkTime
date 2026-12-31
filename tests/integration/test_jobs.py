@@ -238,6 +238,23 @@ def test_pause_rejects_pending_paused_and_terminal_jobs(app):
         service.pause(job_id)
 
 
+def test_failed_thread_dispatch_returns_entire_unstarted_claim(app, monkeypatch):
+    service, repository, job_id = create_job(app, 3)
+    service.start(job_id)
+    calls = []
+    worker = BoundedJobWorker(repository, calls.append, concurrency=3)
+
+    def fail_submit(*args, **kwargs):
+        raise RuntimeError("no threads available")
+
+    monkeypatch.setattr("inktime.app.workers.job_worker.ThreadPoolExecutor.submit", fail_submit)
+    worker.run_job(job_id)
+    assert not calls
+    items = repository.list_items(job_id)
+    assert len(items) == 3
+    assert all(row["status"] == "pending" and row["attempts"] == 0 for row in items)
+
+
 def test_worker_never_submits_all_items_at_once(app):
     service, repository, job_id = create_job(app, 250)
     service.start(job_id)

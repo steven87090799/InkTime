@@ -1074,7 +1074,14 @@ def test_migration_44_backfills_missing_device_008_warning_idempotently(monkeypa
 
     with database.transaction() as connection:
         connection.execute("DELETE FROM schema_migrations WHERE version=44")
-    assert migrate(database) == [44]
+    with pytest.raises(MigrationError, match="MIGRATION-004"):
+        migrate(database)
+    # Test the released migration's idempotency separately from startup,
+    # which must not accept a hole in the migration history.
+    with database.transaction() as connection:
+        migration = next(item for item in MIGRATIONS if item.version == 44)
+        for statement in migration.statements:
+            connection.execute(statement)
     with database.session() as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM device_events WHERE device_id=? AND error_code='DEVICE-008'",

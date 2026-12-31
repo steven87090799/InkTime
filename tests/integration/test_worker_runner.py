@@ -326,7 +326,8 @@ def test_cloud_job_with_an_empty_frozen_route_fails_without_discovering_provider
     assert "尚未設定可用 Provider" in error["message"]
 
 
-def test_runner_uses_the_frozen_job_plan_after_settings_change(app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("disable_ai", [False, True])
+def test_runner_uses_the_frozen_job_plan_after_settings_change(app, tmp_path, monkeypatch, disable_ai):
     root = tmp_path / "photos"
     root.mkdir()
     Image.effect_noise((900, 600), 100).convert("RGB").save(root / "a.jpg")
@@ -368,14 +369,18 @@ def test_runner_uses_the_frozen_job_plan_after_settings_change(app, tmp_path, mo
         analysis_fingerprint=fingerprint(plan),
         analysis_spec=plan,
     )
-    settings.update("analysis.ai_mode", "off", changed_by="test", source_ip="127.0.0.1")
+    if disable_ai:
+        settings.update("analysis.ai_mode", "off", changed_by="test", source_ip="127.0.0.1")
     settings.update("model.analysis_model", "changed-after-queue", changed_by="test", source_ip="127.0.0.1")
     job_service.start(job_id)
 
     assert WorkerRunner(app).run_once() == 1
     assert app.extensions["inktime_job_repository"].get(job_id)["status"] == "completed"
     assert routed == [(route, plan["scoring_rules"])]
-    assert provider.calls and provider.calls[0]["model"] == plan["model"]
+    if disable_ai:
+        assert not provider.calls
+    else:
+        assert provider.calls and provider.calls[0]["model"] == plan["model"]
     with app.extensions["inktime_database"].session() as connection:
         row = connection.execute(
             "SELECT analysis_fingerprint,analysis_spec_json FROM photo_analysis WHERE photo_id=? ORDER BY id DESC LIMIT 1",
@@ -464,7 +469,7 @@ def test_release_requested_by_ui_runs_as_background_job(client, app, monkeypatch
     login(client)
     response = client.post(
         "/api/v1/releases",
-        json={"photo_ids": []},
+        json={},
         headers={"X-CSRF-Token": csrf(client)},
     )
     assert response.status_code == 202

@@ -143,7 +143,13 @@ class SchedulerRunner:
             "recover_stale",
             self.app.extensions["inktime_job_repository"].recover_stale,
         )
-        batch_poll_seconds = int(settings.get("batch.poll_seconds", 300))
+        def interval(key: str) -> int:
+            try:
+                return max(1, int(settings.get(key, 300)))
+            except (TypeError, ValueError, OverflowError):
+                return 300
+
+        batch_poll_seconds = interval("batch.poll_seconds")
         if time.monotonic() - self.last_batch_poll_at >= max(60, batch_poll_seconds):
             try:
                 self.app.extensions["inktime_batch_analysis_service"].enqueue_poll()
@@ -158,7 +164,7 @@ class SchedulerRunner:
                 )
             self.last_batch_poll_at = time.monotonic()
         notification_service = self.app.extensions["inktime_notification_service"]
-        scan_seconds = int(settings.get("notification.scan_seconds", 300))
+        scan_seconds = interval("notification.scan_seconds")
         if time.monotonic() - self.last_notification_scan_at >= scan_seconds:
             self._safe_step("notification_scan", notification_service.scan)
             self.last_notification_scan_at = time.monotonic()
@@ -174,7 +180,12 @@ class SchedulerRunner:
                 ),
             )
             self.last_notification_enqueue_at = time.monotonic()
-        zone = ZoneInfo(str(settings.get("general.timezone", "Asia/Taipei")))
+        try:
+            zone = ZoneInfo(str(settings.get("general.timezone", "Asia/Taipei")))
+        except (KeyError, ValueError):
+            # Never run a paid schedule at an invented time.
+            LOGGER.error("排程時區無效，暫緩依本地時間觸發的工作")
+            return
         now = datetime.now(zone)
         seasonal = self.app.extensions.get("inktime_seasonal_analysis_service")
         if seasonal is not None and seasonal.enabled() and time.monotonic() - self.last_seasonal_scan_at >= 300:

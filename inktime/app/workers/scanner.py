@@ -227,7 +227,14 @@ class PhotoScanner:
         if lock is None:
             raise RuntimeError("SCAN-005 此照片庫已有掃描進行中，請等待原工作完成")
         try:
+            self.repository.fail_interrupted_scans(canonical)
             return self._scan_locked(name, canonical, **options)
+        except Exception:
+            try:
+                self.repository.fail_interrupted_scans(canonical)
+            except Exception:
+                LOGGER.exception("無法標記中斷掃描，下次取得掃描鎖時重試")
+            raise
         finally:
             lock.close()  # flock releases on close or process exit; the lock file is retained.
 
@@ -479,7 +486,7 @@ class PhotoScanner:
                         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
                     ):
                         raise OSError("掃描期間檔案已變更")
-                    if classification == "incomplete" and stored.sha256 and features.sha256 != stored.sha256:
+                    if classification == "incomplete" and stored is not None and stored.sha256 and features.sha256 != stored.sha256:
                         classification = "changed"
                     prepared.append(
                         PreparedScanPhoto(

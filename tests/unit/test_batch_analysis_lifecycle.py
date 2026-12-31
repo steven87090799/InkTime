@@ -3586,3 +3586,22 @@ def test_poll_cannot_claim_while_sender_is_alive_after_lease_expiry(app, monkeyp
         assert not claims
     service.poll_due(limit=1)
     assert claims[0][0] == "slow-post"
+
+
+@pytest.mark.parametrize("reason", ["screenshot", "explicit_nudity", "sexualized_content", "adult_media_cover"])
+def test_display_exclusion_can_use_batch_without_price(app, tmp_path, reason):
+    photo_id = _prepare_photos(app, tmp_path, count=1)[0]
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+    with service.database.transaction() as connection:
+        connection.execute("DELETE FROM model_pricing WHERE provider_id='fake-batch'")
+        connection.execute(
+            "UPDATE photos SET eligible=0,exclusion_status='auto_excluded',reject_reason=?,"
+            "screenshot_likelihood=? WHERE id=?", (reason, int(reason == "screenshot"), photo_id),
+        )
+    result = service.submit(scope="sample", sample_count=1, created_by="tester")
+    assert len(result["batch_ids"]) == fake.upload_calls == fake.create_calls == 1
+    with service.database.session() as connection:
+        assert connection.execute("SELECT eligible FROM photos WHERE id=?", (photo_id,)).fetchone()[0] == 0
+        amount = connection.execute("SELECT amount FROM budget_reservations WHERE state='active'").fetchone()[0]
+    assert amount == pytest.approx(float(service.settings.get("budget.unknown_request_reserve")))

@@ -426,14 +426,14 @@ class Database:
         return lock
 
     @contextmanager
-    def operation_lock(self, name: str):
+    def operation_lock(self, name: str, *, shared: bool = False):
         """Serialize controls with external submissions without holding SQLite open."""
         if not re.fullmatch(r"[a-z0-9-]+", name):
             raise ValueError("invalid database operation lock name")
         lock_path = Path(f"{self.path}.{name}.lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+b") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             yield
 
     def try_acquire_operation_lock(self, name: str, *, shared: bool = False) -> IO[bytes] | None:

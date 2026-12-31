@@ -142,8 +142,14 @@ def test_media_enumeration_does_not_hit_python_recursion_limit(tmp_path, monkeyp
                                 is_dir=lambda **_kwargs: not leaf,
                                 is_file=lambda **_kwargs: leaf)
         return nullcontext(iter([entry]))
-    monkeypatch.setattr("inktime.app.workers.scanner.os.scandir", scandir)
-    rows = list(iter_media(tmp_path))
+    # The synthetic directories need distinct identities for cycle detection.
+    with monkeypatch.context() as patch:
+        patch.setattr("inktime.app.workers.scanner.os.scandir", scandir)
+        patch.setattr(type(tmp_path), "lstat", lambda path: SimpleNamespace(
+            st_dev=1, st_ino=str(path).count("/nested") + 1,
+        ))
+        patch.setattr(type(tmp_path), "is_symlink", lambda path: False)
+        rows = list(iter_media(tmp_path))
     assert len(rows) == 1 and rows[0][1] == "image"
     assert str(rows[0][0]).count("/nested") == 1200
 

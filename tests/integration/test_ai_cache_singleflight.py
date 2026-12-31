@@ -42,7 +42,7 @@ def test_fallback_cache_tracks_selected_channel_behavior_revision(app, tmp_path,
     monkeypatch.setattr(service, "_perform_uncached_model_call", external_call)
     image = tmp_path / "synthetic.jpg"
     Image.new("RGB", (64, 64), "orange").save(image)
-    parameters = dict(provider=router, image_factory=lambda: nullcontext(image),
+    parameters = dict(provider=router, manual_request=True, image_factory=lambda: nullcontext(image),
                       model="vision", detail="high", stage="single", job_id=None,
                       photo_id=photo_id, content_sha256=photo["sha256"], schema_kind="full",
                       caption_controls=None, prompt_version="test-v5", vision_input={"max_side": 1024},

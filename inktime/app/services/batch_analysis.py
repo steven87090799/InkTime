@@ -23,6 +23,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Iterable, Literal, Mapping
 from uuid import uuid4
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL, content_only_exclusion
 from inktime.app.core.paths import safe_join
 from inktime.app.core.logging import log_event
 from inktime.app.domain.analysis.json_repair import extract_json_value
@@ -38,7 +39,6 @@ from inktime.app.domain.analysis.plan import SCHEMA_VERSION, provider_prompt_con
 from inktime.app.domain.analysis.schema import validate_model_response
 from inktime.app.domain.analysis.execution_mode import execution_mode, permits_manual_ai
 from inktime.app.domain.photos.formats import assert_source_content
-from inktime.app.domain.photos.quality_policy import is_confirmed_screenshot
 from inktime.app.domain.analysis.plan import FULL_ANALYSIS_TOKEN_CAP, analysis_output_token_cap
 from inktime.app.services.budgets import BudgetService
 from inktime.app.repositories.batch_result_staging import BatchResultStore
@@ -376,7 +376,7 @@ class BatchAnalysisService:
         return (
             f"""
             SELECT p.id,p.library_id,p.relative_path,p.sha256,p.favorite,p.eligible,
-                   p.exclusion_status,p.manual_override,p.file_size,p.width,p.height,p.format,
+                   p.exclusion_status,p.reject_reason,p.manual_override,p.file_size,p.width,p.height,p.format,
                    p.camera_make,p.camera_model,p.exif_json,p.gps_lat,p.gps_lon,p.blur_score,p.contrast,
                    p.overexposed_ratio,p.underexposed_ratio,p.screenshot_likelihood,
                    p.local_candidate_score,p.captured_at,p.created_at,l.root_path,
@@ -401,10 +401,8 @@ class BatchAnalysisService:
             FROM photos p JOIN libraries l ON l.id=p.library_id
             LEFT JOIN photo_locations pl ON pl.photo_id=p.id AND pl.content_sha256=p.sha256
             LEFT JOIN photo_manual_dates md ON md.photo_id=p.id AND md.content_sha256=p.sha256
-            WHERE l.enabled=1 AND p.lifecycle_status='active' AND p.eligible=1
+            WHERE l.enabled=1 AND p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL}
               AND NOT {reserved_analysis_sql()}
-              AND COALESCE(p.never_upload,0)=0
-              AND COALESCE(p.exclusion_status,'')!='manually_excluded'
               AND COALESCE(p.sha256,'')!=''
               AND p.local_features_status='complete'
               AND NOT EXISTS (
@@ -552,14 +550,11 @@ class BatchAnalysisService:
         vision_input["reasoning_effort"] = str(plan["reasoning_effort"])
         use_caption_context = observation_caption_enabled(plan["prompt_version"])
         def candidates_with_cache():
-            nonlocal confirmed_screenshot_excluded
             for page in self._candidate_pages(query, parameters, seed=seed, limit=scan_limit):
                 prepared = []
                 for photo in page:
-                    if is_confirmed_screenshot(photo):
-                        confirmed_screenshot_excluded += 1
-                        continue
-                    if self.analysis.prefilter_snapshot(photo, policy_settings=policy_settings)["excluded"]:
+                    local = self.analysis.prefilter_snapshot(photo, policy_settings=policy_settings)
+                    if local["excluded"] and local["primary_reason"] != "screenshot" and not content_only_exclusion(photo):
                         continue
                     try:
                         source = safe_join(Path(str(photo["root_path"])), str(photo["relative_path"]), decode_url=False)
@@ -1135,18 +1130,13 @@ class BatchAnalysisService:
             ).fetchone():
                 raise BatchLifecycleError("相同照片已有其他 Batch 付費證據；請從原批次／完整備份恢復結果或先對帳", "BATCH-PAID-OPERATION-HOLD")
             blocked = connection.execute(
-                "SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id "
+                "SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id "  # noqa: S608 -- fixed policy
                 "LEFT JOIN libraries l ON l.id=p.library_id "
                 "WHERE i.batch_id=? AND (p.id IS NULL OR COALESCE(l.enabled,0)<>1 OR p.never_upload<>0 OR p.lifecycle_status<>'active' "
-                "OR p.eligible<>1 OR p.exclusion_status NOT IN ('eligible','manually_restored') "
+                f"OR NOT {AI_ELIGIBLE_SQL} "
                 "OR COALESCE(p.sha256,'')<>i.content_sha256) LIMIT 1",
                 (batch_id,),
             ).fetchone()
-            if any(is_confirmed_screenshot(dict(photo)) for photo in connection.execute(
-                "SELECT p.relative_path,p.exif_json,p.screenshot_likelihood FROM analysis_batch_items i "
-                "JOIN photos p ON p.id=i.photo_id WHERE i.batch_id=?", (batch_id,),
-            )):
-                raise BatchLifecycleError("分片含已確認的截圖，未送出", "BATCH-INPUT-002")
             batch = connection.execute("SELECT job_id FROM analysis_batches WHERE id=?", (batch_id,)).fetchone()
             job = connection.execute("SELECT status,settings_json FROM jobs WHERE id=?", (batch["job_id"],)).fetchone() if batch and batch["job_id"] else None
             if job and json.loads(job["settings_json"]).get("complementary_lane") == "openai_backfill":
@@ -1234,7 +1224,8 @@ class BatchAnalysisService:
             batch=True,
         )
         if quote is None or not 0 < quote < float("inf"):
-            raise BatchLifecycleError("Batch 價格不完整，請先核對", "BATCH-COST-UNKNOWN")
+            # Missing prices do not veto submission. Reserve without inventing a bill.
+            return max(0.01, float(limits["budget.unknown_request_reserve"]))
         return quote
 
     def _submit_one_guarded(self, batch_id: str, plan: dict[str, Any]) -> None:
@@ -1284,15 +1275,16 @@ class BatchAnalysisService:
                 input_file_bytes = input_path.stat().st_size
                 upload_method = provider.upload_batch_file
                 parameters = inspect.signature(upload_method).parameters
-                self._assert_submission_allowed(batch_id)
-                if "remote_filename" in parameters or any(
-                    parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-                ):
-                    input_file_id = upload_method(
-                        input_path, remote_filename=f"inktime-batch-{batch_id}.jsonl"
-                    )
-                else:  # compatibility with older test and third-party providers
-                    input_file_id = upload_method(input_path)
+                with self.database.operation_lock("batch-upload-privacy", shared=True):
+                    self._assert_submission_allowed(batch_id)
+                    if "remote_filename" in parameters or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+                    ):
+                        input_file_id = upload_method(
+                            input_path, remote_filename=f"inktime-batch-{batch_id}.jsonl"
+                        )
+                    else:  # compatibility with older test and third-party providers
+                        input_file_id = upload_method(input_path)
                 if not isinstance(input_file_id, str) or not input_file_id:
                     raise BatchLifecycleError("上傳回應缺少 file id", "BATCH-UPLOAD-UNKNOWN")
                 accepted_file_id = input_file_id
@@ -1316,17 +1308,18 @@ class BatchAnalysisService:
             if provider is None:
                 provider = self._provider(str(current["provider_id"]), plan)
             reserve_shard()
-            self._assert_submission_allowed(batch_id)
-            if not self._cleanup_identity_matches(dict(current))[0]:
-                raise BatchLifecycleError("帳戶已變更，停止建立批次", "BATCH-RETRY-IDENTITY")
-            remote = provider.create_batch(
-                str(current["input_file_id"]),
-                completion_window="24h",
-                metadata={"inktime_batch_id": batch_id, "inktime_version": "batch-lifecycle-v1"},
-                output_expires_after_seconds=int(
-                    self.settings.get("batch.output_expires_after_seconds", 86400)
-                ),
-            )
+            with self.database.operation_lock("batch-upload-privacy", shared=True):
+                self._assert_submission_allowed(batch_id)
+                if not self._cleanup_identity_matches(dict(current))[0]:
+                    raise BatchLifecycleError("帳戶已變更，停止建立批次", "BATCH-RETRY-IDENTITY")
+                remote = provider.create_batch(
+                    str(current["input_file_id"]),
+                    completion_window="24h",
+                    metadata={"inktime_batch_id": batch_id, "inktime_version": "batch-lifecycle-v1"},
+                    output_expires_after_seconds=int(
+                        self.settings.get("batch.output_expires_after_seconds", 86400)
+                    ),
+                )
             remote_created = True
             remote_id = remote.get("id")
             if not isinstance(remote_id, str) or not remote_id:
@@ -1509,9 +1502,10 @@ class BatchAnalysisService:
             analysis_fingerprint=analysis_fp,
             provider_id=provider_id,
         )
-        if estimate["estimated_cost"] is None:
-            raise BatchLifecycleError("Batch 模型價格不完整，無法安全估算成本；請先補齊 input/cached/output 定價", "BATCH-COST-UNKNOWN")
-        if budget_limit is not None and estimate["estimated_cost"] > float(budget_limit):
+        projected = estimate["estimated_cost"]
+        if projected is None:
+            projected = len(candidates) * max(0.01, float(self.settings.get("budget.unknown_request_reserve", 0.25)))
+        if budget_limit is not None and projected > float(budget_limit):
             raise BatchLifecycleError("整批估算成本超過 Job Budget，未提交任何分片", "BATCH-BUDGET-001")
         batch_id = str(uuid4())
 

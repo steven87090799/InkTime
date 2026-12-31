@@ -13,7 +13,7 @@ import hashlib
 from inktime.app.repositories.usage import UsageRepository
 from inktime.app.repositories.settings import SettingsRepository
 from inktime.app.services.usage_periods import usage_periods
-from inktime.app.services.openai_budget import OpenAIBudget, OpenAIBudgetExceeded
+from inktime.app.services.openai_budget import OpenAIBudget
 
 
 class BudgetExceeded(RuntimeError):
@@ -238,9 +238,9 @@ class BudgetService:
                     raise BudgetExceeded("未決請求的預留金額不可改寫")
                 return
             limits = self.settings.get_many(
-                ["budget.daily_stop", "budget.monthly_stop", "budget.photo_max", "budget.max_tokens"],
+                ["budget.daily_stop", "budget.monthly_stop", "budget.photo_max", "budget.max_tokens", "budget.unknown_request_reserve"],
                 defaults={"budget.daily_stop": 10, "budget.monthly_stop": 100, "budget.photo_max": .25,
-                          "budget.max_tokens": 8000}, fresh=True,
+                          "budget.max_tokens": 8000, "budget.unknown_request_reserve": .25}, fresh=True,
             )
             if photo_id and job_id:
                 job = connection.execute(
@@ -313,10 +313,6 @@ class BudgetService:
             model, Usage(input_tokens=max(8000, int(self.settings.get("budget.max_tokens", 8000))),
                          output_tokens=output_tokens),
         )
-        if ((estimate is None or not math.isfinite(estimate) or estimate <= 0)
-                and getattr(provider, "kind", None) == "openai" and self.openai.enabled()
-                and self.settings.get("analysis.openai_backfill_policy", "oldest") != "oldest"):
-            raise OpenAIBudgetExceeded("review", "請先確認此 OpenAI 模型的價格，才能使用每月額度")
         if estimate is not None and math.isfinite(estimate) and estimate > 0:
             return float(estimate)
         kind = getattr(provider, "kind", None)

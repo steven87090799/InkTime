@@ -246,12 +246,12 @@ class BillableOperationRepository:
                     mode = json.loads(mode_row[0])
                     if mode == "local_with_manual_ai":
                         manual = connection.execute(
-                            "SELECT 1 FROM jobs WHERE id=? AND json_extract(settings_json,'$.force_ai')=1 "
+                            "SELECT 1 FROM jobs WHERE id=? AND ?=1 "
                             "AND COALESCE(created_by,'') NOT IN ('','system') "
                             "AND json_extract(settings_json,'$.scheduled_task') IS NULL",
-                            (job_id,),
+                            (job_id, int((context or {}).get("manual_request") is True)),
                         ).fetchone()
-                        if backfill or not manual:
+                        if backfill or not (manual or (job_id is None and (context or {}).get("manual_request") is True)):
                             raise ValueError("目前僅允許手動 AI，未送出背景請求")
                     elif mode not in {"automatic_ai", "seasonal_ai"}:
                         raise ValueError("目前設定不允許新的模型請求")

@@ -273,3 +273,20 @@ def test_exact_transport_evidence_is_saved_once_with_callback_fallback(app, tmp_
                                  (operation,)).fetchone()
     assert json.loads(row["request_json"]) == {"model": "fixture", "messages": []}
     assert row["response_json"] == response.text
+
+
+def test_private_content_blocks_exact_copies_even_after_queue_selection(app):
+    database = app.extensions["inktime_database"]
+    original, copy = add_photos(app, 2)
+    repository = app.extensions["inktime_photo_repository"]
+    with database.transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=? WHERE id IN (?,?)", ("e" * 64, original, copy))
+    assert_upload_allowed(database.path, copy)
+    with database.transaction() as connection:
+        connection.execute("UPDATE photos SET never_upload=1 WHERE id=?", (original,))
+    assert not repository.active_eligible_requested_ids([copy], limit=1)
+    with pytest.raises(UploadNotAllowedError):
+        assert_upload_allowed(database.path, copy)
+    with database.transaction() as connection:
+        connection.execute("UPDATE photos SET sha256=? WHERE id=?", ("d" * 64, copy))
+    assert_upload_allowed(database.path, copy)

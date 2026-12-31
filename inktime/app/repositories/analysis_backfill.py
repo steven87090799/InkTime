@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL
 from inktime.app.repositories.analysis_reservations import AnalysisReservationConflict, reserved_analysis_sql
 from inktime.app.repositories.model_coverage import has_saved_model_result, remember_model_result, saved_model_result_sql
 
@@ -46,9 +47,7 @@ class AnalysisBackfillRepository:
                   AND rj.kind IN ('analysis','analysis_batch')) THEN 'running'
                 WHEN ({self.uncertain_sql()}) THEN 'unknown'
                 WHEN {saved_model_result_sql('p.sha256')} THEN 'completed'
-                WHEN COALESCE(p.never_upload,0)=1 OR p.eligible=0 OR
-                  p.exclusion_status IN ('auto_excluded','manually_excluded') OR
-                  COALESCE(p.screenshot_likelihood,0)>=0.95 THEN 'excluded'
+                WHEN NOT {AI_ELIGIBLE_SQL} THEN 'excluded'
                 WHEN {reserved_analysis_sql()} THEN 'queued'
                 WHEN EXISTS(SELECT 1 FROM analysis_backfill_tasks t WHERE t.content_sha256=p.sha256
                   AND t.status IN ('failed','unknown') AND COALESCE(t.error_code,'')<>'DAILY-DEFERRED') OR EXISTS(

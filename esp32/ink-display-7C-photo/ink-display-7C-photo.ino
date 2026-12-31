@@ -1991,9 +1991,17 @@ static bool persistPendingQueueAck(const PendingQueueAck &pending) {
       // Terminal display evidence is the last class allowed to leave the
       // bounded journal.  If every entry is terminal, retain a visible
       // diagnostic while making the bounded forward-progress decision.
+      // Preserve successful displays for server history. Keep the newest
+      // failure too when possible, even during a prolonged outage.
       evictionIndex = 0U;
+      for (uint8_t index = 0; index < count; ++index) {
+        if (current[index].event == inktime::QueueEvent::DisplayFailed) {
+          evictionIndex = index;
+          break;
+        }
+      }
       lastDeviceErrorCode = "DEVICE-QUEUE-ACK-JOURNAL-OVERFLOW";
-      lastDeviceErrorMessage = "ACK journal 已滿，最舊 terminal display evidence 已淘汰";
+      lastDeviceErrorMessage = "ACK 日誌已滿，已優先保留成功顯示紀錄";
     } else {
       lastDeviceWarningCode = "DEVICE-QUEUE-ACK-JOURNAL-COMPACTED";
       lastDeviceWarningMessage = "ACK journal 已滿，已優先淘汰可重建的 non-terminal ACK";

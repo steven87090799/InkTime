@@ -34,7 +34,6 @@ from inktime.app.domain.analysis.scoring import (
 )
 from inktime.app.domain.photos.quality_policy import (
     evaluate_local_quality,
-    is_confirmed_screenshot,
     local_candidate_score,
 )
 from inktime.app.web.access import administrator_required, login_required
@@ -115,10 +114,6 @@ def _queue_ai(
     )
     if not selected:
         raise ValueError("沒有符合資格且可送入 AI 的照片")
-    screenshot_ids = _repository().confirmed_screenshot_ids(selected)
-    selected = [photo_id for photo_id in selected if photo_id not in screenshot_ids]
-    if not selected:
-        raise ValueError("已確認為截圖；為保護隱私與額度，禁止送入 AI 模型")
     selected = _repository().active_eligible_requested_ids(selected, limit=len(selected))
     if not selected:
         raise ValueError("已排除的照片禁止送入 AI；請先明確恢復照片，再執行分析")
@@ -158,7 +153,7 @@ def _queue_ai(
     return {
         "id": job_id,
         "queued": len(selected),
-        "screenshot_excluded": len(screenshot_ids),
+        "screenshot_excluded": 0,
         "detail_url": f"/jobs/{job_id}",
     }
 
@@ -328,8 +323,9 @@ def excluded_photos_page():
     rows = [dict(row) for row in repository.search_exclusions(**filters, limit=201, offset=(page - 1) * 200)]
     has_next = len(rows) > 200
     rows = rows[:200]
+    allowed_ids = set(repository.active_eligible_requested_ids([row["id"] for row in rows], limit=200))
     for row in rows:
-        row["ai_blocked"] = is_confirmed_screenshot(row)
+        row["ai_blocked"] = row["id"] not in allowed_ids
     reasons = repository.exclusion_reasons()
     if filters["reason"] and filters["reason"] not in reasons:
         reasons = sorted([*reasons, filters["reason"]])

@@ -62,7 +62,7 @@ def _filename_tokens(relative_path: str) -> set[str]:
 def is_confirmed_screenshot(row: Mapping[str, Any]) -> bool:
     """Return true only for explicit, high-confidence screenshot evidence.
 
-    This predicate is also used at the final AI send boundary.  It deliberately
+    This predicate protects display selection, not AI classification. It deliberately
     excludes heuristic-only screen dimensions so an ordinary camera photo is
     never blocked solely because it happens to share a phone aspect ratio.
     """

@@ -33,7 +33,7 @@
     <button class="primary">儲存人工修正</button>
   </form>
   <div class="photo-privacy-row">
-    <div><h3>模型上傳隱私</h3><p><code>never_upload</code> 只阻止未來上傳，不會刪除既有分析或影響照片顯示。</p></div>
+    <div><h3>模型上傳隱私</h3><p><code>never_upload</code> 只阻止未來上傳，不會刪除既有分析或影響照片顯示。內容完全相同的副本也會受保護，直到所有副本都解除禁止。</p></div>
     <label><input id="never-upload" type="checkbox" {% if photo.never_upload %}checked{% endif %}> 永不上傳此照片至模型</label>
     <button id="save-never-upload" class="secondary" type="button">儲存上傳隱私</button>
   </div>
@@ -157,7 +157,7 @@
     <article class="{{ 'has-alert' if prefilter.defect_count else '' }}"><span>命中規則</span><strong>{{ prefilter.defect_count }} 項</strong><small>{{ '請查看下方紅色規則' if prefilter.defect_count else '沒有規則達到門檻' }}</small></article>
     <article class="{{ 'has-alert' if prefilter.excluded else '' }}"><span>最終判斷</span><strong>{{ prefilter.decision_label }}</strong><small>{{ prefilter.reason_label }}</small></article>
   </div>
-  <p class="prefilter-summary">明確截圖即使是最愛、手動要求或停用預篩仍受限制。啟用低品質規則時，短邊小於 {{ prefilter.thresholds.short_edge }} px 可直接排除。嚴重模糊需同時低對比，其他組合門檻見下方；疑似缺陷保留供參考，不降低 AI 選片分。{% if prefilter.favorite_bypass %}這張照片的人工保護適用於可調規則。{% endif %}</p>
+  <p class="prefilter-summary">截圖可送模型分析，會同時參考本機與模型結果決定是否顯示。啟用低品質規則時，短邊小於 {{ prefilter.thresholds.short_edge }} px 可直接排除。嚴重模糊需同時低對比，其他組合門檻見下方；疑似缺陷保留供參考，不降低 AI 選片分。{% if prefilter.favorite_bypass %}這張照片的人工保護適用於可調規則。{% endif %}</p>
   <ul class="prefilter-rule-grid">
     {% for check in prefilter.checks %}
     <li class="prefilter-rule-card {{ 'is-hit' if check.hit and check.enabled else 'is-disabled' if not check.enabled else 'is-clear' }}">

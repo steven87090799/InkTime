@@ -1715,3 +1715,17 @@ def test_missing_backfill_scheduler_is_throttled_without_stopping_other_ticks(ap
     clock[0] += 240
     runner.tick()
     assert ensure.call_count == 2
+
+
+def test_config_change_preserves_due_cursor_and_bad_json_is_isolated(app):
+    _due_task(app, "incremental_scan")
+    _due_task(app, "ai_schedule")
+    repo = app.extensions["inktime_schedule_repository"]
+    before = repo.get("incremental_scan")
+    saved = repo.update("incremental_scan", {"timeout_seconds": 450}, "Asia/Taipei")
+    assert saved["next_run"] == before["next_run"]
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE scheduled_tasks SET config_json='[]' WHERE key='ai_schedule'")
+    due = {task["key"] for task in repo.due(datetime.now(timezone.utc))}
+    assert "incremental_scan" in due
+    assert "ai_schedule" not in due

@@ -4,6 +4,7 @@ from builtins import list as builtin_list
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -181,6 +182,11 @@ class ScheduledTaskRepository:
             config["candidate_years"] = list(config["candidate_years"])
         now = datetime.now(ZoneInfo(timezone))
         next_run = self._next_run(cron, now, weekdays, semantics=semantics).isoformat() if enabled else None
+        preserve_cursor = bool(
+            enabled and current["enabled"] and current["next_run"]
+            and not changed_cron and weekdays == current["weekdays"]
+            and start_time == current["start_time"] and semantics == current["cron_semantics"]
+        )
         values = (
             int(enabled),
             cron,
@@ -193,17 +199,20 @@ class ScheduledTaskRepository:
             self._bounded(
                 payload.get("retry_interval_seconds", current["retry_interval_seconds"]), 30, 86400
             ),
-            next_run,
+            current["retry_occurrence_at"] if preserve_cursor else None,
+            current["next_run"] if preserve_cursor else next_run,
             json.dumps({**config, "_cron_semantics": semantics}, ensure_ascii=False),
-            utc_now(),
-            key,
+            utc_now(), key, current["updated_at"], current["next_run"],
         )
         with self.database.session() as connection:
-            connection.execute(
+            updated = connection.execute(
                 """UPDATE scheduled_tasks SET enabled=?,cron=?,weekdays_json=?,start_time=?,window_start=?,window_end=?,
-                   timeout_seconds=?,retry_count=?,retry_interval_seconds=?,retry_occurrence_at=NULL,next_run=?,config_json=?,updated_at=? WHERE key=?""",
+                   timeout_seconds=?,retry_count=?,retry_interval_seconds=?,retry_occurrence_at=?,next_run=?,config_json=?,updated_at=?
+                   WHERE key=? AND updated_at=? AND next_run IS ?""",
                 values,
             )
+            if not updated.rowcount:
+                raise ValueError("排程已更新，請重新載入後再儲存")
         return self.get(key) or current
 
     def due(self, now: datetime) -> builtin_list[dict[str, Any]]:
@@ -215,7 +224,16 @@ class ScheduledTaskRepository:
                    ORDER BY julianday(next_run),key""",
                 (now.isoformat(),),
             ).fetchall()
-        return [self._row(row) for row in rows]
+        tasks = []
+        for row in rows:
+            try:
+                task = self._row(row)
+                if not isinstance(task["weekdays"], list):
+                    raise ValueError("invalid weekdays")
+                tasks.append(task)
+            except (ValueError, TypeError, AttributeError):
+                logging.getLogger(__name__).error("排程格式錯誤，略過本次執行 %s", row["key"])
+        return tasks
 
     def rebase_enabled_next_runs(
         self,

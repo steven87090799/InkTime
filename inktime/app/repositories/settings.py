@@ -292,8 +292,8 @@ SETTING_DEFINITIONS: dict[str, dict[str, Any]] = {
         "category": "本機預篩選",
         "default": True,
         "type": "boolean",
-        "description": "呼叫模型前先用本機特徵排除截圖與明顯低品質照片",
-        "risk": "最愛略過可調規則，明確截圖即使手動要求也不會送入模型；排除結果保留在照片分析紀錄且不會刪除原檔",
+        "description": "本機偵測截圖與明顯低品質照片",
+        "risk": "截圖仍會送入已啟用的模型，可能含私人資訊並產生費用。排除顯示不會刪除原檔",
         "restart": False,
     },
     "analysis.prefilter_screenshots": {

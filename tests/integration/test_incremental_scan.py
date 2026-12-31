@@ -252,3 +252,22 @@ def test_same_size_and_mtime_replacement_and_nas_trash(app, tmp_path):
     assert source.read_bytes() == expected
     with scanner.repository.database.session() as connection:
         assert connection.execute("SELECT sha256 FROM photos WHERE relative_path='photo.bmp'").fetchone()[0] == sha256(expected).hexdigest()
+
+
+def test_interrupted_scan_does_not_mark_photos_missing(app, tmp_path, monkeypatch):
+    root = tmp_path / "interrupt"
+    root.mkdir()
+    Image.new("RGB", (80, 60), "blue").save(root / "photo.bmp")
+    scanner, _ = make_scanner(app, tmp_path)
+    scanner.scan("interrupt", root, build_thumbnails=False)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("interrupted census")
+
+    monkeypatch.setattr(scanner.repository, "signatures_for_paths", fail)
+    with pytest.raises(RuntimeError, match="interrupted census"):
+        scanner.scan("interrupt", root, build_thumbnails=False)
+    with scanner.repository.database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scan_runs WHERE status='running'").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM scan_runs WHERE status='failed' AND full_census=0").fetchone()[0] == 1
+        assert connection.execute("SELECT lifecycle_status FROM photos WHERE relative_path='photo.bmp'").fetchone()[0] == "active"

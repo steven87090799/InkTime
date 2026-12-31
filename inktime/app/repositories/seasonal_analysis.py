@@ -9,8 +9,8 @@ from contextlib import nullcontext
 import hashlib
 import json
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL
 from inktime.app.domain.analysis.seasonal import seasonal_month_days
-from inktime.app.domain.photos.quality_policy import is_confirmed_screenshot
 from inktime.app.repositories.analysis_history import historical_model_sql
 from inktime.app.repositories.analysis_reservations import AnalysisReservationConflict, reserved_analysis_sql
 from inktime.app.repositories.model_coverage import saved_model_evidence_sql, saved_model_result_sql
@@ -22,10 +22,8 @@ def utc_now() -> str:
 
 class SeasonalAnalysisRepository:
     PAGE_SIZE = 500
-    ELIGIBLE = """p.lifecycle_status='active' AND p.eligible=1 AND l.enabled=1
-        AND p.exclusion_status NOT IN ('auto_excluded','manually_excluded')
-        AND p.never_display=0
-        AND COALESCE(p.never_upload,0)=0 AND p.local_features_status='complete'
+    ELIGIBLE = f"""p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL} AND l.enabled=1
+        AND p.never_display=0 AND p.local_features_status='complete'
         AND length(COALESCE(p.sha256,''))=64"""
 
     def __init__(self, database):
@@ -96,7 +94,7 @@ class SeasonalAnalysisRepository:
             page = []
             for row in rows:
                 item = dict(row)
-                if row["sha256"] != accepted_sha and not is_confirmed_screenshot(item):
+                if row["sha256"] != accepted_sha:
                     page.append(item)
                     accepted_sha = row["sha256"]
             after = (rows[-1]["sha256"], rows[-1]["id"])

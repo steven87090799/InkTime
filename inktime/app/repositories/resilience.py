@@ -899,6 +899,8 @@ class ResilienceRepository:
             ).fetchone()
             if not item:
                 raise PermissionError("QUEUE-002 Queue Item 不屬於此裝置")
+            if "release_id" in payload and str(payload["release_id"]) != str(item["release_id"]):
+                raise ValueError("QUEUE-005 ACK release_id 身分不一致")
             existing_event = connection.execute(
                 "SELECT device_id,payload_json FROM device_content_queue_events "
                 "WHERE queue_item_id=? AND event_type=? AND idempotency_key=?",
@@ -914,6 +916,9 @@ class ResilienceRepository:
                 if incoming_release and incoming_release != stored_release:
                     raise ValueError("QUEUE-005 ACK replay release_id 身分不一致")
                 for field in ("queue_version", "ack_mode", "event_epoch", "error_code"):
+                    # Legacy retries can omit the original display timestamp.
+                    if field == "event_epoch" and field not in payload:
+                        continue
                     if stored_payload.get(field) != payload.get(field):
                         raise ValueError("QUEUE-005 ACK replay 事件內容不一致")
                 if str(existing_event["device_id"]) != device_id:
@@ -997,7 +1002,7 @@ class ResilienceRepository:
             try:
                 device_tz = DeviceZoneInfo(str(device_zone[0] or "UTC"))
             except (ValueError, KeyError):
-                device_tz = timezone.utc
+                device_tz = DeviceZoneInfo("UTC")
             history_date = datetime.fromisoformat(now).astimezone(device_tz).date().isoformat()
             if delayed_terminal:
                 slot = connection.execute(

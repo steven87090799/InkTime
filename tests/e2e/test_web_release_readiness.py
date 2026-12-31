@@ -138,10 +138,13 @@ def test_playlist_preview_identifies_current_device_after_connection_failure(app
             assert device_id == second
             route.abort()
 
+    app.extensions["inktime_schedule_repository"].update(
+        "display_prepare", {"config": {"device_ids": [first, second]}}, "Asia/Taipei",
+    )
     page.route("**/api/v1/schedules/display_prepare/preview", preview)
     page.goto(base + "/schedules")
     panel = page.locator("#schedule-display_prepare")
-    panel.locator("textarea[name=config]").fill(json.dumps({"device_ids": [first, second]}))
+    panel.locator("textarea[name=config]").fill(json.dumps({"device_ids": [second]}))
     dialog = page.get_by_role("dialog", name="選擇 Playlist 裝置")
     for choice, name in ((first, "客廳相框"), ("2", "書房相框")):
         panel.get_by_role("button", name="預覽實際 Playlist").click()

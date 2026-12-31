@@ -100,7 +100,7 @@ def ranking_components(analysis: Mapping, *, favorite: bool = False) -> dict:
     )
     raw = round(max(0.0, min(100.0, base + SPECIAL_BONUSES[effective])), 2)
     return {
-        "base_ranking_score": round(base, 2),
+        "base_ranking_score": max(0.0, min(100.0, base)),
         "effective_special_level": effective,
         "library_rarity_adjustment": 0,
         "favorite_special_level_boost": favorite_special_level_boost,

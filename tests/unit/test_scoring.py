@@ -24,6 +24,12 @@ SCORES = {
     "local_quality_score": 60,
     "special_level": 0,
 }
+@pytest.mark.parametrize("value, expected", [(-1, 0), (101, 100)])
+def test_base_score_stays_in_display_range(value, expected):
+    parts = ranking_components({"memory_score": value, "visual_score": value, "special_level": 0})
+    assert parts["base_ranking_score"] == expected
+
+
 def test_favorite_only_boosts_special_level_without_a_fixed_score_bonus():
     ordinary = calculate_ranking_score(SCORES)
     favorite = calculate_ranking_score(SCORES, favorite=True)

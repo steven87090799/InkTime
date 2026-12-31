@@ -143,6 +143,8 @@ _register("PAIR-007", "配對請求或憑證已過期", "這個配對流程已�
 _register("PAIR-008 PAIR-009", "配對憑證或確認狀態無法驗證", "憑證不一致、暫存資料無效，或已完成的配對確認被重送。", "重新讀取配對狀態；若憑證失效，由管理員重新配對，不要反覆重送舊憑證。")
 _register("PAIR-010", "正式配對必須使用加密連線", "目前連線沒有符合正式環境要求的 HTTPS 保護。", "使用正確的 HTTPS 伺服器網址與憑證後再配對。")
 _register("PHOTOPAINTER-001 PHOTOPAINTER-002 PHOTOPAINTER-003 PHOTOPAINTER-004 PHOTOPAINTER-005 PHOTOPAINTER-006", "電子紙畫面資料與裝置協定不相容", "像素、色碼、尺寸、傳送模式或發布授權驗證失敗。", "核對面板規格及傳送模式，重新產生相容畫面；不要直接把錯誤畫面送到實體面板。")
+_register("BACKUP-004", "備份或還原空間不足", "可用空間不足以容納暫存副本。", "先確認磁碟空間，保留原資料庫與備份後再試。")
+_register("BATCH-FILE-DELETE-UNKNOWN", "遠端檔案刪除結果未確認", "模型服務未回傳相符的檔案識別與刪除結果。", "保留原批次，核對遠端檔案狀態，不要重新上傳。")
 _register("BACKUP-001 BACKUP-002 BACKUP-003", "備份無法建立或驗證", "備份格式、內容大小、校驗值或資料庫完整性未通過檢查。", "檢查磁碟與權限，保留現有資料；不要用未驗證備份覆蓋資料庫。")
 _register("RESTORE-001", "還原前必須停止背景服務", "仍有 Web、Worker 或 Scheduler 使用資料庫，不能安全還原。", "請管理員停止三個服務，保留安全副本後再執行離線還原。")
 _register("RESTORE-002 RESTORE-003 RESTORE-004 RESTORE-005 RESTORE-006", "備份還原未通過安全檢查", "備份結構、資料庫版本、完整性或還原前的安全副本不符合要求。", "保留原資料及備份，查看還原紀錄並改用相容的已驗證備份。")
@@ -283,7 +285,7 @@ def explain_error(code: object = "", message: object = "", http_status: object =
     entry = dict(CATALOG.get(key, DEFAULT))
     lowered = raw.lower()
     if key == "VLM-008" and ("截圖" in raw or "禁止上傳" in raw or "never_upload" in raw):
-        entry = {"title": "這張照片不允許傳送給模型", "detail": "照片被確認為截圖，或已設定禁止上傳；這是照片的隱私保護條件，不是模型故障。", "action": "到照片詳情核對本機預篩選與隱私設定；確認原因前不要重複提交。"}
+        entry = {"title": "這張照片不允許傳送給模型", "detail": "照片或內容相同的副本已受上傳限制。", "action": "到照片詳情核對本機預篩選與隱私設定；確認原因前不要重複提交。"}
     elif key == "VLM-008" and "AI 模式目前為關閉" in raw:
         entry = dict(CATALOG["ANALYSIS-DISABLED"])
     elif "no endpoints found that can handle" in lowered:

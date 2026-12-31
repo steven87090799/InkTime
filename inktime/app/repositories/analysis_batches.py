@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 from typing import Any, Iterable, List
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL
 from inktime.app.db import Database
 from .batch_result_staging import BatchResultStore
 
@@ -614,7 +615,7 @@ class AnalysisBatchRepository:
         now = utc_now()
         with self.database.transaction() as connection:
             cursor = connection.execute(
-                """
+                f"""
                 UPDATE analysis_batches
                 SET status='uploading',upload_attempt_id=?,side_effect_owner=?,side_effect_lease_until=?,
                     side_effect_version=side_effect_version+1,phase_started_at=?,updated_at=?,
@@ -624,9 +625,8 @@ class AnalysisBatchRepository:
                   AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
                       LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
                       AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256
-                          OR p.never_upload IS NOT 0 OR p.eligible IS NOT 1 OR p.lifecycle_status IS NOT 'active'
-                          OR COALESCE(p.exclusion_status,'') NOT IN ('eligible','manually_restored')))
-                """,
+                          OR p.lifecycle_status IS NOT 'active' OR NOT {AI_ELIGIBLE_SQL}))
+                """,  # noqa: S608 -- fixed eligibility predicate
                 (attempt_id, owner, lease_until, now, now, batch_id, now),
             )
         return bool(cursor.rowcount)
@@ -696,7 +696,7 @@ class AnalysisBatchRepository:
         now = utc_now()
         with self.database.transaction() as connection:
             cursor = connection.execute(
-                """
+                f"""
                 UPDATE analysis_batches
                 SET status='submitting',submission_attempt_id=?,side_effect_owner=?,side_effect_lease_until=?,
                     side_effect_version=side_effect_version+1,phase_started_at=?,submitted_at=COALESCE(submitted_at,?),
@@ -707,9 +707,8 @@ class AnalysisBatchRepository:
                   AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
                       LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
                       AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256
-                          OR p.never_upload IS NOT 0 OR p.eligible IS NOT 1 OR p.lifecycle_status IS NOT 'active'
-                          OR COALESCE(p.exclusion_status,'') NOT IN ('eligible','manually_restored')))
-                """,
+                          OR p.lifecycle_status IS NOT 'active' OR NOT {AI_ELIGIBLE_SQL}))
+                """,  # noqa: S608 -- fixed eligibility predicate
                 (attempt_id, owner, lease_until, now, now, now, batch_id, now),
             )
         return bool(cursor.rowcount)

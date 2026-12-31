@@ -62,7 +62,7 @@ def test_auto_photo_shortage_is_terminal_for_render_worker(app, client, monkeypa
     monkeypatch.setattr(app.extensions["inktime_render_service"], "publish", fail_publish)
     response = client.post(
         "/api/v1/releases",
-        json={"photo_ids": []},
+        json={},  # Omission requests automatic selection. Empty lists are rejected.
         headers={"X-CSRF-Token": csrf(client)},
     )
     assert response.status_code == 202

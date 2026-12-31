@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL
 from inktime.app.domain.analysis.execution_mode import execution_mode, permits_automatic_ai, permits_manual_ai
 from inktime.app.domain.analysis.plan import stored_analysis_fingerprint
 from inktime.app.domain.analysis.plan import FULL_ANALYSIS_TOKEN_CAP, analysis_output_token_cap
@@ -41,7 +42,7 @@ class ComplementaryAnalysisService:
         with self.repository.database.session() as connection:
             missing = connection.execute(
                 "SELECT COUNT(*) FROM photos p JOIN libraries l ON l.id=p.library_id WHERE p.captured_month_day=? "  # noqa: S608 -- static predicate below
-                "AND l.enabled=1 AND p.lifecycle_status='active' AND p.eligible=1 AND COALESCE(p.never_upload,0)=0 "
+                f"AND l.enabled=1 AND p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL} "
                 f"AND NOT {saved_model_result_sql('p.sha256')}",
                 (tomorrow.strftime("%m-%d"),),
             ).fetchone()[0]

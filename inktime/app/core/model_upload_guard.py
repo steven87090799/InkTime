@@ -1,8 +1,8 @@
 """Recheck mutable upload consent immediately before handing a request to transport."""
 import json
 from pathlib import Path
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL
 from inktime.app.db import Database
-from inktime.app.domain.photos.quality_policy import is_confirmed_screenshot
 from inktime.app.repositories.openai_backfill import OpenAIBackfillRepository
 from inktime.app.repositories.billable_operations import SavedModelResultAvailableError
 from inktime.app.repositories.model_coverage import has_saved_model_result
@@ -21,15 +21,11 @@ def assert_upload_allowed(database_path, photo_id, job_id=None, operation_id=Non
                           reuse_completed=False):
     database = Database(Path(database_path))
     with database.session() as connection:
-        photo = connection.execute("SELECT p.* FROM photos p JOIN libraries l ON l.id=p.library_id "
-                                   "WHERE p.id=? AND l.enabled=1", (photo_id,)).fetchone()
+        photo = connection.execute("SELECT p.* FROM photos p JOIN libraries l ON l.id=p.library_id "  # noqa: S608 -- fixed selection policy
+                                   f"WHERE p.id=? AND l.enabled=1 AND {AI_ELIGIBLE_SQL}", (photo_id,)).fetchone()
         if (
             photo is None
-            or photo["never_upload"]
             or photo["lifecycle_status"] != "active"
-            or not photo["eligible"]
-            or photo["exclusion_status"] in {"auto_excluded", "manually_excluded"}
-            or is_confirmed_screenshot(dict(photo))
             or (expected_content_sha256 is not None and photo["sha256"] != expected_content_sha256)
         ):
             raise UploadNotAllowedError("照片目前已排除、禁止上傳或已移除；請先檢查並明確恢復，請求未送出")

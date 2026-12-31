@@ -11,6 +11,7 @@ import time
 from typing import Any, Iterable, Sequence
 from uuid import uuid4
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL, PRIVACY_SQL
 from inktime.app.core.paths import UnsafePathError, safe_join
 from inktime.app.db import Database
 from inktime.app.domain.analysis.captions import photo_caption_context
@@ -188,6 +189,15 @@ class PhotoRepository:
             )
             for row in rows
         }
+
+    def fail_interrupted_scans(self, root: Path) -> None:
+        """Caller owns the exclusive scan lock for this canonical root."""
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE scan_runs SET status='failed',full_census=0,warning_code='SCAN-INCOMPLETE',completed_at=? "
+                "WHERE root_path=? AND status='running'",
+                (datetime.now(timezone.utc).isoformat(), str(root)),
+            )
 
     def begin_scan(
         self,
@@ -1812,8 +1822,7 @@ class PhotoRepository:
 
     def eligible_photo_ids(self, *, limit: int | None = None, include_all_active: bool = False) -> list[str]:
         where = "p.lifecycle_status='active' AND p.local_features_status='complete' AND COALESCE(p.never_upload,0)=0"
-        if not include_all_active:
-            where += " AND p.eligible=1 AND p.exclusion_status IN ('eligible','manually_restored')"
+        where += " AND " + (PRIVACY_SQL if include_all_active else AI_ELIGIBLE_SQL)
         # Advance through pending photos on successive bounded runs. Technical
         # quality is a gate, not a permanent top-N admission score for the AI.
         query = f"""SELECT p.id FROM photos p WHERE {where}
@@ -1831,9 +1840,7 @@ class PhotoRepository:
     def count_active_eligible(self) -> int:
         with self.database.session() as connection:
             row = connection.execute(
-                "SELECT COUNT(*) FROM photos WHERE lifecycle_status='active' AND eligible=1 "
-                "AND COALESCE(never_upload,0)=0 AND exclusion_status "
-                "IN ('eligible','manually_restored')"
+                f"SELECT COUNT(*) FROM photos p WHERE p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL}"
             ).fetchone()
         return int(row[0] or 0)
 
@@ -1881,9 +1888,8 @@ class PhotoRepository:
                 allowed.update(
                     str(row["id"])
                     for row in connection.execute(
-                        f"SELECT id FROM photos WHERE lifecycle_status='active' AND eligible=1 "
-                        f"AND COALESCE(never_upload,0)=0 AND exclusion_status "
-                        f"IN ('eligible','manually_restored') AND id IN ({placeholders})",  # noqa: S608
+                        f"SELECT id FROM photos p WHERE p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL} "
+                        f"AND p.id IN ({placeholders})",  # noqa: S608
                         tuple(chunk),
                     ).fetchall()
                 )
@@ -1895,8 +1901,7 @@ class PhotoRepository:
         """完整照片庫模式以年份或第一層資料夾拆成可暫停／續跑的既有工作。"""
         where = ("p.lifecycle_status='active' AND COALESCE(p.never_upload,0)=0 "
                  "AND EXISTS (SELECT 1 FROM libraries l WHERE l.id=p.library_id AND l.enabled=1)")
-        if not include_all_active:
-            where += " AND p.eligible=1 AND p.exclusion_status IN ('eligible','manually_restored')"
+        where += " AND " + (PRIVACY_SQL if include_all_active else AI_ELIGIBLE_SQL)
         remaining = max(0, min(int(limit), 100_000))
         with self.database.session() as connection:
             if scope_info is not None:
@@ -1925,8 +1930,7 @@ class PhotoRepository:
         for row in rows:
             if identities is not None:
                 sha = row["sha256"]
-                reason = ("missing_identity" if not sha else "screenshot" if is_confirmed_screenshot(row)
-                          else "duplicate" if sha in seen else None)
+                reason = ("missing_identity" if not sha else "duplicate" if sha in seen else None)
                 if reason:
                     if skipped is not None:
                         skipped[reason] = skipped.get(reason, 0) + 1
@@ -2327,7 +2331,8 @@ class PhotoRepository:
         """Toggle model-upload privacy without changing display or saved analysis."""
 
         now = datetime.now(timezone.utc).isoformat()
-        with self.database.transaction() as connection:
+        # Coordinate with Batch transport before opening the write transaction.
+        with self.database.operation_lock("batch-upload-privacy"), self.database.transaction() as connection:
             row = connection.execute(
                 "SELECT id,never_upload,never_display FROM photos WHERE id=?", (photo_id,)
             ).fetchone()

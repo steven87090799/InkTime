@@ -14,7 +14,7 @@
     <p>候選 {{ estimate.candidate_count }} 張、Cache 命中 {{ estimate.cache_hits }}、SHA 去重 {{ estimate.sha_duplicates }}、本次禁傳 {{ estimate.never_upload_excluded }}（整庫 {{ estimate.library_never_upload_count }}）、截圖排除 {{ estimate.confirmed_screenshot_excluded }}、已有付費紀錄暫緩 {{ estimate.paid_operation_held|default(0) }} 張。</p>
     {% if estimate.paid_operation_hold_message %}<p class="notice warning">{{ estimate.paid_operation_hold_message }}</p>{% endif %}
     <p>{{ estimate.estimate_scope_note }}</p>
-    <p>預估 JSONL {{ estimate.estimated_jsonl_bytes }} bytes、分片 {{ estimate.estimated_shard_count }}、Input Token {{ estimate.estimated_input_tokens }}、Output Token {{ estimate.estimated_output_tokens }}、成本 USD {{ estimate.estimated_cost }}。</p>
+    <p>預估 JSONL {{ estimate.estimated_jsonl_bytes }} bytes、分片 {{ estimate.estimated_shard_count }}、Input Token {{ estimate.estimated_input_tokens }}、Output Token {{ estimate.estimated_output_tokens }}、成本 {% if estimate.estimated_cost is none %}待確認{% else %}USD {{ estimate.estimated_cost }}{% endif %}。</p>
     <p>模型 {{ estimate.model }}；Analysis Fingerprint {{ estimate.analysis_fingerprint }}。</p>
   </section>
   {% endif %}

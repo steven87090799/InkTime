@@ -14,7 +14,7 @@
 <label data-help="單次完整 Vision 會把符合條件的照片送到可用 Provider，可能產生費用；僅本地分析只計算本機 Metadata 與品質特徵，不呼叫模型。">分析策略<select name="strategy"><option value="single" {% if not model_provider_available %}disabled{% endif %}>單次完整 Vision 分析{% if not model_provider_available %}（目前不可用）{% endif %}</option><option value="local" {% if not model_provider_available %}selected{% endif %}>僅本地分析</option></select></label>
 {% if not model_provider_available %}<p class="notice" role="status">{{ model_provider_message }}仍可建立僅本地分析工作。 {% if model_provider_action %}<a href="{{ model_provider_action[1] }}">{{ model_provider_action[0] }}</a>{% endif %}</p>{% endif %}
 <label>單一工作預算上限（美元）<input name="budget" type="number" min="0" step="0.01" value="10"></label>
-<div id="estimate" class="notice"></div><p class="notice"><strong>選擇 Vision 模型後，這個工作內的每張合格照片都會進入 Vision 分析流程；相同內容與規格的既有結果會優先沿用；不再套用背景排程的「只分析前 N 張」規則。</strong>本機已明確排除的照片與確認為截圖的照片仍不會送出。影片與動畫在照片掃描階段就不會加入分析工作。</p><button type="submit" class="primary">確認建立</button><button type="button" data-dialog-close>取消</button></div></form></dialog>
+<div id="estimate" class="notice"></div><p class="notice"><strong>選擇 Vision 模型後，這個工作內的每張合格照片都會進入 Vision 分析流程；相同內容與規格的既有結果會優先沿用；不再套用背景排程的「只分析前 N 張」規則。</strong>截圖與疑似成人內容也會送入模型，可能含有私人資訊並產生費用。手動排除或禁止上傳的照片不會送出。影片與動畫在照片掃描階段就不會加入分析工作。</p><button type="submit" class="primary">確認建立</button><button type="button" data-dialog-close>取消</button></div></form></dialog>
 {% endblock %}
 {% block scripts %}{% if g.user.role == 'administrator' %}<script nonce="{{ csp_nonce }}">
 const wizard=document.getElementById('job-wizard'),form=document.getElementById('job-form'),estimate=document.getElementById('estimate');

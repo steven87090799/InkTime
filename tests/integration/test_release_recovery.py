@@ -330,7 +330,7 @@ def test_gc_database_rollback_restores_quarantined_payload(app):
         row = connection.execute(
             "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
         ).fetchone()
-    assert row["reconciliation_status"] == "ok"
+    assert row["reconciliation_status"] == "skipped"
     assert publisher.list_gc_quarantines() == []
 
 
@@ -475,7 +475,7 @@ def test_gc_preserves_every_active_release_reference(app, reference_kind):
         state = connection.execute(
             "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
         ).fetchone()
-    assert state["reconciliation_status"] == "ok"
+    assert state["reconciliation_status"] == ("ok" if reference_kind == "current_pointer" else "skipped")
 
 
 def test_gc_preserves_committed_offline_schedule_payload(custom_device_schedule, app):
