@@ -233,7 +233,7 @@ def test_live_photo_raw_and_corrupt_accounting(app, tmp_path):
     (root / "raw.dng").write_bytes(b"raw")
     (root / "bad.heic").write_bytes(b"bad")
     result = scan(app, root)
-    assert result["processed"] == 1 and result["failed"] == 2
+    assert result["processed"] == 1 and result["failed"] == 1 and result["skipped"] == 1
     assert result["excluded_videos"] == 1 and result["unsupported_raw"] == 1
     assert len(photo_rows(app)) == 1
     with app.extensions["inktime_database"].session() as connection:
@@ -246,7 +246,7 @@ def test_unsupported_camera_and_image_formats_are_counted_without_model_or_decod
     for suffix in (".arw", ".nef", ".cr3", ".avif", ".jxl"):
         (root / ("source" + suffix)).write_bytes(b"not decoded")
     result = scan(app, root)
-    assert result["failed"] == 5 and result["processed"] == 0
+    assert result["failed"] == 0 and result["skipped"] == 5 and result["processed"] == 0
     assert result["unsupported_raw"] == 3 and result["unsupported_images"] == 2
     assert result["warning_code"] == "SCAN-PHOTO-WARNINGS"
     with app.extensions["inktime_database"].session() as connection:

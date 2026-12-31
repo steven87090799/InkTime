@@ -130,7 +130,11 @@ class FontManager:
     def resolve(self, reference: str, *, selectable_only: bool = False) -> Path:
         value = str(reference or "").strip()
         if value in BUILTIN_FONTS_BY_REFERENCE:
-            return self.builtin_root / BUILTIN_FONTS_BY_REFERENCE[value].filename
+            builtin = BUILTIN_FONTS_BY_REFERENCE[value]
+            path = self.builtin_root / builtin.filename
+            if path.is_symlink() or not path.is_file() or self.digest(path) != builtin.sha256:
+                raise ValueError("內建字型遺失或內容與發行版本不符")
+            return path
         if value.startswith("builtin:"):
             raise ValueError("找不到指定的內建字型")
         if value.startswith("uploaded:"):

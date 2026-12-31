@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 import math
 import time
 from uuid import uuid4
+from urllib.parse import urlsplit
+from ipaddress import ip_address
 
 from inktime.app.db import Database
 from inktime.app.providers.base import compatible_rejection_confirmed
@@ -318,7 +320,15 @@ class BudgetService:
         kind = getattr(provider, "kind", None)
         options = getattr(provider, "options", {}) or {}
         caps = options.get("max_price", {})
-        if kind == "ollama" or (kind == "openrouter" and options.get("free_only")
+        if kind == "ollama":
+            try:
+                host = urlsplit(str(getattr(provider, "base_url", ""))).hostname or ""
+                if host == "localhost" or ip_address(host).is_loopback:
+                    return 0.0
+            except ValueError:
+                pass
+            return floor
+        if (kind == "openrouter" and options.get("free_only")
                                  and all(caps.get(key) == 0 for key in ("prompt", "completion", "request", "image"))):
             return 0.0
         return floor

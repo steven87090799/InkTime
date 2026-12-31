@@ -144,6 +144,15 @@ def test_every_dither_algorithm_is_deterministic_and_uses_only_profile_codes():
         assert codes <= set(range(7))
 
 
+@pytest.mark.parametrize("mode", ["warm_vivid_c", "gooddisplay", "photo_smooth"])
+def test_text_mask_keeps_vendor_pixels_monochrome(mode):
+    image = Image.new("RGB", (4, 4), "red")
+    mask = Image.new("L", image.size, 255)
+    encoded = encode_image(image, profile_key="gdep073e01_6c", dither=mode, protected_mask=mask)
+    assert encoded.payload == bytes(8)
+    assert encoded.preview.getpixel((1, 1)) == encoded.palette[0].rgb
+
+
 def test_gooddisplay_mode_matches_the_vendor_fixed_palette_converter():
     image = Image.new("RGB", (16, 12))
     for y in range(image.height):

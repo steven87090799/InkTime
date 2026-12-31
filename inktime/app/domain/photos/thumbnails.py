@@ -82,11 +82,19 @@ class ThumbnailCache:
             os.close(shard_descriptor)
 
     @staticmethod
-    def _validate(path: Path, size: int) -> bool:
+    def _validate(path: Path, size: int, expected_hash: str | None = None) -> bool:
         if path.is_symlink():
             return False
         try:
+            if path.stat().st_size > 16 * 1024 * 1024:
+                return False
             with Image.open(path) as image:
+                marker = image.info.get("comment", b"")
+                if expected_hash is not None and marker != f"InkTime:{expected_hash}:{size}".encode("ascii"):
+                    return False
+                if marker.startswith(b"InkTime:") and expected_hash is None:
+                    if marker != f"InkTime:{path.name[:64]}:{size}".encode("ascii"):
+                        return False
                 if image.format != "JPEG":
                     return False
                 width, height = image.size
@@ -129,12 +137,10 @@ class ThumbnailCache:
 
     def _get_or_create_locked(self, source: Path, normalized_hash: str, destination: Path, size: int) -> Path:
         temporary: Path | None = None
-        if destination.is_file() and self._validate(destination, size):
+        if destination.is_file() and self._validate(destination, size, normalized_hash):
             # Cache hits refresh recency for cleanup without rewriting the generated thumbnail.
             os.utime(destination, None)
             return destination
-        if destination.exists():
-            destination.unlink()
         handle = tempfile.NamedTemporaryFile(
             dir=self.root,
             prefix=f".{normalized_hash}-{size}-",
@@ -145,10 +151,11 @@ class ThumbnailCache:
         handle.close()
         try:
             with load_rgb(source, size, expected_content_sha256=normalized_hash) as image:
-                image.save(temporary, format=DERIVATIVE_FORMAT, quality=AI_IMAGE_JPEG_QUALITY, optimize=True)
+                image.save(temporary, format=DERIVATIVE_FORMAT, quality=AI_IMAGE_JPEG_QUALITY, optimize=True,
+                           comment=f"InkTime:{normalized_hash}:{size}".encode("ascii"))
             if self._content_sha256(source) != normalized_hash:
                 raise ImageSourceError("THUMB-004", "原始照片內容已在縮圖建立期間改變", 409)
-            if not self._validate(temporary, size):
+            if not self._validate(temporary, size, normalized_hash):
                 raise ImageSourceError("THUMB-003", "縮圖格式或尺寸驗證失敗", 503)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())

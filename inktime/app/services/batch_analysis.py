@@ -398,7 +398,7 @@ class BatchAnalysisService:
                             AND {paid_batch_item_sql('paid_item', 'paid_batch')}
                             AND (retry_approval.source_item_id IS NULL OR
                                  NOT {valid_batch_retry_sql('paid_item', 'paid_batch')})) AS paid_batch_held
-            FROM photos p JOIN libraries l ON l.id=p.library_id
+            FROM photos p INDEXED BY idx_photos_analysis_page JOIN libraries l ON l.id=p.library_id
             LEFT JOIN photo_locations pl ON pl.photo_id=p.id AND pl.content_sha256=p.sha256
             LEFT JOIN photo_manual_dates md ON md.photo_id=p.id AND md.content_sha256=p.sha256
             WHERE l.enabled=1 AND p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL}
@@ -1809,7 +1809,7 @@ class BatchAnalysisService:
             provider = None
             batch_id = str(batch["id"])
             owner = f"poll:{uuid4()}"
-            lease_until = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
+            lease_until = self._side_effect_lease_until(str(batch["provider_id"]))
             # A remote POST can outlive its DB lease. Leave the sender free
             # to save its receipt, even after the lease deadline.
             fence = self.database.try_acquire_operation_lock(self._submission_lock_name(batch_id), shared=True)
@@ -2071,7 +2071,7 @@ class BatchAnalysisService:
             return {"status": "cancelled", "local_only": True}
         provider = self._provider(str(batch["provider_id"]), plan)
         owner = f"cancel:{uuid4()}"
-        lease_until = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
+        lease_until = self._side_effect_lease_until(str(batch["provider_id"]))
         try:
             if not self.batches.claim_cancel(batch_id, owner, lease_until):
                 return {"status": "already_claimed", "batch_id": batch_id}

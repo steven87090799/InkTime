@@ -2626,6 +2626,11 @@ String buildConfigPage() {
 //  WebServer 处理
 // =======================
 void handleRoot() {
+  if (server.client().localIP() != WiFi.softAPIP() || !portalSaveAllowed) {
+    server.send(403, "text/plain", "PAIRING-001");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
 #if DEBUG_LOG
   DBG_PRINTLN("[HTTP] GET /");
 #endif
@@ -2633,6 +2638,11 @@ void handleRoot() {
 }
 
 void handleSave() {
+  if (server.client().localIP() != WiFi.softAPIP() || !portalSaveAllowed) {
+    server.send(403, "text/plain", "PAIRING-001");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
 #if DEBUG_LOG
   DBG_PRINTLN("[HTTP] POST /save");
 #endif
@@ -2932,6 +2942,7 @@ void startConfigPortal() {
   portalApPassword = apPassword;
 
   bool apOk = WiFi.softAP(apSsid.c_str(), apPassword.c_str());
+  portalSaveAllowed = apOk;
   (void)apOk;
 
 #if DEBUG_LOG
@@ -3126,54 +3137,12 @@ void startConfigPortal() {
 }
 
 #if INKTIME_PHOTOPAINTER_ENABLED
-// Explicit recovery stays long-lived only while USB is positively confirmed.
-// Unknown sources remain bounded; battery operation remains one-shot.
+// Physical recovery uses the same bounded AP as initial setup, even on USB.
 bool runUsbServiceMode(bool explicitRecoveryRequested) {
-  photoPainter.refreshPowerState();
-  // USB power alone is not authorization to alter Wi-Fi or a device token.
   if (!explicitRecoveryRequested) return false;
-
-  inktime::PowerSourceState servicePowerSource = photoPainter.powerSourceState();
-  if (servicePowerSource == inktime::PowerSourceState::Battery) return false;
-  if (servicePowerSource == inktime::PowerSourceState::Usb) {
-    disarmMaxAwakeSupervisor();
-  }
-  portalSetupSecret = randomPortalSecret();
-  portalNonce = randomPortalSecret();
-  portalSaveAttempts = 0;
-  portalSaveAllowed = true;
-
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.begin();
-#if DEBUG_LOG
-  DBG_PRINTLN("[USB] explicit configuration service started");
-#endif
-
-  const uint32_t serviceStartedMs = millis();
-  uint32_t lastPowerCheckMs = millis();
-  for (;;) {
-    server.handleClient();
-    if (millis() - lastPowerCheckMs >= 5000) {
-      photoPainter.refreshPowerState();
-      lastPowerCheckMs = millis();
-      const inktime::PowerSourceState nextPowerSource = photoPainter.powerSourceState();
-      if (servicePowerSource != inktime::PowerSourceState::Usb
-          && nextPowerSource == inktime::PowerSourceState::Usb) {
-        disarmMaxAwakeSupervisor();
-      } else if (servicePowerSource == inktime::PowerSourceState::Usb
-                 && nextPowerSource != inktime::PowerSourceState::Usb) {
-        armMaxAwakeSupervisor();
-      }
-      servicePowerSource = nextPowerSource;
-    }
-    if (servicePowerSource == inktime::PowerSourceState::Battery) break;
-    if (servicePowerSource == inktime::PowerSourceState::Unknown
-        && millis() - serviceStartedMs > AP_TIMEOUT_MS) break;
-    delay(10);
-  }
-  server.stop();
-  armMaxAwakeSupervisor();
+  photoPainter.refreshPowerState();
+  if (photoPainter.powerSourceState() == inktime::PowerSourceState::Battery) return false;
+  startConfigPortal();
   return true;
 }
 #endif
@@ -4574,7 +4543,11 @@ bool downloadLatestPhotoBin(Config &cfg) {
   String renderProfile = manifest["render_profile"] | "safe_4c";
   bool compatibleRenderProfile = renderProfile == "safe_4c"
     || renderProfile == String(INKTIME_PANEL_PROFILE);
-  if (width != FB_WIDTH || height != FB_HEIGHT || files.size() == 0
+  const bool formatMatchesProfile = (renderProfile == "safe_4c")
+    ? pixelFormat == "2bpp" : pixelFormat == "indexed4";
+  const bool schemaMatchesFormat = (schemaVersion == 1 && pixelFormat == "2bpp")
+    || (schemaVersion == 2 && pixelFormat == "indexed4");
+  if (!schemaMatchesFormat || !formatMatchesProfile || width != FB_WIDTH || height != FB_HEIGHT || files.size() == 0
       || strlen(downloadBaseRaw) == 0 || !compatibleRenderProfile) {
     lastDeviceErrorCode = "DEVICE-DISPLAY-MISMATCH";
     lastDeviceErrorMessage = "發布尺寸、Profile、檔案或下載路徑不相容";
@@ -4608,7 +4581,9 @@ bool downloadLatestPhotoBin(Config &cfg) {
       : (hasPrevious ? (previousIndex + 1U) % files.size() : 0);
   }
 #endif
-  for (size_t attempt = 0; attempt < files.size(); ++attempt) {
+  const uint32_t legacyStartedMs = millis();
+  for (size_t attempt = 0; attempt < files.size() && attempt < 4U; ++attempt) {
+    if (millis() - legacyStartedMs >= 60000UL) break;
     const size_t fileIndex = (startIndex + attempt) % files.size();
     JsonObject file = files[fileIndex];
     String fileName = file["name"] | "";
@@ -5234,6 +5209,26 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
     return false;
   }
   const uint32_t remoteConfigVersion = rawConfigVersion.as<uint32_t>();
+  // Compare only the same device configuration and target day. A new
+  // configuration may legitimately restart the schedule counter.
+  {
+    String previousJson;
+    const bool loaded = targetNext ? photoPainter.readStagedNextSchedule(previousJson)
+                                   : photoPainter.readActiveSchedule(previousJson);
+    JsonDocument previous;
+    JsonDocument fields;
+    fields["config_version"] = true;
+    fields["target_start_epoch"] = true;
+    fields["offline_schedule_version"] = true;
+    if (loaded && !deserializeJson(previous, previousJson, DeserializationOption::Filter(fields))
+        && previous["config_version"].as<uint32_t>() == remoteConfigVersion
+        && previous["target_start_epoch"].as<int64_t>() == targetStartEpoch
+        && previous["offline_schedule_version"].as<int32_t>() > rawScheduleVersion.as<int32_t>()) {
+      lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-STALE";
+      lastDeviceErrorMessage = "保留同日較新的離線排程";
+      return false;
+    }
+  }
   const int32_t remoteRotation = rawRotation.as<int32_t>();
   inktime::OfflineScheduleContract contract = {
     1,
@@ -5444,12 +5439,13 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
       offlineScheduleTransientFailure = slotTransientFailure && remoteConfigVersion == cfg.config_version;
       return false;
     }
-    if (!sendQueueEvent(cfg, inktime::QueueEvent::DownloadCompleted)) return false;
-    currentPayloadShaVerified = true;
-    if (!sendQueueEvent(cfg, inktime::QueueEvent::HashVerified)) return false;
   }
   String scheduleJson;
-  serializeJson(schedule, scheduleJson);
+  const size_t expectedLength = measureJson(schedule);
+  if (serializeJson(schedule, scheduleJson) != expectedLength || scheduleJson.length() != expectedLength) {
+    lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-JSON";
+    return false;
+  }
   if (targetNext) {
     const bool stored = photoPainter.writeStagedNextSchedule(
       scheduleJson.c_str(), scheduleJson.length());
@@ -5460,17 +5456,29 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
     }
     // The future snapshot remains a staged artifact.  Its rotation, schedule,
     // lead and config version are not applied until the target local midnight.
-    currentFromQueue = false;
-    currentPayloadIntegrityTrusted = true;
-    return true;
+  } else {
+    String persistError;
+    if (!commitActiveScheduleAndConfig(
+          cfg, scheduleCandidate, scheduleId, scheduleJson, persistError)) {
+      if (persistError.length() > 0U) setConfigPersistenceError(persistError);
+      return false;
+    }
+    clearOfflineRetryState();
   }
-  String persistError;
-  if (!commitActiveScheduleAndConfig(
-        cfg, scheduleCandidate, scheduleId, scheduleJson, persistError)) {
-    if (persistError.length() > 0U) setConfigPersistenceError(persistError);
-    return false;
+  // Completion describes a durable schedule, not a downloaded temporary slot.
+  for (size_t index = 0; index < slots.size(); ++index) {
+    const JsonObjectConst slot = slots[index].as<JsonObjectConst>();
+    currentFromQueue = true;
+    currentQueueItemId = slot["queue_item_id"] | "";
+    currentQueueVersion = slot["queue_version"].as<int32_t>();
+    currentReleaseId = slot["release_id"] | "";
+    currentRenderProfile = slot["render_profile"] | "";
+    currentPayloadSha256 = slot["sha256"] | "";
+    currentPayloadShaVerified = false;
+    if (!sendQueueEvent(cfg, inktime::QueueEvent::DownloadCompleted)) return false;
+    currentPayloadShaVerified = true;
+    if (!sendQueueEvent(cfg, inktime::QueueEvent::HashVerified)) return false;
   }
-  clearOfflineRetryState();
   currentFromQueue = false;
   currentPayloadIntegrityTrusted = true;
   return true;

@@ -882,7 +882,12 @@ class PhotoAnalysisService:
         selected_revision = str(getattr(selected_channel, "analysis_revision", "") or "")
         if selected_revision:
             fingerprint_material["selected_provider_analysis_revision"] = selected_revision
-        schema_version = 5 if prompt_version.startswith("photo-analysis-v5-") else SCHEMA_VERSION
+        if analysis_spec is not None:
+            schema_version = int(analysis_spec.get("schema_version") or 5)
+        else:
+            schema_version = 5 if prompt_version.startswith("photo-analysis-v5-") else SCHEMA_VERSION
+        if schema_version not in {5, SCHEMA_VERSION}:
+            raise ValueError("分析計畫的 Schema 版本不支援")
         request_fingerprint = fingerprint(
             {
                 **fingerprint_material,
@@ -1043,6 +1048,7 @@ class PhotoAnalysisService:
             # The only owner generates a JPEG, after both cache checks.
             with image_factory() as image:
                 result, raw, cost, usage, latency, checkpoint_reused = self._perform_uncached_model_call(
+                    cache_reader=get_cache, fresh_generation=is_force_generation,
                     provider=provider,
                     selected_channel=selected_channel,
                     image=image,
@@ -1180,8 +1186,14 @@ class PhotoAnalysisService:
             trace_id,
         )
 
-    def _perform_uncached_model_call(self, **kwargs):
+    def _perform_uncached_model_call(self, *, cache_reader=None, fresh_generation=None, **kwargs):
         with self.photos.database.operation_lock(paid_operation_lock_name(kwargs["content_sha256"])):
+            # A previous owner can finish while this caller waits for the paid lock.
+            # Recheck here even on force, using the generation seen before waiting.
+            if cache_reader is not None and fresh_generation is not None:
+                latest = cache_reader()
+                if latest is not None and fresh_generation(latest):
+                    return validate_analysis_result(latest["result"]), str(latest["raw_json"]), 0.0, Usage(), 0, True
             return self._perform_uncached_model_call_locked(**kwargs)
 
     def _perform_uncached_model_call_locked(

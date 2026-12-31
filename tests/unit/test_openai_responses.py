@@ -53,6 +53,16 @@ def provider(session=None, **kwargs):
                                    session=session or Session(), pricing=official_openai_pricing(), **kwargs)
 
 
+def test_sdk_caps_decoded_response_before_parsing():
+    from inktime.app.providers.openai_responses import _bound_sdk_response
+    response = Mock()
+    response.iter_bytes.return_value = iter([bytes(65536)] * 257)
+    with pytest.raises(ProviderHTTPError) as error:
+        _bound_sdk_response(response)
+    assert error.value.ambiguous
+    response.close.assert_called_once()
+
+
 def test_sdk_initializes_with_an_environment_socks_proxy(monkeypatch):
     # Construct the real SDK transport but never contact the proxy or a provider.
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):

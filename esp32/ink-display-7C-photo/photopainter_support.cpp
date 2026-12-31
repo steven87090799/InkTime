@@ -69,7 +69,12 @@ size_t countFormalFrameFiles();
 bool storagePartitionErased() {
   const esp_partition_t* partition = esp_partition_find_first(
     ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "fat");
-  if (partition == nullptr) return false;
+  // App-only updates do not change the partition table. Never initialize an
+  // unknown layout, even when its FAT area appears blank.
+  const esp_partition_t* nvs = esp_partition_find_first(
+    ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");
+  if (partition == nullptr || partition->address != 0x690000U || partition->size != 0x970000U
+      || nvs == nullptr || nvs->address != 0x610000U || nvs->size != 0x80000U) return false;
   uint8_t bytes[4096];
   for (size_t offset = 0; offset < partition->size; offset += sizeof(bytes)) {
     const size_t remaining = static_cast<size_t>(partition->size) - offset;
@@ -1033,6 +1038,18 @@ bool PhotoPainterSupport::convertFrame(
   return true;
 }
 
+// Read back the closed temporary file before touching the last good copy.
+static bool stagedBytesMatch(File& file, const uint8_t* expected, size_t length) {
+  uint8_t buffer[512];
+  while (length > 0) {
+    const size_t count = length < sizeof(buffer) ? length : sizeof(buffer);
+    if (file.read(buffer, count) != count || memcmp(buffer, expected, count) != 0) return false;
+    expected += count;
+    length -= count;
+  }
+  return true;
+}
+
 bool PhotoPainterSupport::writeFormalFrame(
   const char* sourceSha256,
   DisplayRotation rotation,
@@ -1105,7 +1122,12 @@ bool PhotoPainterSupport::writeFormalFrame(
   file.flush();
   file.close();
   storageWriteDurationMs_ += millis() - writeStarted;
-  if (!writeOk || total != length) {
+  File verified = FFat.open(temporaryPath, FILE_READ);
+  const bool matches = writeOk && total == length && verified && verified.size() == sizeof(header) + length
+    && stagedBytesMatch(verified, reinterpret_cast<const uint8_t*>(&header), sizeof(header))
+    && stagedBytesMatch(verified, framebuffer, length);
+  verified.close();
+  if (!matches) {
     FFat.remove(temporaryPath);
     cacheStatus_ = CacheStatus::Error;
     return false;
@@ -1401,7 +1423,11 @@ bool PhotoPainterSupport::writeActiveSchedule(const char* json, size_t length) {
   file.flush();
   file.close();
   storageWriteDurationMs_ += millis() - writeStarted;
-  if (written != length) {
+  File verified = FFat.open(temporaryPath, FILE_READ);
+  const bool matches = written == length && verified && verified.size() == length
+    && stagedBytesMatch(verified, reinterpret_cast<const uint8_t*>(json), length);
+  verified.close();
+  if (!matches) {
     FFat.remove(temporaryPath);
     cacheStatus_ = CacheStatus::Error;
     return false;
@@ -1512,7 +1538,11 @@ bool PhotoPainterSupport::writeStagedNextSchedule(const char* json, size_t lengt
   file.flush();
   file.close();
   storageWriteDurationMs_ += millis() - writeStarted;
-  if (written != length) {
+  File verified = FFat.open(temporaryPath, FILE_READ);
+  const bool matches = written == length && verified && verified.size() == length
+    && stagedBytesMatch(verified, reinterpret_cast<const uint8_t*>(json), length);
+  verified.close();
+  if (!matches) {
     FFat.remove(temporaryPath);
     cacheStatus_ = CacheStatus::Error;
     return false;

@@ -54,7 +54,8 @@ def test_internal_storage_capacity_and_interrupted_replacement_guards():
         assert block.index("restoreStorageBackup(finalPath, backupPath)") < block.index(
             "FFat.remove(backupPath)"
         )
-        assert block.index("file.flush()") < block.index(
+        assert block.index("file.flush()") < block.index("stagedBytesMatch(verified")
+        assert block.index("stagedBytesMatch(verified") < block.index(
             "FFat.rename(temporaryPath, finalPath)"
         )
     promote = support[support.index("bool PhotoPainterSupport::promoteStagedNextSchedule()") :]

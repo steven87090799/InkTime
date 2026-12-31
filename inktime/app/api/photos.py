@@ -624,8 +624,15 @@ def queue_ai_mode_run():
                 raise ValueError("IDEMPOTENCY_LEDGER_INVALID")
             if snapshot.get("pricing_fp") != pricing_fp:
                 return {"message": "通道或價格已變更，請重新估算"}, 409
+            if not existing.get("reservation_owner"):
+                return {"error_code": "IDEMPOTENCY_IN_PROGRESS", "message": "相同請求正在處理"}, 409
+            owner_token = str(existing["reservation_token"])
             jobs, failures = [], []
             for batch in frozen_batches:
+                if not job_repository.renew_idempotent_request(
+                    request_scope, request_fp, owner_token, lease_seconds=IDEMPOTENCY_RESERVATION_LEASE_SECONDS
+                ):
+                    return {"error_code": "IDEMPOTENCY_RESERVATION_LOST", "message": "請稍後以相同識別碼續建"}, 409
                 try:
                     if not batch.get("hashes"):
                         raise ValueError("缺少原始內容識別，請重新確認")
@@ -643,10 +650,11 @@ def queue_ai_mode_run():
                 "skipped": snapshot.get("skipped", {}), "failed": failures,
             }
             if failures:
+                job_repository.release_frozen_request(request_scope, owner_token)
                 return {**response, "message": "部分群組未排入，請檢查失敗原因後以相同識別碼續建"}, 409
             try:
                 completed = job_repository.complete_idempotent_request(
-                    request_scope, request_fp, response
+                    request_scope, request_fp, response, reservation_token=owner_token
                 )
                 return json.loads(str(completed["response_json"] or "{}")), 201
             except ValueError as exc:

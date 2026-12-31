@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from io import BytesIO
@@ -11,6 +12,9 @@ import threading
 from typing import Any
 
 from PIL import Image, UnidentifiedImageError
+from PIL.PngImagePlugin import PngInfo
+
+from inktime.app.core.locks import fcntl
 
 
 RENDERER_VERSION = "runtime-cache-image-v21-frozen-preview-mode"
@@ -56,11 +60,34 @@ class BoundedRenderCache:
             raise ValueError("invalid renderer cache key")
         return self.root / f"{key}.png"
 
+    @contextmanager
+    def _disk_lock(self):
+        fd = os.open(self.root / ".render.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _read_png(self, path: Path, key: str) -> bytes:
+        limit = min(self.max_bytes, 32 * 1024 * 1024)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            payload = stream.read(limit + 1)
+        if len(payload) > limit:
+            raise ValueError("oversize PNG")
+        with Image.open(BytesIO(payload)) as opened:
+            binding = f"{key}:{opened.width}x{opened.height}"
+            if (opened.format != "PNG" or max(opened.size) > 4096 or opened.width * opened.height > 8_000_000
+                    or opened.info.get("InkTime") != binding):
+                raise ValueError("invalid render cache dimensions or identity")
+            opened.verify()
+        return payload
+
     def get(self, fingerprint: dict[str, Any]) -> Image.Image | None:
         key = self.fingerprint(fingerprint)
         path = self._path(key)
-        with self._lock:
-            if not path.is_file():
+        with self._lock, self._disk_lock():
+            if path.is_symlink() or not path.is_file():
                 self._metrics["miss"] += 1
                 return None
             try:
@@ -70,13 +97,11 @@ class BoundedRenderCache:
                     path.unlink(missing_ok=True)
                     self._metrics["miss"] += 1
                     return None
-                payload = path.read_bytes()
-                with Image.open(BytesIO(payload)) as opened:
-                    opened.verify()
+                payload = self._read_png(path, key)
                 with Image.open(BytesIO(payload)) as opened:
                     image = opened.convert("RGB")
-                os.utime(path, None)
-            except (OSError, UnidentifiedImageError, ValueError):
+                os.utime(path, None, follow_symlinks=False)
+            except (OSError, UnidentifiedImageError, ValueError, Image.DecompressionBombError, SyntaxError):
                 path.unlink(missing_ok=True)
                 self._metrics["corrupt"] += 1
                 self._metrics["miss"] += 1
@@ -89,8 +114,8 @@ class BoundedRenderCache:
 
         key = self.fingerprint(fingerprint)
         path = self._path(key)
-        with self._lock:
-            if not path.is_file():
+        with self._lock, self._disk_lock():
+            if path.is_symlink() or not path.is_file():
                 self._metrics["miss"] += 1
                 return None
             try:
@@ -100,11 +125,9 @@ class BoundedRenderCache:
                     path.unlink(missing_ok=True)
                     self._metrics["miss"] += 1
                     return None
-                payload = path.read_bytes()
-                with Image.open(BytesIO(payload)) as opened:
-                    opened.verify()
-                os.utime(path, None)
-            except (OSError, UnidentifiedImageError, ValueError):
+                payload = self._read_png(path, key)
+                os.utime(path, None, follow_symlinks=False)
+            except (OSError, UnidentifiedImageError, ValueError, Image.DecompressionBombError, SyntaxError):
                 path.unlink(missing_ok=True)
                 self._metrics["corrupt"] += 1
                 self._metrics["miss"] += 1
@@ -115,12 +138,14 @@ class BoundedRenderCache:
     def put(self, fingerprint: dict[str, Any], image: Image.Image) -> str:
         key = self.fingerprint(fingerprint)
         destination = self._path(key)
-        with self._lock:
+        with self._lock, self._disk_lock():
             handle, temporary_name = tempfile.mkstemp(prefix=f".{key}-", suffix=".tmp", dir=self.root)
             os.close(handle)
             temporary = Path(temporary_name)
             try:
-                image.save(temporary, "PNG", optimize=True)
+                metadata = PngInfo()
+                metadata.add_text("InkTime", f"{key}:{image.width}x{image.height}")
+                image.save(temporary, "PNG", optimize=True, pnginfo=metadata)
                 os.replace(temporary, destination)
                 self._metrics["write"] += 1
             finally:
@@ -134,7 +159,7 @@ class BoundedRenderCache:
         removed = 0
         for path in self.root.glob("*.png"):
             try:
-                stat = path.stat()
+                stat = path.lstat()
             except OSError:
                 continue
             if datetime.fromtimestamp(stat.st_mtime, timezone.utc) < now - self.retention:
@@ -152,7 +177,7 @@ class BoundedRenderCache:
         return removed
 
     def cleanup(self) -> int:
-        with self._lock:
+        with self._lock, self._disk_lock():
             return self._cleanup_locked()
 
     def observability(self) -> dict[str, int]:

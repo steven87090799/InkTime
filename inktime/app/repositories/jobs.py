@@ -518,11 +518,20 @@ class JobRepository:
                     connection.execute("ROLLBACK")
                 raise
 
+    def release_frozen_request(self, scope_key: str, token: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE idempotency_requests SET reservation_expires_at=? "
+                "WHERE scope_key=? AND reservation_token=? AND status='in_progress'",
+                (utc_now(), scope_key, token),
+            )
+
     def complete_idempotent_request(
         self,
         scope_key: str,
         request_fingerprint: str,
         response: dict[str, Any],
+        *, reservation_token: str,
     ) -> dict[str, Any]:
         now = utc_now()
         response_json = json.dumps(response, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -537,10 +546,14 @@ class JobRepository:
                 if str(row["request_fingerprint"]) != str(request_fingerprint):
                     raise ValueError("IDEMPOTENCY_CONFLICT")
                 if str(row["status"]) == "in_progress":
-                    connection.execute(
-                        "UPDATE idempotency_requests SET status='completed',response_json=?,updated_at=? WHERE scope_key=? AND status='in_progress'",
-                        (response_json, now, scope_key),
+                    now = utc_now()
+                    updated = connection.execute(
+                        "UPDATE idempotency_requests SET status='completed',response_json=?,updated_at=? "
+                        "WHERE scope_key=? AND status='in_progress' AND reservation_token=? AND reservation_expires_at>?",
+                        (response_json, now, scope_key, reservation_token, now),
                     )
+                    if updated.rowcount != 1:
+                        raise ValueError("IDEMPOTENCY_RESERVATION_LOST")
                 row = connection.execute(
                     "SELECT * FROM idempotency_requests WHERE scope_key=?", (scope_key,)
                 ).fetchone()
@@ -1743,7 +1756,7 @@ class JobRepository:
                         )
                 cursor = connection.execute(
                     """
-                    UPDATE job_items SET status='pending', available_at=?, error_code=NULL, completed_at=NULL,
+                    UPDATE job_items SET status='pending', attempts=0, available_at=?, error_code=NULL, completed_at=NULL,
                                          dead_lettered_at=NULL WHERE job_id=? AND status='failed'
                     """,
                     (now, job_id),

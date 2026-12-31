@@ -215,7 +215,7 @@ def test_soft_timeout_reaches_shutdown_fence_without_external_stop(app, monkeypa
         def __init__(self, **kwargs):
             pass
 
-        def submit(self, function, item):
+        def submit(self, function, item, accepted):
             future = Future()
             future.set_running_or_notify_cancel()
             return future
@@ -832,6 +832,8 @@ def test_renderer_cache_fingerprint_is_bounded_atomic_and_corruption_safe(tmp_pa
     changed = dict(base, crop=[0.2, 0.5])
     assert cache.get(changed) is None
     path = cache.root / f"{cache.fingerprint(base)}.png"
+    Image.new("RGB", (1, 1), "red").save(path)
+    assert cache.get_bytes(base) is None
     path.write_bytes(b"broken")
     assert cache.get(base) is None
     assert not path.exists()

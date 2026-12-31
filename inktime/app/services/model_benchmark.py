@@ -40,7 +40,8 @@ from inktime.app.domain.analysis.scoring import (
 )
 from inktime.app.services.analysis import FULL_ANALYSIS_TOKEN_CAP
 from inktime.app.services.benchmark_metrics import calculate_benchmark_metrics
-from inktime.app.providers.base import ProviderResponse, VisionAttemptState, IncompleteProviderResponse, assert_complete_response
+from inktime.app.repositories.providers import ProviderRepository
+from inktime.app.providers.base import Usage, ProviderResponse, VisionAttemptState, IncompleteProviderResponse, assert_complete_response
 from inktime.app.providers.config import effective_provider_kind, normalize_options
 from inktime.app.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
 
@@ -794,6 +795,12 @@ class ModelBenchmarkService:
             class _BudgetStop(Exception):
                 pass
 
+            def exceeds_remaining(provider, model, cap):
+                if self.provider_factory is not OpenAICompatibleProvider or self.budgets is None:
+                    return False
+                estimate = provider.estimate_cost(model, Usage(input_tokens=8000, output_tokens=cap))
+                return estimate is not None and math.isfinite(estimate) and estimate > max_cost - spent
+
             for axis in axes:
                 metrics = _new_metrics()
                 axis_images = _resize_fixture_images(
@@ -811,6 +818,9 @@ class ModelBenchmarkService:
                 quality_items: list[dict[str, Any]] = []
                 provider = self._provider(axis, api_key=api_key, base_url=base_url)
                 try:
+                    if self.provider_factory is OpenAICompatibleProvider and self.budgets is not None and self.provider_id:
+                        with self.budgets.database.session() as connection:
+                            provider.pricing = ProviderRepository.read_pricing(connection, self.provider_id)
                     if requests_used >= max_requests or report["stopped_by_budget"]:
                         report["stopped_by_budget"] = True
                         raise _BudgetStop
@@ -833,6 +843,9 @@ class ModelBenchmarkService:
                         raise BenchmarkError(f"Provider /models capability check 失敗：{message or 'unknown'}")
                     for record, image in zip(selected, axis_images, strict=True):
                         if requests_used >= max_requests or spent >= max_cost or report["stopped_by_budget"]:
+                            report["stopped_by_budget"] = True
+                            break
+                        if exceeds_remaining(provider, axis.model, axis.live_cap):
                             report["stopped_by_budget"] = True
                             break
                         started = time.perf_counter()
@@ -881,6 +894,9 @@ class ModelBenchmarkService:
                                         semantic_snapshot = semantic_repair_snapshot(repair_source)
                                     except AnalysisValidationError:
                                         continue
+                                    if exceeds_remaining(provider, axis.model, repair_output_token_cap(getattr(self.budgets, "settings", None))):
+                                        report["stopped_by_budget"] = True
+                                        break
                                     repairs += 1
                                     metrics["repair_requests"] += 1
                                     repair_response = self._paid_call(provider, "repair_json",

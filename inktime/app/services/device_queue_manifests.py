@@ -95,7 +95,7 @@ class DeviceQueueManifestService:
                     queue_item_id=item_id,
                     reason=str(authorization.reason or "not_authorized"),
                 )
-                continue
+                break  # Do not promote later online frames over a blocked head.
             try:
                 payload = self.release_service.payload_entry_for_authorization(authorization)
             except (OSError, PermissionError, UnsafePathError, ValueError):
@@ -104,7 +104,7 @@ class DeviceQueueManifestService:
                     queue_item_id=item_id,
                     reason="invalid_payload",
                 )
-                continue
+                break
             filename = str(payload["name"])
             release_manifest = authorization.manifest or {}
             items.append(

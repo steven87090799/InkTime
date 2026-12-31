@@ -107,9 +107,9 @@ def test_provider_http_context_distinguishes_auth_quota_rate_limit_and_outage(st
 
 
 def test_reused_error_code_does_not_misdiagnose_privacy_rejection_as_provider_failure():
-    error = explain_error("VLM-008", "已確認為截圖；為保護隱私與額度，禁止送入 AI 模型")
+    error = explain_error("VLM-008", "禁止上傳")
     assert error["title"] == "這張照片不允許傳送給模型"
-    assert "不是模型故障" in error["detail"]
+    assert "照片或內容相同的副本已受上傳限制" in error["detail"]
     disabled = explain_error("VLM-008", "AI 模式目前為關閉；不會建立模型工作")
     assert disabled["title"] == CATALOG["ANALYSIS-DISABLED"]["title"]
     endpoint = explain_error("VLM-005", "No endpoints found that can handle the requested parameters", 404)

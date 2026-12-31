@@ -667,6 +667,18 @@ def encode_image(
                 rgb, working_profile, lookup, working_dither, float(strength), protected_mask=protected_mask,
             )
 
+    if protected_mask is not None and dither in {"warm_vivid_c", "gooddisplay", "photo_smooth"}:
+        if protected_mask.size != rgb.size:
+            raise ValueError("文字保護遮罩尺寸不符")
+        monochrome = {c.name: i for i, c in enumerate(profile.colors) if c.name in {"black", "white"}}
+        mask = protected_mask.convert("1", dither=Image.Dither.NONE)
+        gray = rgb.convert("L").tobytes()
+        for offset, protected in enumerate(mask.convert("L").tobytes()):
+            if protected:
+                index = monochrome["white" if gray[offset] >= 128 else "black"]
+                indexes[offset] = index
+                preview.putpixel((offset % rgb.width, offset // rgb.width), preview_palette[index].rgb)
+
     if profile.pixel_format == "2bpp":
         payload = bytearray((len(indexes) + 3) // 4)
         for index, palette_index in enumerate(indexes):

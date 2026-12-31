@@ -2952,6 +2952,20 @@ MIGRATIONS = (
                  AND NOT EXISTS(SELECT 1 FROM openai_budget_receipts WHERE usage_id=u.id)""",
         ),
     ),
+    Migration(
+        85,
+        "分析分頁索引及錯誤活動時鐘保護",
+        (
+            """CREATE TRIGGER error_clock_singleton BEFORE INSERT ON error_activity_clock
+               WHEN EXISTS(SELECT 1 FROM error_activity_clock)
+               BEGIN SELECT RAISE(ABORT,'error_activity_clock already initialized'); END""",
+            """CREATE TRIGGER error_clock_preserve BEFORE DELETE ON error_activity_clock
+               BEGIN SELECT RAISE(ABORT,'error_activity_clock is required'); END""",
+            "CREATE INDEX idx_photos_analysis_page ON photos("
+            "never_upload,lifecycle_status,-COALESCE(local_candidate_score,-1),COALESCE(captured_at,created_at),id) "
+            "WHERE local_features_status='complete'",
+        ),
+    ),
 )
 
 
@@ -3628,45 +3642,50 @@ def _assert_no_unfinished_migration(database: Database) -> None:
         with database.transaction(operation="migration_recovery") as connection:
             if not _table_exists(connection, "migration_history"):
                 return
-            unfinished = connection.execute(
+            rows = connection.execute(
                 """
                 SELECT id,schema_version,migration_name,backup_path
                 FROM migration_history
                 WHERE migration_status='running'
-                ORDER BY id DESC LIMIT 1
+                ORDER BY id
                 """
-            ).fetchone()
-            if unfinished is None:
+            ).fetchall()
+            if not rows:
                 return
-            migration = next(
-                (
-                    candidate
-                    for candidate in MIGRATIONS
-                    if candidate.version == int(unfinished["schema_version"])
-                ),
-                None,
-            )
-            committed = connection.execute(
-                "SELECT name FROM schema_migrations WHERE version=?",
-                (unfinished["schema_version"],),
-            ).fetchone()
-            if (
-                migration is not None
-                and str(unfinished["migration_name"]) == migration.name
-                and committed is not None
-                and str(committed["name"]) == migration.name
-                and _migration_integrity_is_ok(connection)
-            ):
-                updated = connection.execute(
-                    """
-                    UPDATE migration_history
-                    SET migration_completed_at=?,migration_status='completed',error_message=NULL
-                    WHERE id=? AND migration_status='running'
-                    """,
-                    (_utc_now(), unfinished["id"]),
+            integrity_ok = _migration_integrity_is_ok(connection)
+            for unfinished in rows:
+                migration = next(
+                    (
+                        candidate
+                        for candidate in MIGRATIONS
+                        if candidate.version == int(unfinished["schema_version"])
+                    ),
+                    None,
                 )
-                if updated.rowcount == 1:
-                    return
+                committed = connection.execute(
+                    "SELECT name FROM schema_migrations WHERE version=?",
+                    (unfinished["schema_version"],),
+                ).fetchone()
+                if (
+                    migration is not None
+                    and str(unfinished["migration_name"]) == migration.name
+                    and committed is not None
+                    and str(committed["name"]) == migration.name
+                    and integrity_ok
+                ):
+                    updated = connection.execute(
+                        """
+                        UPDATE migration_history
+                        SET migration_completed_at=?,migration_status='completed',error_message=NULL
+                        WHERE id=? AND migration_status='running'
+                        """,
+                        (_utc_now(), unfinished["id"]),
+                    )
+                    if updated.rowcount == 1:
+                        continue
+                break
+            else:
+                return
     except MigrationError:
         raise
     except sqlite3.Error as exc:

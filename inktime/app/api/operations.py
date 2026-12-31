@@ -737,7 +737,7 @@ def enqueue_scan():
         build_thumbnails = json_bool(
             payload,
             "build_thumbnails",
-            default=True,
+            default=mode != "metadata-only",
             error_prefix="SCAN-003",
         )
     except JsonScalarError as exc:

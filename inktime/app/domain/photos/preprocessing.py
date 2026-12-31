@@ -146,6 +146,9 @@ def _safe_exif_json(values: dict[str, Any]) -> str:
     """Bound EXIF before it reaches SQLite; binary values are never persisted."""
     safe: dict[str, Any] = {}
     for key in sorted(values):
+        if str(key).casefold() in {"makernote", "cameraownername", "bodyserialnumber", "lensserialnumber",
+                                  "serialnumber", "42032", "42033", "42037", "37500"}:
+            continue
         value = values[key]
         if isinstance(value, bytes):
             safe[key] = (

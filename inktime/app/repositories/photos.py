@@ -449,7 +449,9 @@ class PhotoRepository:
                         row
                         for row in by_phash.get(features.perceptual_hash, [])
                         + pending_by_phash.get(features.perceptual_hash, [])
-                        if existing is None or str(row["id"]) != str(existing["id"])
+                        if (existing is None or str(row["id"]) != str(existing["id"]))
+                        and features.difference_hash not in {None, "", "0000000000000000", "ffffffffffffffff"}
+                        and row.get("difference_hash") == features.difference_hash
                     ]
                 duplicate_source = eligible_exact[0] if eligible_exact else (near[0] if near else None)
                 inherited = bool(eligible_exact)
@@ -499,6 +501,7 @@ class PhotoRepository:
                 pending = {
                     "id": photo_id,
                     "relative_path": item.relative_path,
+                    "difference_hash": features.difference_hash,
                     "duplicate_group_id": duplicate_group,
                 }
                 pending_by_hash.setdefault(features.sha256, []).append(pending)
@@ -1067,7 +1070,7 @@ class PhotoRepository:
                 reconciliation = "applied"
                 if marked:
                     self._mark_library_ranking_dirty(connection, str(scan["library_id"]), now)
-            if status == "completed" and int(counts.get("failed", 0)) > 0:
+            if status == "completed" and any(int(counts.get(k, 0)) > 0 for k in ("failed", "unsupported_raw", "unsupported_images")):
                 status = "completed_with_warnings"
                 warning_code = "SCAN-PHOTO-WARNINGS"
             connection.execute(
@@ -1872,7 +1875,8 @@ class PhotoRepository:
                 active.update(
                     str(row["sha256"]).casefold()
                     for row in connection.execute(
-                        f"SELECT DISTINCT sha256 FROM photos WHERE sha256 IN ({placeholders})",  # noqa: S608
+                        f"SELECT DISTINCT sha256 FROM photos WHERE sha256 IN ({placeholders}) "  # noqa: S608
+                        "AND lifecycle_status NOT IN ('deleted','archived')",
                         tuple(chunk),
                     ).fetchall()
                 )
@@ -2497,7 +2501,17 @@ class PhotoRepository:
     def score_population(self, library_id: str | None = None) -> list[float]:
         """Pure read of active, eligible Vision v4/v5 semantic scores for one library."""
         global _SCORE_POPULATION_CACHE
-        cache_key = f"{self.database.path}:{library_id or 'all'}"
+        # Observe changes by other workers without opening an extra SQLite reader.
+        def file_revision(path: Path):
+            try:
+                info = path.stat()
+                return info.st_ino, info.st_size, info.st_mtime_ns
+            except OSError:
+                return None
+
+        path = Path(self.database.path)
+        revision = (file_revision(path), file_revision(Path(str(path) + "-wal")))
+        cache_key = f"{path}:{library_id or 'all'}:{revision}"
         now = time.monotonic()
         with _SCORE_POPULATION_LOCK:
             if (

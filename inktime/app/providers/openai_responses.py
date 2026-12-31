@@ -50,6 +50,23 @@ def responses_to_completion(payload: dict) -> dict:
     }
 
 
+def _bound_sdk_response(response) -> None:
+    """HTTP response hook, before the SDK parses or buffers the response."""
+    chunks = []
+    size = 0
+    for chunk in response.iter_bytes(chunk_size=65536):
+        size += len(chunk)
+        if size > 16 * 1024 * 1024:
+            response.close()
+            raise ProviderHTTPError(
+                "Provider 回應超過解析上限", "VLM-RESPONSE-SIZE",
+                ambiguous=True, request_started=True, vision_started=True,
+            )
+        chunks.append(chunk)
+    # httpx Response.read() uses this same buffer for subsequent SDK reads.
+    response._content = b"".join(chunks)
+
+
 class _ResponsesSDKSession:
     """Use the official SDK without its automatic retries or environment keys.
 
@@ -71,7 +88,7 @@ class _ResponsesSDKSession:
             base_url=provider.base_url,
             max_retries=0,
             timeout=Timeout(provider.timeout, connect=min(10.0, provider.timeout)),
-            http_client=DefaultHttpxClient(follow_redirects=False),
+            http_client=DefaultHttpxClient(follow_redirects=False, event_hooks={"response": [_bound_sdk_response]}),
         )
         # Passing empty strings prevents SDK environment fallback; clear them
         # after construction so optional headers are omitted rather than empty.

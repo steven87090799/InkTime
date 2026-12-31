@@ -1,5 +1,7 @@
 # 13.3 吋 E6 韌體（歷史 beta，未接入現行發布流程）
 
+**只供歷史查考。** 此版本使用固定熱點密碼，設定頁沒有一次性授權，舊下載不核對裝置身分和內容。請勿接入實際圖庫或部署到家庭網路。
+
 這個目錄保留 ESP32-D0WD-V3／13.3 吋六色面板的實驗程式。面板為 1600×1200；程式的直向 framebuffer 為 1200×1600、4bpp、960,000 bytes，分成左右兩個 480,000-byte 檔案。
 
 目前 sketch 仍使用 `/static/inktime/<key>/photo_13in3_6c_*_L.bin`／`_R.bin` 舊下載方式，尚未接入版本化 Device Secret、Manifest／Queue ACK。主線已退休該 Legacy server 路由；現行 Web 只有 480×800 的三種 7.3 吋 Profile，**不提供可直接選用的 13.3 吋正式 Release**。

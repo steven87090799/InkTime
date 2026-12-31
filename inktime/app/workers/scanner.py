@@ -373,7 +373,7 @@ class PhotoScanner:
                     counter = "unsupported_raw" if media_type == "unsupported_raw" else "unsupported_images"
                     counts[counter] += 1
                     counts["checked"] += 1
-                    counts["failed"] += 1
+                    counts["skipped"] += 1
                     errors.append(_scan_error(path.relative_to(root).as_posix(), stage="format",
                                               error_code="IMG-UNSUPPORTED", retryable=False,
                                               exc=ValueError("此圖片格式尚未支援，未進入模型處理")))

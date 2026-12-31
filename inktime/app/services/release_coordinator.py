@@ -239,6 +239,20 @@ class ReleaseCoordinator:
                 if publish_global:
                     self.publisher.activate_manifests(verified)
                 with self.database.transaction() as connection:
+                    if publish_global:
+                        # Keep device, rollback and schedule references usable.
+                        connection.executemany(
+                            """UPDATE releases AS r SET status='superseded'
+                               WHERE r.render_profile=? AND r.status='published' AND r.reconciliation_status='ok'
+                               AND NOT EXISTS (SELECT 1 FROM device_render_releases d WHERE d.release_id=r.id)
+                               AND NOT EXISTS (SELECT 1 FROM device_content_queue_items q WHERE q.release_id=r.id)
+                               AND NOT EXISTS (SELECT 1 FROM device_offline_schedule_slots s WHERE s.release_id=r.id)
+                               AND NOT EXISTS (SELECT 1 FROM device_content_queues q WHERE r.id IN
+                                 (q.current_release_id,q.last_known_good_release_id,q.next_queued_release_id,q.emergency_fallback_release_id))
+                               AND NOT EXISTS (SELECT 1 FROM rollout_campaigns c WHERE r.id IN (c.release_id,c.previous_release_id))
+                               AND NOT EXISTS (SELECT 1 FROM rollout_targets t WHERE t.rollback_release_id=r.id)""",
+                            [(manifest["render_profile"],) for manifest in verified],
+                        )
                     for manifest in verified:
                         connection.execute(
                             "UPDATE releases SET status='published',published_at=?,failure_reason=NULL,"
@@ -275,7 +289,8 @@ class ReleaseCoordinator:
                                     manifest["release_id"],
                                     now,
                                     json.dumps(
-                                        {"render_profile": manifest["render_profile"], "content_sha256": hashes.get(photo_id)},
+                                        {"render_profile": manifest["render_profile"], "content_sha256": hashes.get(photo_id),
+                                         "event": "published", "published_at": now},
                                         ensure_ascii=False,
                                     ),
                                 )
@@ -489,7 +504,7 @@ class ReleaseCoordinator:
                 SELECT r.id
                 FROM releases r
                 WHERE r.status IN ('published','superseded','staged_failed')
-                  AND r.reconciliation_status!='payload_pruned'
+                  AND COALESCE(r.reconciliation_status,'')!='payload_pruned'
                   AND r.created_at<?
                   AND r.id NOT IN (SELECT value FROM json_each(?))
                   AND NOT EXISTS (SELECT 1 FROM device_render_releases drr WHERE drr.release_id=r.id)
@@ -555,7 +570,7 @@ class ReleaseCoordinator:
                                     FROM releases r
                                     WHERE r.id=?
                                       AND r.status IN ('published','superseded','staged_failed')
-                                      AND r.reconciliation_status!='payload_pruned'
+                                      AND COALESCE(r.reconciliation_status,'')!='payload_pruned'
                                       AND r.created_at<?
                                       AND NOT EXISTS (SELECT 1 FROM device_render_releases drr WHERE drr.release_id=r.id)
                                       AND NOT EXISTS (SELECT 1 FROM device_content_queue_items qi WHERE qi.release_id=r.id)
@@ -582,7 +597,7 @@ class ReleaseCoordinator:
                                         SET reconciliation_status='payload_pruned'
                                         WHERE id=?
                                           AND status IN ('published','superseded','staged_failed')
-                                          AND reconciliation_status!='payload_pruned'
+                                          AND COALESCE(reconciliation_status,'')!='payload_pruned'
                                         """,
                                         (release_id,),
                                     )

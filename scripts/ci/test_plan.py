@@ -1369,7 +1369,24 @@ def classify_paths(paths: Iterable[str]) -> dict[str, Any]:
             production_domains.update(path_domains & PRODUCTION_DOMAINS)
         if unknown:
             unknown_paths.append(path)
-        if path in FULL_ONLY_TEST_PATH_REASONS:
+        if path.startswith("inktime/app/api/") and path.endswith(".py"):
+            suites.add("web_api_owner")
+            for prefix, owner in (
+                ("photo", "scanner_photos_owner"), ("device", "device_api_contract_owner"),
+                ("jobs", "queue_resilience_owner"), ("resilience", "queue_resilience_owner"),
+                ("render", "render_release_owner"), ("display", "render_release_owner"),
+                ("batch", "provider_analysis_owner"), ("analysis", "provider_analysis_owner"),
+                ("ai_", "provider_analysis_owner"), ("scoring", "provider_analysis_owner"),
+                ("review", "scanner_photos_owner"),
+            ):
+                if path.startswith("inktime/app/api/" + prefix):
+                    suites.add(owner)
+        if path in FULL_ONLY_TEST_PATH_REASONS or (
+            path.startswith("tests/") and (
+                path.endswith("/conftest.py") or "/fixtures/" in path
+                or path.startswith(("tests/performance/", "tests/fixtures/"))
+            )
+        ):
             full_only_test_paths.append(path)
         elif path.startswith(("tests/unit/", "tests/integration/")) and path.endswith(".py"):
             if not _covers_test(path, path_suites):

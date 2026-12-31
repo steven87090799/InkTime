@@ -52,6 +52,9 @@ def test_thumbnail_generation_is_single_flight_atomic_and_validated(tmp_path):
         image.verify()
     assert not list(cache.root.glob("*.tmp"))
 
+    Image.new("RGB", (24, 24), "red").save(destination, "JPEG")
+    with Image.open(cache.get_or_create(source, digest, 512)) as restored:
+        assert restored.size == (512, 384)
     destination.write_bytes(b"corrupt")
     assert cache.get_or_create(source, digest, 512) == destination
     with Image.open(destination) as image:

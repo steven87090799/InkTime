@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import errno
 from hashlib import sha256
 import logging
+from io import BytesIO
 import os
 from pathlib import Path
 import stat
@@ -281,6 +282,21 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
             result = oriented.convert("I").point(lambda value: value / 256).convert("RGB")
         else:
             result = oriented.convert("RGB")
+        icc = opened.info.get("icc_profile")
+        if isinstance(icc, bytes) and 0 < len(icc) <= 1024 * 1024 and oriented.mode in {"RGB", "RGBA"}:
+            try:
+                from PIL import ImageCms
+                converted = ImageCms.profileToProfile(
+                    result, ImageCms.ImageCmsProfile(BytesIO(icc)), ImageCms.createProfile("sRGB"), outputMode="RGB"
+                )
+            except (ImportError, OSError, ValueError, TypeError):
+                pass  # Invalid metadata must not make a readable source disappear.
+            except ImageCms.PyCMSError:
+                pass
+            else:
+                if converted is not None:
+                    result.close()
+                    result = converted
         result.info.clear()  # no stale EXIF/XMP orientation or GPS in derivatives
         return result
     finally:

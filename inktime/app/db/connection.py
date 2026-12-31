@@ -316,6 +316,9 @@ class Database:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA wal_autocheckpoint = 1000")
+        # Limit retained space after reset. A live reader may still pin the WAL.
+        connection.execute("PRAGMA journal_size_limit = 67108864")
         # Paid-operation checkpoints and accepted analysis must survive power loss.
         # FULL syncs each WAL commit; NORMAL may lose recently committed rows.
         connection.execute("PRAGMA synchronous = FULL")

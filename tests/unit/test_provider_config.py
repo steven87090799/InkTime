@@ -37,6 +37,12 @@ def test_private_http_rejects_public_and_unpinned_hostnames(base_url):
         validate_base_url("openai_compatible", base_url, {"allow_private_http": True})
 
 
+@pytest.mark.parametrize("host", ["169.254.169.254", "[::ffff:169.254.169.254]", "[fe80::1]", "[::]"])
+def test_special_addresses_are_not_provider_endpoints(host):
+    with pytest.raises(ValueError, match="PROVIDER-018"):
+        validate_base_url("openai_compatible", f"https://{host}/v1")
+
+
 def test_https_hostname_and_openrouter_are_unaffected():
     assert validate_base_url("openai_compatible", "https://provider.internal/v1") == "https://provider.internal/v1"
     assert validate_base_url("openrouter", "https://openrouter.ai/api/v1") == "https://openrouter.ai/api/v1"

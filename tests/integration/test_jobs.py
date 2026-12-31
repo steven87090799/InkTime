@@ -148,10 +148,15 @@ def test_request_level_idempotency_ledger_is_atomic_replayable_and_conflict_safe
             {"analysis_spec": {}, "batches": []},
         )
 
+    with pytest.raises(ValueError, match="IDEMPOTENCY_RESERVATION_LOST"):
+        repository.complete_idempotent_request(
+            empty_scope, "fingerprint-empty", {}, reservation_token=owner["reservation_token"]
+        )
     completed = repository.complete_idempotent_request(
         scope,
         "fingerprint-a",
         {"jobs": [{"id": "job-a"}], "queued": 1, "batch_by": "folder"},
+        reservation_token=first["reservation_token"],
     )
     assert completed["status"] == "completed"
     replay = repository.reserve_idempotent_request(scope, "fingerprint-a", {"batches": []})

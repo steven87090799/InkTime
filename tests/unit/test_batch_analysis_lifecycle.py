@@ -3302,7 +3302,7 @@ def test_candidate_keyset_and_paid_content_fences_have_supporting_indexes(app, t
             after=(-1.0, row["created_at"], "candidate-000010"), size=128,
         )
         details = " ".join(str(item[3]) for item in connection.execute("EXPLAIN QUERY PLAN " + page_sql, parameters))
-        assert "idx_photos_batch_candidate_page" in details
+        assert "idx_photos_analysis_page" in details
         assert "USE TEMP B-TREE FOR ORDER BY" not in details
         assert "idx_billable_content_state" in details
         assert connection.execute("PRAGMA index_info(idx_analysis_batch_items_fingerprint)").fetchone()[2] == "content_sha256"
