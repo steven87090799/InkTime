@@ -461,6 +461,19 @@ def test_permanent_image_failures_do_not_retry_without_source_or_config_fix(code
     assert classify_failure(code) == FailureClass.TERMINAL_NO_RETRY
 
 
+def test_large_decode_checks_memory_before_allocating_pixels(tmp_path):
+    from types import SimpleNamespace
+    header = SimpleNamespace(format="PNG", width=8000, height=6000)
+    (tmp_path / "memory.max").write_text(str(512 * 1024**2))
+    (tmp_path / "memory.current").write_text(str(384 * 1024**2))
+    (tmp_path / "memory.stat").write_text("inactive_file 0\n")
+    with pytest.raises(formats.ImageSourceError) as failure:
+        formats._check_decode_capacity(header, tmp_path)
+    assert failure.value.retryable
+    (tmp_path / "memory.max").write_text("max")
+    formats._check_decode_capacity(header, tmp_path)
+
+
 def test_decode_capacity_failure_remains_retryable():
     from inktime.app.domain.jobs.failure_policy import classify_failure, FailureClass
 

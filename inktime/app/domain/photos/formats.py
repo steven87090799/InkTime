@@ -254,6 +254,23 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
         raise ImageSourceError("IMG-CORRUPT", "圖片無法解碼或內容已損壞") from exc
 
 
+def _check_decode_capacity(opened: Image.Image, root: Path = Path("/sys/fs/cgroup")) -> None:
+    """Guard large full-resolution decodes on memory-limited cgroup v2 hosts."""
+    pixels = opened.width * opened.height
+    if opened.format == "JPEG" or pixels < 8_000_000:
+        return
+    try:
+        limit = int((root / "memory.max").read_text(encoding="ascii"))
+        current = int((root / "memory.current").read_text(encoding="ascii"))
+        stats = dict(line.split() for line in (root / "memory.stat").read_text(encoding="ascii").splitlines())
+        reclaimable = int(stats.get("inactive_file", "0"))
+    except (OSError, ValueError):
+        return  # Unbounded cgroup, another platform or no accessible telemetry.
+    # Allow space for full decode, codec scratch data and bounded working RGB.
+    if limit - max(0, current - reclaimable) < pixels * 8 + 32 * 1024 * 1024:
+        raise ImageSourceError("IMG-DECODE-BUSY", "可用記憶體不足，稍後再解碼大型圖片", 503)
+
+
 def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_exif: bool = True) -> Image.Image:
     """Consume a source inside safe_image_open; return an independent small RGB.
 
@@ -265,6 +282,7 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
         max(1, min(int(requested[0]), MAX_WORKING_EDGE)),
         max(1, min(int(requested[1]), MAX_WORKING_EDGE)),
     )
+    _check_decode_capacity(opened)
     opened.draft("RGB", bounds)
     # Non-JPEG codecs still decode fully here, under the single shared slot.
     # Reduce BEFORE any full-size transpose, RGBA/RGB conversion, or copy.

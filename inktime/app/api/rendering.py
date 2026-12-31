@@ -1022,6 +1022,7 @@ def publish_history_test_release():
         abort(409, description="HISTORY-002 來源內容已變更，請重新掃描並預覽")
     job_settings = {
         "operation": "history_test_release",
+        "content_mode": content_mode(settings),
         "input_token": token,
         "input_suffix": suffix,
         "photo_sha": photo_sha,

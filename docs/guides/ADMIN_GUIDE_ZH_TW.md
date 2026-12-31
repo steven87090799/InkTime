@@ -103,6 +103,8 @@
 
 舊版設定 `floyd_steinberg` 與 `serpentine_floyd_steinberg` 使用相同的逐行交替掃描，保留兩個名稱供既有設定讀取。
 
+城市資料來源追蹤（#328）採用初始提交 `c53e283` 的 `data/world_cities_zh.csv`，欄位包括 `geonameid`。目前缺原始下載位置、版本與授權文件，不能單靠欄位名確認授權。保留原始地名供查核。臺灣套用在地地名表，臺港澳以外優先使用英文地名以避免直接顯示簡體字。
+
 照片含 GPS 時，正式渲染預設會在短文案下方加入「地點｜最近城市」。城市由 `data/world_cities_zh.csv` 離線比對，精確經緯度不會印在畫面；超過 `render.location_max_distance_km` 找不到可信城市時就不顯示。可用 `render.show_location` 完全停用。
 
 ## 智慧裁切、E6 適合度與相框版型

@@ -274,11 +274,15 @@ class DeviceReleaseService:
                     return None
         return versions or None
 
-    def history_source_current(self, identifier: str, digest: str) -> bool:
+    def history_source_current(self, identifier: str, digest: str, *, presentation: str | None = None) -> bool:
         from inktime.app.repositories.settings import SettingsRepository
         from inktime.app.domain.photos.formats import assert_source_content
 
-        local = SettingsRepository(self.database).get("render.content_mode") == "photo_only"
+        if presentation is None:
+            presentation = SettingsRepository(self.database).get("render.content_mode", "photo_caption")
+        if presentation not in ("photo_only", "photo_caption"):
+            return False
+        local = presentation == "photo_only"
         row = RenderCandidateRepository(self.database).get_many([identifier], local=local).get(identifier)
         if not row or row.get("sha256") != digest or len(str(digest or "")) != 64:
             return False
@@ -425,7 +429,10 @@ class DeviceReleaseService:
         plans = options.get("render_plans") if isinstance(options, dict) else None
         explicit_test_upload = source == "test_assignment" and not plans
         if explicit_test_upload and isinstance(options, dict) and options.get("history_photo_id"):
-            if not self.history_source_current(options["history_photo_id"], str(options.get("source_sha256") or "")):
+            if not self.history_source_current(
+                options["history_photo_id"], str(options.get("source_sha256") or ""),
+                presentation=options.get("content_mode"),
+            ):
                 return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
         if not explicit_test_upload and not self._formal_content_is_current(manifest):
             return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)

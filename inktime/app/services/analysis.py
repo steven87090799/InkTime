@@ -888,12 +888,30 @@ class PhotoAnalysisService:
             schema_version = 5 if prompt_version.startswith("photo-analysis-v5-") else SCHEMA_VERSION
         if schema_version not in {5, SCHEMA_VERSION}:
             raise ValueError("分析計畫的 Schema 版本不支援")
-        request_fingerprint = fingerprint(
-            {
-                **fingerprint_material,
-                "schema_version": schema_version,
+        request_fingerprint = fingerprint({**fingerprint_material, "schema_version": schema_version})
+        if not provider_prompt_contract_sha256 and analysis_spec is not None:
+            legacy_controls = {
+                "scoring_rules": analysis_spec.get("scoring_rules_sha256") or analysis_spec.get("scoring_rules"),
+                "caption_controls": caption_controls or analysis_spec.get("caption_controls"),
+                "provider_revision": analysis_spec.get("provider_behavior_revision"),
             }
-        )
+            if any(legacy_controls.values()):
+                # Never strand an already paid response on its original key.
+                original_key = request_fingerprint
+                if not force_recompute and (
+                    self.photos.get_ai_cache(
+                        content_sha256=content_sha256, provider=actual_provider, model_name=model,
+                        prompt_version=prompt_version, schema_version=schema_version,
+                        schema_kind=schema_kind, vision_request_fingerprint=original_key,
+                    ) is not None or BillableOperationRepository(self.photos.database).check_retry(
+                        content_sha256, original_key, reuse_completed=True, job_id=job_id,
+                    )
+                ):
+                    raise SavedModelResultAvailableError("舊版分析有付費紀錄，先復原原始回覆")
+                request_fingerprint = fingerprint({
+                    **fingerprint_material, "schema_version": schema_version,
+                    "legacy_controls": legacy_controls,
+                })
         cache_schema_kind = schema_kind
         cache_schema_version = schema_version
         vision_json = canonical_json(vision_input)

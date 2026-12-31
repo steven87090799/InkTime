@@ -181,6 +181,8 @@ class RenderCandidateRepository:
     ) -> list[dict[str, Any]]:
         """Resolve one release contract per requested photo, without N+1 queries.
 
+        Execution controls how evidence is produced, never permission to
+        display it. Keep the argument for existing callers and frozen jobs.
         Caption presentation requires v6 analysis; photo-only presentation uses
         scanner evidence while background analysis proceeds independently.
         """
