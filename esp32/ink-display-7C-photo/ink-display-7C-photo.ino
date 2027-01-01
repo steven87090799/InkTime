@@ -1463,6 +1463,13 @@ static bool samePendingQueueAck(
     && left.event == right.event;
 }
 
+static bool samePendingAckResult(const PendingQueueAck &left, const PendingQueueAck &right) {
+  return left.displaySkipped == right.displaySkipped
+    && left.errorCode == right.errorCode
+    && left.delayedTerminal == right.delayedTerminal
+    && (!left.delayedTerminal || (left.releaseId == right.releaseId && left.eventEpoch == right.eventEpoch));
+}
+
 static bool terminalAckEvidence(const PendingQueueAck &pending) {
   return (pending.event == inktime::QueueEvent::DisplayCompleted
       || pending.event == inktime::QueueEvent::DisplayFailed);
@@ -1969,6 +1976,11 @@ static bool persistPendingQueueAck(const PendingQueueAck &pending) {
     const PendingQueueAck &existing = current[index];
     if (existing.valid && samePendingQueueAck(existing, pending)) {
       journal.end();
+      if (!samePendingAckResult(existing, pending)) {
+        lastDeviceErrorCode = "DEVICE-QUEUE-ACK-CONFLICT";
+        lastDeviceErrorMessage = "ACK 結果不一致，保留原始紀錄";
+        return false;
+      }
       return true;
     }
   }
@@ -2044,6 +2056,10 @@ static bool removePendingQueueAck(const PendingQueueAck &pending) {
   for (uint8_t index = 0; index < count; ++index) {
     const PendingQueueAck &existing = current[index];
     if (existing.valid && samePendingQueueAck(existing, pending)) {
+      if (!samePendingAckResult(existing, pending)) {
+        journal.end();
+        return false;
+      }
       found = index;
       break;
     }

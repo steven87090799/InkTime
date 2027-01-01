@@ -271,6 +271,7 @@ class ThumbnailCache:
         )
         retained = sum(row[1] for row in inventory if row[4] in active_hashes and row[3] == 512)
         return {"files": len(candidates), "bytes": sum(row[1] for row in candidates),
+                "active_preview_budget_percent": round(100 * retained / max_bytes, 1) if max_bytes > 0 else None,
                 "active_preview_bytes": retained, "active_previews_over_budget": retained > max_bytes,
                 "checked": checked, "inventory": len(inventory)}
 

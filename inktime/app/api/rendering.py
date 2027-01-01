@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 import secrets
 import tempfile
 
@@ -39,7 +40,7 @@ from inktime.app.services.rendering import (
 from inktime.app.services.render_cache import RENDERER_VERSION
 from inktime.app.domain.analysis.execution_mode import execution_mode
 from inktime.app.domain.rendering.content_mode import content_mode
-from inktime.app.domain.rendering.manifest_io import read_release_manifest
+from inktime.app.domain.rendering.manifest_io import read_panel_preview, read_release_manifest
 
 
 bp = Blueprint("rendering", __name__)
@@ -1063,42 +1064,33 @@ def publish_history_test_release():
 @bp.get("/rendering/releases/<release_id>/<filename>")
 @login_required
 def release_preview(release_id: str, filename: str):
-    if not filename.startswith("preview_") or not filename.endswith(".png"):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release_id):
+        abort(404)
+    if not re.fullmatch(r"preview_[0-9]+[.]png", filename):
         abort(404)
     if _release_payload_pruned(release_id):
         abort(410, description="RENDER-012 Release Payload 已依保留政策移除")
+    directory = Path(current_app.config["INKTIME_RELEASE_DIR"]) / release_id
     try:
-        path = safe_join(current_app.config["INKTIME_RELEASE_DIR"], f"{release_id}/{filename}")
-    except UnsafePathError:
-        abort(404)
-    if not path.is_file():
-        abort(404)
-    if request.args.get("view") == "display":
-        try:
-            manifest_path = safe_join(
-                current_app.config["INKTIME_RELEASE_DIR"], f"{release_id}/manifest.json"
-            )
-            with manifest_path.open("rb") as handle:
-                raw = handle.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                abort(404)
-            manifest = json.loads(raw)
-            if not isinstance(manifest, dict) or manifest.get("release_id") != release_id:
-                abort(404)
-        except (OSError, ValueError, UnsafePathError):
+        if directory.is_symlink():
             abort(404)
-        # Published PNGs retain panel coordinates. Undo only the lossless
-        # landscape rotation for web viewing, using this release's frozen plan.
-        if manifest.get("orientation") == "landscape":
+        manifest = read_release_manifest(directory / "manifest.json")
+        files = manifest.get("files")
+        if manifest.get("release_id") != release_id or not isinstance(files, list):
+            abort(404)
+        matches = [f for f in files if isinstance(f, dict) and f.get("preview") == filename]
+        if len(matches) != 1:
+            abort(404)
+        raw = read_panel_preview(directory / filename, matches[0].get("preview_sha256"))
+    except (OSError, ValueError):
+        abort(404)
+    output = BytesIO(raw)
+    if request.args.get("view") == "display" and manifest.get("orientation") == "landscape":
+        with Image.open(output) as image, image.transpose(Image.Transpose.ROTATE_90) as display:
             output = BytesIO()
-            with Image.open(path) as image:
-                if image.width < image.height:
-                    with image.transpose(Image.Transpose.ROTATE_90) as display:
-                        display.save(output, "PNG")
-            if output.tell():
-                output.seek(0)
-                return send_file(output, mimetype="image/png", max_age=0, download_name=filename)
-    return send_file(path, mimetype="image/png", conditional=True)
+            display.save(output, "PNG")
+            output.seek(0)
+    return send_file(output, mimetype="image/png", conditional=True, max_age=0, download_name=filename)
 
 
 @bp.post("/api/v1/releases/<release_id>/rollback")

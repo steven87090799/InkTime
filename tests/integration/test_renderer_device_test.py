@@ -1046,3 +1046,31 @@ def test_oversized_preset_does_not_block_test_release(client, app, monkeypatch):
         DeviceTestReleaseStore(app.config["INKTIME_RELEASE_DIR"]).active(device_id, "gdep073e01_6c")
         is not None
     )
+
+
+def test_preview_rejects_unlisted_linked_or_changed_file(client, app):
+    from hashlib import sha256
+
+    create_admin(app)
+    login(client)
+    directory = Path(app.config["INKTIME_RELEASE_DIR"]) / "checked-preview"
+    directory.mkdir()
+    path = directory / "preview_1.png"
+    other = directory / "preview_2.png"
+    with Image.new("RGB", (480, 800), "white") as image:
+        image.save(other)
+    data = other.read_bytes()
+    manifest = {"release_id": directory.name, "files": [
+        {"preview": path.name, "preview_sha256": sha256(data).hexdigest()},
+    ]}
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    url = f"/rendering/releases/{directory.name}/"
+    assert client.get(url + other.name).status_code == 404
+    path.symlink_to(other)
+    assert client.get(url + path.name).status_code == 404
+    path.unlink()
+    path.write_bytes(data)
+    assert client.get(url + path.name).data == data
+    with Image.new("RGB", (480, 800), "black") as image:
+        image.save(path)
+    assert client.get(url + path.name + "?view=display").status_code == 404

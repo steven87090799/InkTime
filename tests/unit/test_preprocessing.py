@@ -46,6 +46,7 @@ def test_local_features_and_content_addressed_thumbnails(tmp_path):
     assert cache.size_bytes() > 0
     estimate = cache.estimate_cleanup(max_bytes=1, retention_days=1, active_hashes={features.sha256})
     assert estimate["active_preview_bytes"] == second.stat().st_size
+    assert estimate["active_preview_budget_percent"] == 100 * second.stat().st_size
     assert estimate["active_previews_over_budget"] is True
     assert cache.clear() == 1
 

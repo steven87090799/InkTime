@@ -288,10 +288,14 @@ class JobRepository:
                 )
                 connection.execute("UPDATE jobs SET total_items=? WHERE id=?", (total, job_id))
                 if expected_hashes is not None:
-                    actual = dict(connection.execute(
-                        "SELECT photo_id,analysis_content_sha256 FROM job_items WHERE job_id=?", (job_id,),
-                    ))
-                    if actual != expected_hashes or not actual or not all(actual.values()):
+                    # Job/photo uniqueness makes a count plus a streaming comparison
+                    # sufficient. Do not double the snapshot memory for large jobs.
+                    if not total or total != len(expected_hashes) or any(
+                        not digest or expected_hashes.get(photo_id) != digest
+                        for photo_id, digest in connection.execute(
+                            "SELECT photo_id,analysis_content_sha256 FROM job_items WHERE job_id=?", (job_id,)
+                        )
+                    ):
                         raise ValueError("IMG-CHANGED 照片內容已變更，請重新確認範圍")
                 parent = settings.get("parent_job_id")
                 if parent and (settings.get("source") == "retry-failed-current-route"
@@ -814,7 +818,7 @@ class JobRepository:
         job_id = str(uuid4())
         item_id = str(uuid4())
         now = utc_now()
-        active = "('pending','preparing','running','pausing','retrying')"
+        active = "('pending','preparing','running','pausing','retrying','paused','budget_exceeded')"
         with self.database.session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -884,7 +888,7 @@ class JobRepository:
         }.get(kind, 4)
 
     def active_count(self, kind: str, *, created_by: str | None = None) -> int:
-        where = "kind=? AND status IN ('pending','preparing','running','pausing','retrying')"
+        where = "kind=? AND status IN ('pending','preparing','running','pausing','retrying','paused','budget_exceeded')"
         parameters: list[object] = [kind]
         if created_by is not None:
             where += " AND created_by=?"

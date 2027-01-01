@@ -237,6 +237,10 @@ def test_status_api_validates_and_persists_phase_four_telemetry():
 def test_queue_ack_journal_is_compact_bounded_crc_checked_and_failure_visible():
     firmware = FIRMWARE.read_text(encoding="utf-8")
     for marker in (
+        "DEVICE-QUEUE-ACK-CONFLICT",
+        "left.displaySkipped == right.displaySkipped",
+        "left.errorCode == right.errorCode",
+        "left.eventEpoch == right.eventEpoch",
         "AckJournalBlob",
         "AckJournalSnapshotMeta",
         "AckJournalActivePointer",

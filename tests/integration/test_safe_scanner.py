@@ -609,3 +609,23 @@ def test_flat_photos_with_matching_hashes_do_not_form_near_duplicate_group(app, 
     scanner.scan("平坦影像", root, build_thumbnails=False)
     with app.extensions["inktime_database"].session() as connection:
         assert connection.execute("SELECT COUNT(*) FROM photos WHERE duplicate_group_id IS NULL").fetchone()[0] == 2
+
+
+def test_manual_cleanup_matches_worker_for_shared_and_missing_previews(app, tmp_path):
+    from inktime.app.api.operations import _active_thumbnail_hashes
+
+    photos = app.extensions["inktime_photo_repository"]
+    library = photos.ensure_library("cache", tmp_path)
+    with app.extensions["inktime_database"].transaction() as connection:
+        for i, (digest, state) in enumerate([
+            ("a", "missing"), ("b", "archived"), ("c", "deleted"),
+            ("d", "deleted"), ("d", "active"),
+        ]):
+            connection.execute(
+                """INSERT INTO photos(id,library_id,relative_path,sha256,status,lifecycle_status,created_at,updated_at)
+                   VALUES (?,?,?,?,'preprocessed',?,datetime('now'),datetime('now'))""",
+                (f"cache-{i}", library, f"{i}.jpg", digest * 64, state),
+            )
+    with app.app_context():
+        expected = photos.active_hashes_for([c * 64 for c in "abcd"])
+        assert _active_thumbnail_hashes() == expected == {"a" * 64, "d" * 64}

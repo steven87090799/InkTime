@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - production containers are Linux/POSIX.
 
 from PIL import Image
 
-from .manifest_io import encode_release_manifest, read_release_manifest
+from .manifest_io import encode_release_manifest, read_panel_preview, read_release_manifest
 from .palette import DisplayProfile, encode_image, get_display_profile, quantization_parameters
 from .text_mask import render_plan_text_mask
 
@@ -229,8 +229,7 @@ class AtomicReleasePublisher:
                 try:
                     payload = encoded.payload
                     output_palette = encoded.palette
-                    expected = width * height // (4 if profile.pixel_format == "2bpp" else 2)
-                    if len(payload) != expected:
+                    if len(payload) != profile.bytes_per_image or encoded.preview.size != (width, height):
                         raise ValueError("RENDER-002 索引影像檔案大小驗證失敗")
                     filename = f"photo_{index}.bin"
                     preview = f"preview_{index}.png"
@@ -243,6 +242,7 @@ class AtomicReleasePublisher:
                             "sha256": sha256(payload).hexdigest(),
                             "source_photo_id": photo_id,
                             "preview": preview,
+                            "preview_sha256": sha256((temporary / preview).read_bytes()).hexdigest(),
                         }
                     )
                 finally:
@@ -804,15 +804,12 @@ class AtomicReleasePublisher:
             metadata["stock_direct_expires_at"] = (
                 datetime.now(timezone.utc) + timedelta(seconds=STOCK_DIRECT_TEST_TTL_SECONDS)
             ).isoformat()
-        expected = 480 * 800 // (4 if profile.pixel_format == "2bpp" else 2)
+        expected = profile.bytes_per_image
         with payload_path.open("rb") as stream:
             payload = stream.read(expected + 1)
         if len(payload) != expected:
             raise ValueError("RENDER-002 索引影像檔案大小驗證失敗")
-        with Image.open(preview_path) as opened:
-            opened.verify()
-            if opened.size != (480, 800):
-                raise ValueError("RENDER-002 Preview 尺寸不合法")
+        preview_bytes = read_panel_preview(preview_path)
         for attempt in range(8):
             release_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + (f"-{attempt}" if attempt else "")
             temporary = self.root / f".{release_id}.tmp"
@@ -829,8 +826,8 @@ class AtomicReleasePublisher:
         try:
             payload_target = temporary / "photo_1.bin"
             preview_target = temporary / "preview_1.png"
-            shutil.copyfile(payload_path, payload_target)
-            shutil.copyfile(preview_path, preview_target)
+            payload_target.write_bytes(payload)
+            preview_target.write_bytes(preview_bytes)
             manifest: dict[str, Any] = {
                 "schema_version": 1 if profile.pixel_format == "2bpp" else 2,
                 "release_id": release_id,
@@ -861,6 +858,7 @@ class AtomicReleasePublisher:
                         "sha256": sha256(payload).hexdigest(),
                         "source_photo_id": source_photo_id,
                         "preview": "preview_1.png",
+                        "preview_sha256": sha256(preview_bytes).hexdigest(),
                     }
                 ],
                 "render_options": dict(metadata, linear_light=bool(linear_light)),
@@ -906,7 +904,8 @@ class AtomicReleasePublisher:
         if str(manifest.get("release_id")) != release_id:
             raise ValueError("RENDER-010 Release ID 與 Manifest 不一致")
         profile = get_display_profile(str(manifest.get("render_profile", "")))
-        if (manifest.get("width") != 480 or manifest.get("height") != 800
+        if (manifest.get("orientation", "portrait") not in ("portrait", "landscape")
+                or manifest.get("width") != 480 or manifest.get("height") != 800
                 or manifest.get("pixel_format") != profile.pixel_format
                 or manifest.get("display_type") != profile.display_type
                 or manifest.get("schema_version") != (1 if profile.pixel_format == "2bpp" else 2)):

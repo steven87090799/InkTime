@@ -916,6 +916,9 @@ class ResilienceRepository:
                 stored_release = str(stored_payload.get("release_id", "")).strip()
                 if incoming_release and incoming_release != stored_release:
                     raise ValueError("QUEUE-005 ACK replay release_id 身分不一致")
+                if (bool(payload.get("display_skipped")) != bool(stored_payload.get("display_skipped"))
+                        or (payload.get("skip_reason") or "") != (stored_payload.get("skip_reason") or "")):
+                    raise ValueError("QUEUE-005 ACK replay 顯示結果不一致")
                 for field in ("queue_version", "ack_mode", "event_epoch", "error_code"):
                     # Legacy retries can omit the original display timestamp.
                     if field == "event_epoch" and field not in payload:

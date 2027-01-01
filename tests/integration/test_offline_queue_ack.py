@@ -698,7 +698,10 @@ def test_display_completed_pointer_uses_event_time_and_replay_keeps_one_history(
         "idempotency_key": "display-late-a",
     }
     queue.queue_ack(device_id=device_id, payload=late_payload)
-    queue.queue_ack(device_id=device_id, payload=late_payload)
+    with pytest.raises(ValueError, match="顯示結果"):
+        queue.queue_ack(device_id=device_id, payload={**late_payload, "display_skipped": True,
+                                                       "skip_reason": "same_sha256"})
+    assert queue.queue_ack(device_id=device_id, payload=late_payload)["idempotent"]
 
     at("2026-08-03T16:00:00+00:00")
     with pytest.raises(ValueError, match="相同 displayed_at"):
