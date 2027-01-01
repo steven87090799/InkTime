@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import time
 from typing import Callable, Iterable, Iterator, Sequence
 
@@ -304,6 +304,10 @@ class PhotoScanner:
             operation="photo_scan",
             details={"mode": mode, "trigger_source": trigger_source},
         )
+        retry_thumbnails = (
+            self.repository.retryable_thumbnails(library_id, scan_id)
+            if build_thumbnails and mode in {"incremental", "manual"} else set()
+        )
         counts = {
             "checked": 0,
             "processed": 0,
@@ -365,6 +369,7 @@ class PhotoScanner:
             presence_entries: list[DiskPhoto] = []
             disk_entries: list[DiskPhoto] = []
             safety_skipped: set[str] = set()
+            unsupported_paths: set[str] = set()
             for path, media_type in media_batch:
                 if cancel_requested():
                     cancelled = True
@@ -394,6 +399,16 @@ class PhotoScanner:
                     stat = path.stat()
                     entry = DiskPhoto(path, relative_path, int(stat.st_size), float(stat.st_mtime), getattr(stat, "st_ctime", 0.0))
                     presence_entries.append(entry)
+                    # The reader rejects these names on all platforms. Still
+                    # count a previously indexed path as present during census.
+                    if "\\" in relative_path or (":" in relative_path and PureWindowsPath(relative_path).drive):
+                        counts["skipped"] += 1
+                        errors.append(_scan_error(
+                            relative_path, stage="safety", error_code="SCAN-PATH-001",
+                            exc=ValueError("照片路徑格式不支援"), retryable=False,
+                        ))
+                        unsupported_paths.add(relative_path)
+                        continue
                     if int(stat.st_size) > max_file_bytes:
                         safety_skipped.add(relative_path)
                         counts["skipped"] += 1
@@ -431,7 +446,7 @@ class PhotoScanner:
             )
             prepared: list[PreparedScanPhoto] = []
             classifications: dict[str, str] = {}
-            seen_without_write: list[str] = []
+            seen_without_write = [signatures[path].id for path in unsupported_paths if path in signatures]
             processing_failures: list[tuple[str, bool, bool]] = []
 
             for relative_path in safety_skipped:
@@ -465,6 +480,20 @@ class PhotoScanner:
                 if not metadata and not local:
                     if stored is not None:
                         seen_without_write.append(stored.id)
+                        if stored.id in retry_thumbnails and stored.sha256:
+                            try:
+                                self.thumbnails.get_or_create(entry.path, stored.sha256, 512)
+                            except (MemoryError, RecursionError):
+                                raise
+                            except Exception as exc:
+                                counts["failed"] += 1
+                                errors.append(_scan_error(
+                                    entry.relative_path, stage="thumbnail", exc=exc,
+                                    error_code=getattr(exc, "code", "THUMB-001"),
+                                    retryable=getattr(exc, "retryable", isinstance(exc, OSError)),
+                                    photo_id=stored.id,
+                                ))
+                                continue
                     counts["skipped"] += 1
                     continue
                 if stored is None:
@@ -478,7 +507,7 @@ class PhotoScanner:
                 try:
                     before = entry.path.lstat()
                     if (entry.path.is_symlink() or before.st_size != entry.file_size
-                            or before.st_mtime != entry.modified_time):
+                            or before.st_mtime != entry.modified_time or before.st_ctime != entry.changed_time):
                         raise OSError("掃描期間檔案已變更")
                     features = self._analyze(entry, metadata=metadata, local=local)
                     after = entry.path.lstat()
@@ -492,8 +521,8 @@ class PhotoScanner:
                         PreparedScanPhoto(
                             entry.relative_path,
                             entry.path,
-                            entry.file_size,
-                            entry.modified_time,
+                            int(after.st_size),
+                            float(after.st_mtime),
                             features,
                         )
                     )

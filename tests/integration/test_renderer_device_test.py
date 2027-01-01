@@ -59,9 +59,9 @@ def _hang_library_preview_child():
     time.sleep(5)
 
 
-def _library_photo(app, root: Path, photo_id: str = "preview-photo") -> str:
+def _library_photo(app, root: Path, photo_id: str = "preview-photo", *, size=(640, 480)) -> str:
     root.mkdir(exist_ok=True)
-    Image.new("RGB", (640, 480), "#5079a8").save(root / f"{photo_id}.jpg")
+    Image.new("RGB", size, "#5079a8").save(root / f"{photo_id}.jpg")
     photos = app.extensions["inktime_photo_repository"]
     library_id = photos.ensure_library("Preview 測試", root)
     with app.extensions["inktime_database"].session() as connection:
@@ -72,7 +72,7 @@ def _library_photo(app, root: Path, photo_id: str = "preview-photo") -> str:
                 lifecycle_status,crop_focus_x,crop_focus_y,e6_score,created_at,updated_at
             ) VALUES (?,?,?,?,?,?,'analyzed',1,'active',.5,.5,80,datetime('now'),datetime('now'))
             """,
-            (photo_id, library_id, f"{photo_id}.jpg", sha256((root / f"{photo_id}.jpg").read_bytes()).hexdigest(), 640, 480),
+            (photo_id, library_id, f"{photo_id}.jpg", sha256((root / f"{photo_id}.jpg").read_bytes()).hexdigest(), *size),
         )
     photos.save_analysis(
         photo_id,
@@ -495,7 +495,10 @@ def test_library_preview_lease_loss_discards_prepared_cache_and_result(client, a
 def test_library_preview_cache_hit_returns_png_without_render(client, app, tmp_path, monkeypatch, orientation, dimensions):
     create_admin(app)
     login(client)
-    photo_id = _library_photo(app, tmp_path / "preview-cache", "cache-photo")
+    # Auto layout pairs opposite-orientation sources. Supply one matching
+    # source so both cases exercise the same single-photo cache contract.
+    source_size = (480, 640) if orientation == "portrait" else (640, 480)
+    photo_id = _library_photo(app, tmp_path / "preview-cache", "cache-photo", size=source_size)
     service = app.extensions["inktime_render_service"]
     fingerprint = service.preview_fingerprint(photo_id, orientation=orientation)
     assert tuple(fingerprint["render_settings"]["output_dimensions"]) == dimensions

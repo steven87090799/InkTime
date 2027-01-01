@@ -296,7 +296,11 @@ class PhotoRepository:
     @staticmethod
     def _path_is_still_present(root: Path, relative_path: str) -> bool:
         try:
-            return safe_join(root, relative_path, decode_url=False).is_file()
+            # Path.is_file can hide permission and network errors as False.
+            safe_join(root, relative_path, decode_url=False).stat()
+            return True
+        except FileNotFoundError:
+            return False
         except (OSError, ValueError):
             # An inaccessible NAS path is not evidence that the old photo has
             # moved. Preserve its identity until a later successful census.
@@ -336,8 +340,9 @@ class PhotoRepository:
                         (library_id, *chunk),
                     ).fetchall()
                 )
+        batch_paths = {item.relative_path: item.features.sha256 for item in items}
         present_candidate_paths = {
-            relative_path: self._path_is_still_present(root, relative_path)
+            relative_path: relative_path in batch_paths or self._path_is_still_present(root, relative_path)
             for relative_path in dict.fromkeys(candidate_paths)
         }
         results: list[BatchPhotoResult] = []
@@ -385,8 +390,12 @@ class PhotoRepository:
             by_hash: dict[str, list[dict]] = {}
             by_phash: dict[str, list[dict]] = {}
             for row in content_rows:
+                if batch_paths.get(row["relative_path"], row["sha256"]) != row["sha256"]:
+                    continue  # This path is being replaced in the same batch.
                 by_hash.setdefault(str(row["sha256"]), []).append(row)
             for row in phash_rows:
+                if batch_paths.get(row["relative_path"], row["sha256"]) != row["sha256"]:
+                    continue
                 by_phash.setdefault(str(row["perceptual_hash"]), []).append(row)
 
             plans: list[dict] = []
@@ -421,7 +430,7 @@ class PhotoRepository:
                         for row in exact
                         if str(row["id"]) not in reserved_move_ids
                         and str(row["id"]) not in plans_by_id
-                        and not present_candidate_paths.get(str(row["relative_path"]), False)
+                        and not present_candidate_paths.get(str(row["relative_path"]), True)
                     ]
                     if len(movable) == 1:
                         source = movable[0]
@@ -444,7 +453,7 @@ class PhotoRepository:
                 content_changed = bool(existing and existing.get("sha256") != features.sha256)
                 eligible_exact = [row for row in exact if str(row["id"]) not in reserved_move_ids]
                 near = []
-                if features.perceptual_hash is not None:
+                if features.perceptual_hash is not None and (features.contrast or 0) >= 2:
                     near = [
                         row
                         for row in by_phash.get(features.perceptual_hash, [])
@@ -452,7 +461,9 @@ class PhotoRepository:
                         if (existing is None or str(row["id"]) != str(existing["id"]))
                         and features.difference_hash not in {None, "", "0000000000000000", "ffffffffffffffff"}
                         and row.get("difference_hash") == features.difference_hash
+                        and (row.get("contrast") or 0) >= 2
                     ]
+                    near.sort(key=lambda row: str(row["relative_path"]))
                 duplicate_source = eligible_exact[0] if eligible_exact else (near[0] if near else None)
                 inherited = bool(eligible_exact)
                 if existing is not None:
@@ -502,6 +513,7 @@ class PhotoRepository:
                     "id": photo_id,
                     "relative_path": item.relative_path,
                     "difference_hash": features.difference_hash,
+                    "contrast": features.contrast,
                     "duplicate_group_id": duplicate_group,
                 }
                 pending_by_hash.setdefault(features.sha256, []).append(pending)
@@ -963,6 +975,21 @@ class PhotoRepository:
         if changed_ids:
             invalidate_score_population_cache()
         return results
+
+    def retryable_thumbnails(self, library_id: str, scan_id: str) -> set[str]:
+        """One indexed lookup per scan. Never rebuild intentionally absent previews."""
+        with self.database.session() as connection:
+            rows = connection.execute(
+                """SELECT DISTINCT photo_id FROM scan_errors
+                   WHERE scan_id=(
+                       SELECT id FROM scan_runs
+                       WHERE library_id=? AND id<>? AND mode!='metadata-only'
+                       ORDER BY started_at DESC LIMIT 1
+                   ) AND stage='thumbnail' AND retryable=1 AND photo_id IS NOT NULL
+                   LIMIT 5000""",
+                (library_id, scan_id),
+            )
+            return {str(row[0]) for row in rows}
 
     def record_scan_errors(self, scan_id: str, errors: Sequence[dict]) -> None:
         if not errors:

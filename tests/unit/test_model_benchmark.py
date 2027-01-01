@@ -487,3 +487,35 @@ def test_benchmark_bills_served_model_and_stops_on_unknown_price():
     assert ModelBenchmarkService._accumulate_usage(metrics, provider, "requested", response) == (None, False)
     provider.estimate_cost.assert_called_once_with("served", response.usage)
     assert metrics["unknown_cost_count"] == 1
+
+
+def test_live_benchmark_checks_mode_and_original_bytes_before_provider(app, tmp_path):
+    from hashlib import sha256
+
+    manifest = _live_manifest(tmp_path)
+    digest = sha256((tmp_path / "live-0.jpg").read_bytes()).hexdigest()
+    settings = app.extensions["inktime_settings_repository"]
+    library = app.extensions["inktime_photo_repository"].ensure_library("test", tmp_path)
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute(
+            """INSERT INTO photos(id,library_id,relative_path,sha256,status,never_upload,created_at,updated_at)
+               VALUES ('private',?,'different-name.jpg',?,'preprocessed',1,datetime('now'),datetime('now'))""",
+            (library, digest),
+        )
+
+    def unexpected_provider(**kwargs):
+        pytest.fail("no provider should be constructed")
+
+    service = ModelBenchmarkService(
+        provider_factory=unexpected_provider, budgets=app.extensions["inktime_budget_service"]
+    )
+    options = dict(axes=_axes(), sample_count=2, seed="consent", api_key="test-key",
+                   base_url="https://openrouter.ai/api/v1", max_requests=4, max_cost=1,
+                   dataset=manifest, confirm_live_quality=True)
+    settings.update("analysis.execution_mode", "local_only", changed_by="test", source_ip="local")
+    with pytest.raises(BenchmarkError, match="停用"):
+        service.run_live(**options)
+    settings.update("analysis.execution_mode", "local_with_manual_ai", changed_by="test", source_ip="local")
+    report = service.run_live(**options)
+    assert report["excluded_counts"]["never_upload"] == 2
+    assert report["network_invocations"] == 0

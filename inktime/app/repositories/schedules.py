@@ -228,10 +228,12 @@ class ScheduledTaskRepository:
         for row in rows:
             try:
                 task = self._row(row)
-                if not isinstance(task["weekdays"], list):
-                    raise ValueError("invalid weekdays")
+                self._weekdays(task["weekdays"])
+                self._cron(task["cron"])
+                if task["cron_semantics"] not in {"legacy_v1", "cronie_v2"}:
+                    raise ValueError("invalid cron semantics")
                 tasks.append(task)
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, RecursionError):
                 logging.getLogger(__name__).error("排程格式錯誤，略過本次執行 %s", row["key"])
         return tasks
 

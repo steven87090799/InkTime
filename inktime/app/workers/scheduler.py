@@ -188,11 +188,15 @@ class SchedulerRunner:
             return
         now = datetime.now(zone)
         seasonal = self.app.extensions.get("inktime_seasonal_analysis_service")
-        if seasonal is not None and seasonal.enabled() and time.monotonic() - self.last_seasonal_scan_at >= 300:
-            target = seasonal.preparation_target(now)
-            if target is not None:
-                self._safe_step("seasonal_analysis", lambda: seasonal.ensure(target))
-            self.last_seasonal_scan_at = time.monotonic()
+        if seasonal is not None and time.monotonic() - self.last_seasonal_scan_at >= 300:
+            def prepare_seasonal():
+                if seasonal.enabled():
+                    self.last_seasonal_scan_at = time.monotonic()
+                    target = seasonal.preparation_target(now)
+                    if target is not None:
+                        seasonal.ensure(target)
+
+            self._safe_step("seasonal_analysis", prepare_seasonal)
         schedule_repository = self.app.extensions["inktime_schedule_repository"]
         job_repository = self.app.extensions["inktime_job_repository"]
         for task in schedule_repository.due(now):

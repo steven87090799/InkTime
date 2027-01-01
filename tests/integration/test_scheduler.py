@@ -1729,3 +1729,26 @@ def test_config_change_preserves_due_cursor_and_bad_json_is_isolated(app):
     due = {task["key"] for task in repo.due(datetime.now(timezone.utc))}
     assert "incremental_scan" in due
     assert "ai_schedule" not in due
+
+
+def test_seasonal_preparation_error_and_bad_weekdays_do_not_block_scan(app, tmp_path, monkeypatch):
+    root = tmp_path / "photos"
+    root.mkdir()
+    _due_task(app, "incremental_scan", root_path=str(root), delay_high_load=False)
+    _due_task(app, "ai_schedule")
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE scheduled_tasks SET weekdays_json='[99]' WHERE key='ai_schedule'")
+    seasonal = app.extensions["inktime_seasonal_analysis_service"]
+    monkeypatch.setattr(seasonal, "enabled", lambda: True)
+
+    def broken_target(_now):
+        raise ValueError("invalid seasonal configuration")
+
+    monkeypatch.setattr(seasonal, "preparation_target", broken_target)
+    runner = SchedulerRunner(app)
+    runner.last_seasonal_scan_at = -301
+    runner.tick()
+    jobs = app.extensions["inktime_job_repository"].list()
+    scheduled = {json.loads(job["settings_json"]).get("scheduled_task") for job in jobs}
+    assert "incremental_scan" in scheduled
+    assert "ai_schedule" not in scheduled

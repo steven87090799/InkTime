@@ -544,3 +544,68 @@ def test_scan_modes_fill_only_requested_sections(app, tmp_path):
     assert scanner.scan("模式", root, mode="manual", build_thumbnails=False)["skipped"] == 1
     assert scanner.scan("模式", root, mode="full", build_thumbnails=False)["processed"] == 1
     assert processor.calls == 3
+
+
+def test_incremental_scan_retries_transient_thumbnail_without_new_analysis(app, tmp_path, monkeypatch):
+    root = tmp_path / "photos"
+    seed_files(root, 1)
+    scanner, processor = make_scanner(app, tmp_path)
+    calls = []
+
+    def build(path, digest, size):
+        calls.append((path, digest, size))
+        if len(calls) == 1:
+            raise OSError("temporary disk failure")
+
+    monkeypatch.setattr(scanner.thumbnails, "get_or_create", build)
+    assert scanner.scan("預覽復原", root, build_thumbnails=True)["failed"] == 1
+    assert scanner.scan("預覽復原", root, build_thumbnails=True)["failed"] == 0
+    scanner.scan("預覽復原", root, build_thumbnails=True)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert processor.calls == 1
+
+
+def test_unreadable_path_syntax_is_reported_without_indexing_or_renaming(app, tmp_path):
+    root = tmp_path / "photos"
+    seed_files(root, 1)
+    source = root / r"family\name.jpg"
+    source.write_bytes(b"untouched")
+    scanner, processor = make_scanner(app, tmp_path)
+    result = scanner.scan("路徑", root, build_thumbnails=False)
+    assert result["skipped"] == 1 and processor.calls == 1
+    assert source.read_bytes() == b"untouched"
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 1
+        error = connection.execute("SELECT error_code,masked_path FROM scan_errors").fetchone()
+        assert error["error_code"] == "SCAN-PATH-001" and "family" not in error["masked_path"]
+
+
+def test_inaccessible_move_source_is_not_proof_of_removal(tmp_path, monkeypatch):
+    from pathlib import Path
+    path = tmp_path / "existing.jpg"
+    real_stat = Path.stat
+
+    def denied(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("NAS unavailable")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    assert PhotoRepository._path_is_still_present(tmp_path, path.name)
+    assert not PhotoRepository._path_is_still_present(tmp_path, "absent.jpg")
+
+
+def test_flat_photos_with_matching_hashes_do_not_form_near_duplicate_group(app, tmp_path):
+    from dataclasses import replace
+
+    class FlatProcessor(FastPreprocessor):
+        def analyze(self, path, **options):
+            return replace(super().analyze(path, **options), contrast=0.5,
+                           perceptual_hash="ab" * 8, difference_hash="cd" * 8)
+
+    root = tmp_path / "flat"
+    seed_files(root, 2)
+    scanner, _ = make_scanner(app, tmp_path, FlatProcessor())
+    scanner.scan("平坦影像", root, build_thumbnails=False)
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM photos WHERE duplicate_group_id IS NULL").fetchone()[0] == 2

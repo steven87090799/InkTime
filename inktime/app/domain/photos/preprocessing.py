@@ -14,7 +14,7 @@ from inktime.app.domain.rendering.composition import (
     analyze_crop_focus,
 )
 from inktime.app.domain.rendering.composition import evaluate_e6_suitability
-from inktime.app.domain.photos.dates import materialized_capture_fields, parse_photo_datetime
+from inktime.app.domain.photos.dates import parse_photo_datetime
 
 from inktime.app.domain.photos.formats import MAX_SOURCE_EDGE, MAX_SOURCE_PIXELS, bounded_rgb, safe_image_open
 
@@ -175,6 +175,29 @@ def _safe_exif_json(values: dict[str, Any]) -> str:
     return "{}"
 
 
+def _capture_time(tags: dict[str, Any]) -> tuple[str | None, str]:
+    """Keep each timestamp with its own fraction and offset, in local wall time."""
+    status = "missing"
+    for suffix in ("Original", ""):
+        raw = tags.get("DateTime" + suffix)
+        if not raw:
+            continue
+        parsed_captured = parse_photo_datetime(str(raw))
+        if parsed_captured is None:
+            status = "invalid"
+            continue
+        fraction = str(tags.get("SubsecTime" + suffix)
+                       or tags.get("SubSecTime" + suffix) or "").strip()
+        if re.fullmatch(r"[0-9]+", fraction):
+            parsed_captured = parsed_captured.replace(microsecond=int(fraction[:6].ljust(6, "0")))
+        captured_at = parsed_captured.isoformat()
+        offset = str(tags.get("OffsetTime" + suffix) or "").strip()
+        if parsed_captured.tzinfo is None and re.fullmatch(r"[+-](?:0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00", offset):
+            captured_at += offset
+        return captured_at, "valid"
+    return None, status
+
+
 class PhotoPreprocessor:
     def analyze(
         self,
@@ -218,28 +241,9 @@ class PhotoPreprocessor:
                 if include_metadata
                 else None
             )
-            captured = (
-                exif_named.get("DateTimeOriginal") or exif_named.get("DateTime") if include_metadata else None
-            )
             if lat is None or lon is None:
                 lat = lon = None
-            captured_at = None
-            capture_date_status = "missing"
-            if captured:
-                parsed_captured = parse_photo_datetime(str(captured))
-                if parsed_captured is not None:
-                    suffix = "Original" if exif_named.get("DateTimeOriginal") else ""
-                    fraction = str(exif_named.get("SubsecTime" + suffix)
-                                   or exif_named.get("SubSecTime" + suffix) or "").strip()
-                    if re.fullmatch(r"[0-9]+", fraction):
-                        parsed_captured = parsed_captured.replace(microsecond=int(fraction[:6].ljust(6, "0")))
-                    captured_at = parsed_captured.isoformat()
-                    offset = str(exif_named.get("OffsetTime" + suffix) or "").strip()
-                    if parsed_captured.tzinfo is None and re.fullmatch(r"[+-](?:0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00", offset):
-                        captured_at += offset
-                _captured_date, _month_day, capture_date_status = materialized_capture_fields(
-                    str(captured), warn=False
-                )
+            captured_at, capture_date_status = _capture_time(exif_named) if include_metadata else (None, "missing")
             try:
                 orientation = int(opened.info.get("original_orientation") or exif.get(274, 1) or 1)
             except (ValueError, TypeError, OverflowError):

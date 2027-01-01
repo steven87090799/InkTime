@@ -117,3 +117,24 @@ def test_vision_input_variants_keep_independent_cache_rows(app):
             )
             is not None
         )
+
+
+def test_expired_owner_cannot_dispatch_after_takeover(app, monkeypatch):
+    from inktime.app.services.analysis import CacheReservationLost
+
+    service = app.extensions["inktime_analysis_service"]
+    key = "expired-owner"
+    assert service.photos.acquire_ai_cache_reservation(key, "original", lease_seconds=30)
+    with service.photos.database.transaction() as connection:
+        connection.execute(
+            "UPDATE ai_cache_reservations SET lease_until='2000-01-01T00:00:00+00:00' WHERE cache_key=?", (key,)
+        )
+    assert service.photos.acquire_ai_cache_reservation(key, "replacement", lease_seconds=30)
+
+    def forbidden(**kwargs):
+        pytest.fail("expired owner reached provider dispatch")
+
+    monkeypatch.setattr(service, "_perform_uncached_model_call_locked", forbidden)
+    with pytest.raises(CacheReservationLost):
+        service._perform_uncached_model_call(content_sha256="a" * 64, reservation=(key, "original", 30))
+    assert service.photos.renew_ai_cache_reservation(key, "replacement", 30)

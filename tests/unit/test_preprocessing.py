@@ -145,3 +145,18 @@ def test_scan_keeps_orientation_and_software_without_copying_author(tmp_path):
     assert saved["Orientation"] == "6" and saved["Software"] == "Screenshot"
     assert "Artist" not in saved
     assert path.read_bytes() == before
+
+
+def test_invalid_original_date_uses_only_fallback_offset_and_fraction():
+    from inktime.app.domain.photos.preprocessing import _capture_time
+
+    tags = {
+        "DateTimeOriginal": "2026:02:30 01:00:00", "OffsetTimeOriginal": "-06:00",
+        "SubsecTimeOriginal": "1", "DateTime": "2026:03:01 00:01:02",
+        "OffsetTime": "+08:00", "SubSecTime": "045",
+    }
+    assert _capture_time(tags) == ("2026-03-01T00:01:02.045000+08:00", "valid")
+    tags["DateTimeOriginal"] = "2026:02:28 23:59:00"
+    assert _capture_time(tags) == ("2026-02-28T23:59:00.100000-06:00", "valid")
+    assert _capture_time({"DateTimeOriginal": "invalid"}) == (None, "invalid")
+    assert _capture_time({}) == (None, "missing")
