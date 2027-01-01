@@ -12,7 +12,7 @@ from inktime.app.domain.photos import PhotoPreprocessor, ThumbnailCache
 
 def test_private_and_binary_exif_values_are_not_copied_to_sqlite():
     import json
-    from inktime.app.domain.photos.preprocessing import _safe_exif_json
+    from inktime.app.domain.photos.preprocessing import _safe_exif_json, exif_for_display
 
     safe = json.loads(_safe_exif_json({
         "BodySerialNumber": "id", "MakerNote": b"secret", "UserComment": "private",
@@ -20,6 +20,9 @@ def test_private_and_binary_exif_values_are_not_copied_to_sqlite():
         "Orientation": 6, "DateTimeOriginal": "2025:03:02 10:20:30", "Software": "Screenshot",
     }))
     assert safe == {"Orientation": "6", "DateTimeOriginal": "2025:03:02 10:20:30", "Software": "Screenshot"}
+    legacy = json.dumps({**safe, "CameraSerialNumber": "old-id", "MakerNote": "private"})
+    assert json.loads(exif_for_display(legacy)) == safe
+    assert exif_for_display("[") == "{}"
 
 
 def test_local_features_and_content_addressed_thumbnails(tmp_path):

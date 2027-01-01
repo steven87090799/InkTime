@@ -67,7 +67,7 @@ class ReleaseCoordinator:
                 if not isinstance(key, str):
                     raise ValueError("invalid publication profile")
                 get_display_profile(key)
-            if (intent["version"] not in (1, 2) or not isinstance(snapshot, dict)
+            if (intent["version"] not in (1, 2, 3) or not isinstance(snapshot, dict)
                     or set(snapshot) != {"latest", *(f"latest.{key}" for key in profiles)}
                     or not isinstance(intent["published_at"], str)
                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", intent["release_id"])):
@@ -76,13 +76,20 @@ class ReleaseCoordinator:
                 if value is not None and (not isinstance(value, str)
                         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value)):
                     raise ValueError("invalid pointer snapshot")
-        except (KeyError, TypeError, ValueError) as exc:
+            release_ids = intent.get("release_ids", [intent["release_id"]])
+            if (not isinstance(release_ids, list) or not release_ids or release_ids[0] != intent["release_id"]
+                    or (intent["version"] == 3 and len(release_ids) != len(profiles))
+                    or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value)
+                           for value in release_ids)
+                    or len(set(release_ids)) != len(release_ids)):
+                raise ValueError("invalid publication release IDs")
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
             raise ValueError("RENDER-010 回復紀錄無效，保留待人工核對") from exc
         with self.database.session() as connection:
             row = connection.execute("SELECT status,published_at FROM releases WHERE id=?",
                                      (intent["release_id"],)).fetchone()
         if row and row["status"] == "published" and row["published_at"] == intent["published_at"]:
-            if intent["version"] == 2:
+            if intent["version"] in (2, 3):
                 # All pointers were activated before the atomic DB commit.
                 self._clear_rollback_intent()
                 return True
@@ -92,6 +99,13 @@ class ReleaseCoordinator:
             self.publisher.activate_manifests([manifest])
         else:
             self.publisher.restore_pointers(snapshot)
+            if intent["version"] in (2, 3):
+                with self.database.transaction() as connection:
+                    connection.executemany(
+                        "UPDATE releases SET status='staged_failed',failure_reason='publication_interrupted',"
+                        "reconciliation_status='aborted' WHERE id=? AND status='staged'",
+                        [(release_id,) for release_id in release_ids],
+                    )
         self._clear_rollback_intent()
         return True
 
@@ -102,7 +116,7 @@ class ReleaseCoordinator:
                 row["id"]: row["render_profile"]
                 for row in connection.execute(
                     "SELECT id,render_profile FROM releases WHERE status IN ('published','superseded') "
-                    "AND COALESCE(reconciliation_status,'') <> 'payload_pruned'"
+                    "AND COALESCE(reconciliation_status,'') NOT IN ('payload_pruned','skipped')"
                 )
             }
         return [
@@ -121,7 +135,8 @@ class ReleaseCoordinator:
                 row = connection.execute("SELECT * FROM releases WHERE id=?", (release_id,)).fetchone()
             if row is None:
                 raise KeyError(release_id)
-            if row["status"] not in {"published", "superseded"} or row["reconciliation_status"] == "payload_pruned":
+            if (row["status"] not in {"published", "superseded"}
+                    or row["reconciliation_status"] in {"payload_pruned", "skipped"}):
                 raise ValueError("RENDER-012 Release 不是可回復的正式版本")
             manifest = self.publisher.validate(release_id)
             profile = str(row["render_profile"])
@@ -231,7 +246,8 @@ class ReleaseCoordinator:
             publish_global = activate_pointers and not device_assignments
             if publish_global:
                 self._write_rollback_intent({
-                    "version": 2, "release_id": verified[0]["release_id"], "published_at": now,
+                    "version": 3, "release_id": verified[0]["release_id"], "published_at": now,
+                    "release_ids": [manifest["release_id"] for manifest in verified],
                     "profile": verified[0]["render_profile"], "profiles": [m["render_profile"] for m in verified],
                     "pointers": snapshot,
                 })
@@ -323,12 +339,14 @@ class ReleaseCoordinator:
                 )
                 if publish_global and snapshot is not None:
                     self.publisher.restore_pointers(snapshot)
-                    self._clear_rollback_intent()
                 with self.database.transaction() as connection:
                     connection.executemany(
-                        "UPDATE releases SET status='staged_failed',failure_reason=? WHERE id=?",
+                        "UPDATE releases SET status='staged_failed',failure_reason=?,reconciliation_status='aborted' "
+                        "WHERE id=? AND status='staged'",
                         [(str(exc)[:500], item["release_id"]) for item in verified],
                     )
+                if publish_global:
+                    self._clear_rollback_intent()
                 raise
             if publish_global:
                 self._clear_rollback_intent()
@@ -406,11 +424,17 @@ class ReleaseCoordinator:
                             or json.loads(stored["manifest_json"]) != manifest):
                         raise ValueError("Restored manifest differs from published metadata")
                     restored.append((release_id, stored["manifest_json"]))
-            except (ValueError, RecursionError):
+            except (FileNotFoundError, ValueError, RecursionError):
                 diagnostics["payload_missing"] += 1
                 missing.append(release_id)
+            except OSError:
+                # A temporarily inaccessible mount is not evidence that a
+                # previously published frame is missing. Keep live pointers.
+                diagnostics["deferred"] = 1
+                return diagnostics
             else:
-                if str(row["status"]) == "published" and row["reconciliation_status"] != "skipped":
+                if (str(row["status"]) == "published" and row["reconciliation_status"] != "skipped"
+                        and manifest.get("release_kind", "formal") == "formal"):
                     valid.setdefault(str(row["render_profile"]), []).append(
                         (str(row["created_at"]), release_id)
                     )

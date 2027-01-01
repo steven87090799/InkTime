@@ -656,6 +656,10 @@ def test_reconcile_does_not_promote_unactivated_publication(app):
     coordinator = app.extensions["inktime_release_coordinator"]
     first = _stage(publisher, "safe_4c")
     coordinator.publish([first], created_by="test", photo_ids=[], activate_pointers=False)
+    with pytest.raises(ValueError, match="RENDER-012"):
+        coordinator.rollback(first["release_id"])
+    assert not next(item for item in coordinator.release_history()
+                    if item["release_id"] == first["release_id"])["can_rollback"]
     coordinator.reconcile()
     assert not (publisher.root / "latest").exists()
     assert not (publisher.root / "latest.safe_4c").exists()
@@ -692,3 +696,46 @@ def test_only_exact_restored_manifest_clears_missing_payload(app):
         assert connection.execute(
             "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
         ).fetchone()[0] == "ok"
+
+
+def test_interrupted_publication_restores_all_pointer_slots_and_retains_staged_files(app, monkeypatch):
+    from inktime.app.services.release_coordinator import ReleaseCoordinator
+
+    publisher, coordinator, _, _ = _rollback_pair(app)
+    before = publisher.pointer_snapshot(["safe_4c", "gdep073e01_6c"])
+    incoming = [_stage(publisher, key) for key in ("safe_4c", "gdep073e01_6c")]
+    write_pointer = publisher._write_pointer
+
+    def interrupted(name, release_id):
+        write_pointer(name, release_id)
+        if name == "latest.safe_4c":
+            raise SystemExit("simulated abrupt stop")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publisher, "_write_pointer", interrupted)
+        with pytest.raises(SystemExit, match="abrupt stop"):
+            coordinator.publish(incoming, created_by="test", photo_ids=[])
+    assert (publisher.root / ".rollback-intent.json").is_file()
+    restarted = ReleaseCoordinator(coordinator.database, publisher)
+    assert restarted.reconcile()["rollback_recovered"] == 1
+    assert publisher.pointer_snapshot(["safe_4c", "gdep073e01_6c"]) == before
+    with coordinator.database.session() as connection:
+        for manifest in incoming:
+            release_id = manifest["release_id"]
+            status = connection.execute(
+                "SELECT status,reconciliation_status FROM releases WHERE id=?", (release_id,)
+            ).fetchone()
+            assert tuple(status) == ("staged_failed", "aborted")
+            assert publisher.validate(release_id)["release_id"] == release_id
+
+
+def test_reconcile_keeps_active_pointer_if_mount_is_temporarily_unavailable(app, monkeypatch):
+    publisher, coordinator, _, _ = _rollback_pair(app)
+    before = publisher.pointer_snapshot(["safe_4c"])
+
+    def not_readable(_release_id):
+        raise PermissionError("simulated NAS mount error")
+
+    monkeypatch.setattr(publisher, "validate", not_readable)
+    assert coordinator.reconcile()["deferred"] == 1
+    assert publisher.pointer_snapshot(["safe_4c"]) == before

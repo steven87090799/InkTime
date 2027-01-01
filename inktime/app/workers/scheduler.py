@@ -294,6 +294,9 @@ class SchedulerRunner:
         if callable(rollout_evaluator):
             self._safe_step("rollout_evaluate", rollout_evaluator)
         if monotonic_now - self.last_operational_retention_at >= OPERATIONAL_RETENTION_INTERVAL_SECONDS:
+            photos = self.app.extensions.get("inktime_photo_repository")
+            if photos is not None:
+                self._safe_step("photo_scan_recovery", photos.recover_interrupted_scans)
             resilience = self.app.extensions.get("inktime_resilience_repository")
             if resilience is not None:
                 self._safe_step("operational_expire", resilience.expire_operational_data)

@@ -483,3 +483,23 @@ def test_decode_capacity_failure_remains_retryable():
     error = formats.ImageSourceError("IMG-DECODE-BUSY", "synthetic", 503)
     assert error.retryable
     assert classify_failure(error) == FailureClass.RETRYABLE
+
+
+def test_embedded_profile_converts_rgba_before_compositing(monkeypatch):
+    from PIL import ImageCms
+
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+    preserve = ImageCms.profileToProfile
+    observed = []
+
+    def convert(image, *args, **options):
+        observed.append((image.mode, image.getpixel((0, 0))))
+        return preserve(image, *args, **options)
+
+    monkeypatch.setattr(ImageCms, "profileToProfile", convert)
+    with Image.new("RGBA", (2, 2), (0, 0, 255, 128)) as source:
+        source.info["icc_profile"] = profile.tobytes()
+        with formats.bounded_rgb(source, 2) as result:
+            assert result.mode == "RGB"
+            assert result.getpixel((0, 0)) == (127, 127, 255)
+    assert observed == [("RGBA", (0, 0, 255, 128))]

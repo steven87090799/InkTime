@@ -320,7 +320,8 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
             try:
                 from PIL import ImageCms
                 converted = ImageCms.profileToProfile(
-                    result, ImageCms.ImageCmsProfile(BytesIO(icc)), ImageCms.createProfile("sRGB"), outputMode="RGB"
+                    oriented, ImageCms.ImageCmsProfile(BytesIO(icc)), ImageCms.createProfile("sRGB"),
+                    outputMode=oriented.mode,
                 )
             except (ImportError, OSError, ValueError, TypeError):
                 pass  # Invalid metadata must not make a readable source disappear.
@@ -329,7 +330,12 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
             else:
                 if converted is not None:
                     result.close()
-                    result = converted
+                    if converted.mode == "RGBA":
+                        with converted, converted.getchannel("A") as alpha:
+                            result = Image.new("RGB", converted.size, "white")
+                            result.paste(converted, mask=alpha)
+                    else:
+                        result = converted
         result.info.clear()  # no stale EXIF/XMP orientation or GPS in derivatives
         return result
     finally:

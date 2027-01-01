@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from inktime.app.core.ai_trace_payloads import bounded_json_text, bounded_text, sanitize_trace_value
 from inktime.app.db import Database
+from inktime.app.domain.photos.preprocessing import exif_for_display
 from inktime.app.providers.base import ProviderCallTrace
 
 
@@ -339,12 +340,13 @@ class AITraceRepository:
                 ).fetchall()
             ]
         result = dict(run)
-        for name in ("final_result_json", "exif_json"):
-            if result.get(name):
-                try:
-                    result[name] = json.loads(result[name])
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    result[name] = None
+        if result.get("final_result_json"):
+            try:
+                result["final_result_json"] = json.loads(result["final_result_json"])
+            except (TypeError, ValueError, RecursionError):
+                result["final_result_json"] = None
+        if result.get("exif_json"):
+            result["exif_json"] = json.loads(exif_for_display(result["exif_json"]))
         for attempt in attempts:
             for name in ("request_json_sanitized", "response_parsed_json"):
                 if attempt.get(name):

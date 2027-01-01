@@ -222,8 +222,7 @@ class PhotoScanner:
 
     def scan(self, name: str, root: Path, **options) -> dict:
         canonical = root.expanduser().resolve()
-        identity = sha256(os.path.normcase(str(canonical)).encode("utf-8")).hexdigest()
-        lock = self.repository.database.try_acquire_operation_lock("photo-scan-" + identity)
+        lock = self.repository.try_acquire_scan_lock(canonical)
         if lock is None:
             raise RuntimeError("SCAN-005 此照片庫已有掃描進行中，請等待原工作完成")
         try:
@@ -470,8 +469,14 @@ class PhotoScanner:
                     stored and stored.matches(file_size=entry.file_size, modified_time=entry.modified_time)
                 )
                 # A replacement can preserve mtime and size. Verify bytes if
-                # inode metadata changed since the prior census began.
-                if stored and not signature_changed and entry.changed_time > stored.seen_since:
+                # inode metadata changed since the prior census began. A mount
+                # without ctime or a missing scan watermark requires hashing.
+                if stored and not signature_changed and (
+                    mode == "manual"
+                    or entry.changed_time <= 0
+                    or stored.seen_since <= 0
+                    or entry.changed_time > stored.seen_since
+                ):
                     try:
                         signature_changed = ThumbnailCache._content_sha256(entry.path) != stored.sha256
                     except (OSError, ValueError):
@@ -507,7 +512,8 @@ class PhotoScanner:
                 try:
                     before = entry.path.lstat()
                     if (entry.path.is_symlink() or before.st_size != entry.file_size
-                            or before.st_mtime != entry.modified_time or before.st_ctime != entry.changed_time):
+                            or before.st_mtime != entry.modified_time
+                            or (entry.changed_time > 0 and before.st_ctime != entry.changed_time)):
                         raise OSError("掃描期間檔案已變更")
                     features = self._analyze(entry, metadata=metadata, local=local)
                     after = entry.path.lstat()

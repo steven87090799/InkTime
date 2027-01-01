@@ -3,12 +3,14 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 from threading import Lock
 import time
-from typing import Any, Iterable, Sequence
+from typing import Any, IO, Iterable, Sequence
 from uuid import uuid4
 
 from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL, PRIVACY_SQL
@@ -189,6 +191,23 @@ class PhotoRepository:
             )
             for row in rows
         }
+
+    def try_acquire_scan_lock(self, root: Path) -> IO[bytes] | None:
+        identity = sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
+        return self.database.try_acquire_operation_lock("photo-scan-" + identity)
+
+    def recover_interrupted_scans(self) -> None:
+        """Fail abandoned scan history without touching a live scanner or its photos."""
+        with self.database.session() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT root_path FROM scan_runs WHERE status='running'"
+            ).fetchall()
+        for row in rows:
+            root = Path(row["root_path"])
+            lock = self.try_acquire_scan_lock(root)
+            if lock is not None:
+                with lock:
+                    self.fail_interrupted_scans(root)
 
     def fail_interrupted_scans(self, root: Path) -> None:
         """Caller owns the exclusive scan lock for this canonical root."""

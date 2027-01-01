@@ -175,6 +175,17 @@ def _safe_exif_json(values: dict[str, Any]) -> str:
     return "{}"
 
 
+def exif_for_display(raw: object) -> str:
+    """Apply the same allowlist to old EXIF without rewriting photo history."""
+    if not isinstance(raw, str) or not raw or len(raw) > 4 * _EXIF_JSON_MAX_BYTES:
+        return "{}"
+    try:
+        values = json.loads(raw)
+    except (ValueError, RecursionError):
+        return "{}"
+    return _safe_exif_json(values) if isinstance(values, dict) else "{}"
+
+
 def _capture_time(tags: dict[str, Any]) -> tuple[str | None, str]:
     """Keep each timestamp with its own fraction and offset, in local wall time."""
     status = "missing"
