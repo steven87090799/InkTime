@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +9,7 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import time
 from urllib.parse import urlparse
 
@@ -3062,18 +3064,20 @@ def backup_database(database: Database, backup_dir: Path) -> Path | None:
         event="migration_backup_started",
         phase="backup",
     )
-    os.close(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    source = sqlite3.connect(database.path)
-    target = sqlite3.connect(destination)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".pre-migration-", suffix=".tmp", dir=backup_dir)
+    os.close(descriptor)
+    temporary = Path(temporary_name)
     try:
-        source.backup(target)
-        if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise MigrationError("升級前備份完整性檢查失敗")
+        with closing(sqlite3.connect(database.path)) as source, closing(sqlite3.connect(temporary)) as target:
+            source.backup(target)
+            if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise MigrationError("升級前備份完整性檢查失敗")
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        # Expose only verified data, without overwriting a previous recovery point.
+        os.link(temporary, destination)
     finally:
-        target.close()
-        source.close()
-    with destination.open("rb") as stream:
-        os.fsync(stream.fileno())
+        temporary.unlink(missing_ok=True)
     directory_fd = os.open(backup_dir, os.O_RDONLY)
     try:
         os.fsync(directory_fd)

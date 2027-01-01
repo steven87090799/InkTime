@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -171,10 +172,19 @@ class BackupService:
         # temporary destination remains the inode securely created by mkstemp.
         with tempfile.TemporaryDirectory(dir=self.backup_dir, prefix=".inktime-snapshot-") as directory:
             snapshot = Path(directory) / "snapshot.sqlite3"
-            source = sqlite3.connect(self.database.path)
-            target = sqlite3.connect(snapshot)
+            with closing(sqlite3.connect(self.database.path)) as source:
+                # SQLite's logical page count includes committed pages that
+                # are still in the WAL, even when the main file is small.
+                page_count = int(source.execute("PRAGMA page_count").fetchone()[0])
+                page_size = int(source.execute("PRAGMA page_size").fetchone()[0])
+                _require_space(self.backup_dir, page_count * page_size * (2 if include_secrets else 3))
+                target = sqlite3.connect(snapshot)
+                try:
+                    source.backup(target)
+                except Exception:
+                    target.close()
+                    raise
             try:
-                source.backup(target)
                 if not include_secrets:
                     target.execute("PRAGMA secure_delete = ON")
                     target.execute("DELETE FROM secrets")
@@ -195,7 +205,6 @@ class BackupService:
                 counts = _database_counts(target)
             finally:
                 target.close()
-                source.close()
             _copy_file_to_open_fd(snapshot, destination_fd)
             return counts
 
@@ -225,8 +234,6 @@ class BackupService:
     def create(self, *, include_secrets: bool = False, automatic: bool = False) -> Path:
         """建立原子、可驗證備份；預設不納入 API Key／Webhook Token。"""
 
-        # A snapshot, optional compact copy and private output can coexist.
-        _require_space(self.backup_dir, self.database.path.stat().st_size * (2 if include_secrets else 3))
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         archive = self.backup_dir / f"inktime-backup-{'auto-' if automatic else ''}{stamp}.zip"
         db_handle = tempfile.NamedTemporaryFile(

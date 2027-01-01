@@ -42,7 +42,7 @@ class VirtualPath:
         return self.relative_path
 
     def stat(self):
-        return SimpleNamespace(st_size=123, st_mtime=456.0)
+        return SimpleNamespace(st_size=123, st_mtime=456.0, st_ctime=789.0)
 
     def __str__(self) -> str:
         return self.relative_path
@@ -58,15 +58,15 @@ class MustNotThumbnail:
         raise AssertionError("本效能測試已停用縮圖")
 
 
-def seed(database: Database, library_id: str, count: int) -> None:
+def seed(database: Database, library_id: str, count: int, previous_scan_id: str) -> None:
     with database.transaction() as connection:
         for start in range(0, count, 1_000):
             connection.executemany(
                 """
                 INSERT INTO photos(
                     id,library_id,relative_path,file_size,modified_time,sha256,status,
-                    lifecycle_status,metadata_status,local_features_status,feature_version,created_at,updated_at
-                ) VALUES (?,?,?,?,?,?,'preprocessed','active','complete','complete',?,datetime('now'),datetime('now'))
+                    lifecycle_status,metadata_status,local_features_status,feature_version,created_at,updated_at,last_seen_scan_id
+                ) VALUES (?,?,?,?,?,?,'preprocessed','active','complete','complete',?,datetime('now'),datetime('now'),?)
                 """,
                 [
                     (
@@ -77,6 +77,7 @@ def seed(database: Database, library_id: str, count: int) -> None:
                         456.0,
                         f"{index:064x}",
                         FEATURE_VERSION,
+                        previous_scan_id,
                     )
                     for index in range(start, min(start + 1_000, count))
                 ],
@@ -91,7 +92,15 @@ def test_unchanged_scale_scan_is_batched_and_memory_bounded(monkeypatch, tmp_pat
     root.mkdir()
     repository = PhotoRepository(database)
     library_id = repository.ensure_library("大量照片", root)
-    seed(database, library_id, count)
+    previous_scan_id = repository.begin_scan(
+        library_id, root, mode="incremental", trigger_source="test", missing_threshold_ratio=0.25
+    )
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE scan_runs SET status='completed',completed_at=datetime('now') WHERE id=?",
+            (previous_scan_id,),
+        )
+    seed(database, library_id, count, previous_scan_id)
 
     def virtual_media(_root, *, on_error=None):
         del on_error

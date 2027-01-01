@@ -612,3 +612,47 @@ def test_restore_to_empty_volume_and_insufficient_space(tmp_path, monkeypatch):
     assert restore.restore(archive)["safety_copy"] is None
     assert target.schema_version() == database.schema_version()
     assert target.integrity_check(full=True) == "ok"
+
+
+def test_backup_space_includes_pages_waiting_in_wal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import shutil
+
+    database, service = make_service(tmp_path)
+    with database.session() as connection:
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute("CREATE TABLE backup_wal_space_fixture (payload BLOB)")
+        connection.execute("INSERT INTO backup_wal_space_fixture VALUES (zeroblob(2097152))")
+        logical_bytes = connection.execute("PRAGMA page_count").fetchone()[0] * connection.execute(
+            "PRAGMA page_size"
+        ).fetchone()[0]
+        physical_bytes = database.path.stat().st_size
+        assert logical_bytes > physical_bytes
+        monkeypatch.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(free=2 * physical_bytes))
+        with pytest.raises(ValueError, match="BACKUP-004"):
+            service.create(include_secrets=True)
+        assert not list(service.backup_dir.glob("inktime-backup-*.zip"))
+        assert connection.execute("SELECT length(payload) FROM backup_wal_space_fixture").fetchone()[0] == 2097152
+
+
+def test_migration_backup_is_published_only_after_file_is_synced(tmp_path, monkeypatch):
+    import stat
+    from inktime.app.db import migrations
+
+    database, service = make_service(tmp_path)
+    first = migrations.backup_database(database, service.backup_dir)
+    assert first is not None
+    assert stat.S_IMODE(first.stat().st_mode) == 0o600
+    before = first.read_bytes()
+
+    def fail_sync(_descriptor):
+        raise OSError("simulated snapshot sync failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations.os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="sync failure"):
+            migrations.backup_database(database, service.backup_dir)
+    assert list(service.backup_dir.glob("*-pre-migration-*.sqlite3")) == [first]
+    assert not list(service.backup_dir.glob(".pre-migration-*.tmp"))
+    assert first.read_bytes() == before
+    assert database.integrity_check(full=True) == "ok"

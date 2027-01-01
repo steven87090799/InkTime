@@ -185,6 +185,7 @@ class SchedulerRunner:
         except (KeyError, ValueError):
             # Never run a paid schedule at an invented time.
             LOGGER.error("排程時區無效，暫緩依本地時間觸發的工作")
+            self._run_periodic_maintenance(monotonic_now)
             return
         now = datetime.now(zone)
         seasonal = self.app.extensions.get("inktime_seasonal_analysis_service")
@@ -281,6 +282,14 @@ class SchedulerRunner:
         complementary = self.app.extensions.get("inktime_complementary_analysis_service")
         if complementary is not None:
             self._safe_step("openai_oldest_first", complementary.ensure)
+        self._run_periodic_maintenance(monotonic_now)
+        if not settings.get("backup.schedule_enabled", True):
+            return
+        if now.hour >= int(settings.get("backup.hour", 3)) and self.last_backup_date != now.date().isoformat():
+            if self._safe_step("backup_enqueue", lambda: self._enqueue_backup(now, settings)):
+                self.last_backup_date = now.date().isoformat()
+
+    def _run_periodic_maintenance(self, monotonic_now: float) -> None:
         if monotonic_now - self.last_release_reconcile_at >= RELEASE_RECONCILE_INTERVAL_SECONDS:
             coordinator = self.app.extensions.get("inktime_release_coordinator")
             if coordinator is not None:
@@ -308,11 +317,6 @@ class SchedulerRunner:
                 # Unknown paid work must retain its budget across restarts.
                 self._safe_step("budget_reservation_expiry", budgets.expire_stale_reservations)
             self.last_operational_retention_at = monotonic_now
-        if not settings.get("backup.schedule_enabled", True):
-            return
-        if now.hour >= int(settings.get("backup.hour", 3)) and self.last_backup_date != now.date().isoformat():
-            if self._safe_step("backup_enqueue", lambda: self._enqueue_backup(now, settings)):
-                self.last_backup_date = now.date().isoformat()
 
     @staticmethod
     def _offline_prefetch_target_date(

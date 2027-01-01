@@ -1752,3 +1752,27 @@ def test_seasonal_preparation_error_and_bad_weekdays_do_not_block_scan(app, tmp_
     scheduled = {json.loads(job["settings_json"]).get("scheduled_task") for job in jobs}
     assert "incremental_scan" in scheduled
     assert "ai_schedule" not in scheduled
+
+
+def test_bad_timezone_preserves_data_recovery_without_starting_local_time_jobs(app, monkeypatch):
+    settings = app.extensions["inktime_settings_repository"]
+    original_get = settings.get
+
+    def get(key, default=None, **options):
+        if key == "general.timezone":
+            return "Invalid/Time_Zone"
+        return original_get(key, default, **options)
+
+    monkeypatch.setattr(settings, "get", get)
+    releases = app.extensions["inktime_release_coordinator"]
+    photos = app.extensions["inktime_photo_repository"]
+    recover_release = Mock()
+    recover_scan = Mock()
+    due = Mock()
+    monkeypatch.setattr(releases, "reconcile", recover_release)
+    monkeypatch.setattr(photos, "recover_interrupted_scans", recover_scan)
+    monkeypatch.setattr(app.extensions["inktime_schedule_repository"], "due", due)
+    SchedulerRunner(app).tick()
+    recover_release.assert_called_once()
+    recover_scan.assert_called_once()
+    due.assert_not_called()
