@@ -408,8 +408,8 @@ class DeviceReleaseService:
             payload_state = connection.execute(
                 "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
             ).fetchone()
-        if payload_state is not None and str(payload_state["reconciliation_status"]) == "payload_pruned":
-            return DeviceReleaseAuthorization(False, None, "payload_pruned", release_id)
+        if payload_state is not None and payload_state["reconciliation_status"] in ("payload_pruned", "payload_missing"):
+            return DeviceReleaseAuthorization(False, None, str(payload_state["reconciliation_status"]), release_id)
         source, assignment = self._source(
             device_id=device_id,
             profile_key=profile_key,
@@ -483,8 +483,8 @@ class DeviceReleaseService:
             return DeviceReleaseAuthorization(False, None, "profile_mismatch", release_id)
         if release is not None and str(release["status"]) not in _DOWNLOADABLE_RELEASE_STATES:
             return DeviceReleaseAuthorization(False, None, "release_not_downloadable", release_id)
-        if release is not None and str(release["reconciliation_status"]) == "payload_pruned":
-            return DeviceReleaseAuthorization(False, None, "payload_pruned", release_id)
+        if release is not None and release["reconciliation_status"] in ("payload_pruned", "payload_missing"):
+            return DeviceReleaseAuthorization(False, None, str(release["reconciliation_status"]), release_id)
         try:
             release_dir, release_dir_identity, manifest = self._load_manifest(release_id)
         except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):

@@ -357,6 +357,8 @@ def test_quantized_preview_preserves_resolved_auto_dither_in_background(client, 
 
     cached = client.get(f"/api/v1/rendering/preview/{photo_id}?quantized=1&profile=safe_4c")
     assert cached.status_code == 200
+    with Image.open(BytesIO(cached.data)) as preview:
+        assert preview.size == tuple(queued["fingerprint"]["render_settings"]["output_dimensions"])
     assert cached.headers["X-InkTime-Effective-Dither"] == "photo_smooth"
     assert cached.headers["X-InkTime-Dither-Override-Source"] == "auto_photo_smooth"
 
@@ -489,19 +491,21 @@ def test_library_preview_lease_loss_discards_prepared_cache_and_result(client, a
     assert list(workload.prepared_root.iterdir()) == []
 
 
-def test_library_preview_cache_hit_returns_png_without_render(client, app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("orientation,dimensions", [("portrait", (480, 800)), ("landscape", (800, 480))])
+def test_library_preview_cache_hit_returns_png_without_render(client, app, tmp_path, monkeypatch, orientation, dimensions):
     create_admin(app)
     login(client)
     photo_id = _library_photo(app, tmp_path / "preview-cache", "cache-photo")
     service = app.extensions["inktime_render_service"]
-    fingerprint = service.preview_fingerprint(photo_id)
-    app.extensions["inktime_render_cache"].put(fingerprint, Image.new("RGB", (480, 800), "white"))
+    fingerprint = service.preview_fingerprint(photo_id, orientation=orientation)
+    assert tuple(fingerprint["render_settings"]["output_dimensions"]) == dimensions
+    app.extensions["inktime_render_cache"].put(fingerprint, Image.new("RGB", dimensions, "white"))
     monkeypatch.setattr(
         service,
         "render_photo",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("cache hit must not render")),
     )
-    response = client.get(f"/api/v1/rendering/preview/{photo_id}")
+    response = client.get(f"/api/v1/rendering/preview/{photo_id}?orientation={orientation}")
     assert response.status_code == 200
     assert response.mimetype == "image/png"
     assert response.headers["X-InkTime-Renderer-Cache"] == "hit"
@@ -514,7 +518,7 @@ def test_library_preview_rejects_missing_source_even_with_cached_png(client, app
     photo_id = _library_photo(app, root)
     service = app.extensions["inktime_render_service"]
     key = service.preview_fingerprint(photo_id, layout="photo_info", metadata_only=True)
-    with Image.new("RGB", (480, 800), "white") as image:
+    with Image.new("RGB", tuple(key["render_settings"]["output_dimensions"]), "white") as image:
         app.extensions["inktime_render_cache"].put(key, image)
     (root / f"{photo_id}.jpg").unlink()
     response = client.get(f"/api/v1/rendering/preview/{photo_id}?layout=photo_info")

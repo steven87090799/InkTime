@@ -274,10 +274,13 @@ def _check_decode_capacity(opened: Image.Image, root: Path = Path("/sys/fs/cgrou
     try:
         limit = int((root / "memory.max").read_text(encoding="ascii"))
         current = int((root / "memory.current").read_text(encoding="ascii"))
-        stats = dict(line.split() for line in (root / "memory.stat").read_text(encoding="ascii").splitlines())
-        reclaimable = int(stats.get("inactive_file", "0"))
     except (OSError, ValueError):
         return  # Unbounded cgroup, another platform or no accessible telemetry.
+    try:
+        stats = dict(line.split() for line in (root / "memory.stat").read_text(encoding="ascii").splitlines())
+        reclaimable = max(0, int(stats.get("inactive_file", "0")))
+    except (OSError, ValueError):
+        reclaimable = 0  # Missing optional statistics must not disable the limit.
     # Allow space for full decode, codec scratch data and bounded working RGB.
     if limit - max(0, current - reclaimable) < pixels * 8 + 32 * 1024 * 1024:
         raise ImageSourceError("IMG-DECODE-BUSY", "可用記憶體不足，稍後再解碼大型圖片", 503)

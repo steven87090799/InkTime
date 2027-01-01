@@ -700,3 +700,18 @@ def test_queue_manifest_repository_has_no_release_filesystem_access():
     assert "manifest_path" not in source
     assert "Path.read_text" not in source
     assert 'release_root / release_id / "manifest.json"' not in source
+
+
+def test_queue_waits_for_verified_recovery_of_missing_payload(client, app):
+    device_id, token = app.extensions["inktime_device_repository"].create("restored")
+    release = _publish(app, "restored-photo", activate=False)
+    _queue_release(app, device_id, release)
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute(
+            "UPDATE releases SET reconciliation_status='payload_missing' WHERE id=?", (release["release_id"],)
+        )
+    blocked = _queue_manifest(client, token)
+    assert blocked["items"] == []
+    assert blocked["head_blocked"] is True
+    app.extensions["inktime_release_coordinator"].reconcile()
+    assert _queue_manifest(client, token)["items"][0]["release_id"] == release["release_id"]

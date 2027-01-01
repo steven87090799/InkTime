@@ -105,3 +105,15 @@ def test_background_backup_never_accepts_failed_or_missing_archive(job):
     import scripts.lan_production_gate as gate
     with pytest.raises(RuntimeError, match="background backup"):
         gate._completed_backup_name(BackupJobBrowser([job]), "backup-job")
+
+
+def test_lan_release_passes_production_reconciliation(tmp_path):
+    from inktime.app.domain.rendering.release import AtomicReleasePublisher
+    from scripts.lan_production_gate import RELEASE_ID, _release_fixture
+
+    manifest, payload = _release_fixture("2026-12-31T12:00:00+00:00")
+    directory = tmp_path / RELEASE_ID
+    directory.mkdir()
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (directory / "photo_1.bin").write_bytes(payload)
+    assert AtomicReleasePublisher(tmp_path).validate(RELEASE_ID) == manifest

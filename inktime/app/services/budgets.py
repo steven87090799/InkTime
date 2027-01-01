@@ -400,9 +400,14 @@ class BudgetService:
                 cache_write_tokens=usage.cache_write_tokens, operation_id=operation_id,
                 cost_source="provider_reported" if actual is not None else "estimated" if estimated is not None else "unknown",
             )
-            operations.finish(operation_id)
-            if actual is not None or estimated is not None:
-                self.release(reservation_id)
+            # Usage is idempotent by operation_id. Keep the saved response
+            # recoverable until the reservation and completion commit together.
+            with self.database.transaction() as connection:
+                operations.finish(operation_id, connection=connection)
+                if actual is not None or estimated is not None:
+                    connection.execute(
+                        "UPDATE budget_reservations SET state='released' WHERE id=?", (reservation_id,)
+                    )
             return response
 
     def assert_request_allowed(self, job_id: str | None, photo_id: str | None) -> None:

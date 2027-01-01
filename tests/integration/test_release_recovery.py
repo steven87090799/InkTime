@@ -670,3 +670,25 @@ def test_gc_preserves_quarantine_without_commit_evidence(app):
     result = coordinator.gc_unreferenced_releases(retention_days=1, max_items=1)
     assert result["deleted"] == 0
     assert (quarantine / "manifest.json").is_file()
+
+
+def test_only_exact_restored_manifest_clears_missing_payload(app):
+    publisher = app.extensions["inktime_release_publisher"]
+    coordinator = app.extensions["inktime_release_coordinator"]
+    manifest = _stage(publisher, "safe_4c")
+    coordinator.publish([manifest], created_by="test", photo_ids=[])
+    release_id = manifest["release_id"]
+    path = publisher.root / release_id / "manifest.json"
+    original = path.read_bytes()
+    path.unlink()
+    assert coordinator.reconcile()["payload_missing"] == 1
+    replacement = json.loads(original)
+    replacement["created_at"] = "2001-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(replacement), encoding="utf-8")
+    assert coordinator.reconcile()["payload_missing"] == 1
+    path.write_bytes(original)
+    assert coordinator.reconcile()["payload_missing"] == 0
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute(
+            "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
+        ).fetchone()[0] == "ok"

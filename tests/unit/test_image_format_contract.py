@@ -470,6 +470,9 @@ def test_large_decode_checks_memory_before_allocating_pixels(tmp_path):
     with pytest.raises(formats.ImageSourceError) as failure:
         formats._check_decode_capacity(header, tmp_path)
     assert failure.value.retryable
+    (tmp_path / "memory.stat").unlink()
+    with pytest.raises(formats.ImageSourceError, match="記憶體"):
+        formats._check_decode_capacity(header, tmp_path)
     (tmp_path / "memory.max").write_text("max")
     formats._check_decode_capacity(header, tmp_path)
 

@@ -14,8 +14,12 @@ def test_private_and_binary_exif_values_are_not_copied_to_sqlite():
     import json
     from inktime.app.domain.photos.preprocessing import _safe_exif_json
 
-    safe = json.loads(_safe_exif_json({"BodySerialNumber": "id", "MakerNote": b"secret", "UserComment": b"note"}))
-    assert safe == {"UserComment": {"type": "bytes", "length": 4}}
+    safe = json.loads(_safe_exif_json({
+        "BodySerialNumber": "id", "MakerNote": b"secret", "UserComment": "private",
+        "Model": b"binary", "Artist": "owner", "PrivateTag": "private",
+        "Orientation": 6, "DateTimeOriginal": "2025:03:02 10:20:30", "Software": "Screenshot",
+    }))
+    assert safe == {"Orientation": "6", "DateTimeOriginal": "2025:03:02 10:20:30", "Software": "Screenshot"}
 
 
 def test_local_features_and_content_addressed_thumbnails(tmp_path):
@@ -123,3 +127,21 @@ def test_screenshot_filename_is_detected_without_exiftool(tmp_path):
     features = PhotoPreprocessor().analyze(source)
 
     assert features.screenshot_likelihood >= 0.8
+
+
+def test_scan_keeps_orientation_and_software_without_copying_author(tmp_path):
+    import json
+
+    path = tmp_path / "capture.jpg"
+    with Image.new("RGB", (120, 80), "white") as source:
+        exif = source.getexif()
+        exif[274] = 6
+        exif[305] = "Screenshot"
+        exif[315] = "private photographer"
+        source.save(path, exif=exif)
+    before = path.read_bytes()
+    result = PhotoPreprocessor().analyze(path, include_local_features=False)
+    saved = json.loads(result.exif_json)
+    assert saved["Orientation"] == "6" and saved["Software"] == "Screenshot"
+    assert "Artist" not in saved
+    assert path.read_bytes() == before

@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import json
 import math
 import re
+from numbers import Rational
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,18 @@ _DCT_COS = tuple(
     for frequency in range(8)
 )
 _EXIF_JSON_MAX_BYTES = 64 * 1024
+# Store capture and rendering metadata only. Do not copy arbitrary private
+# tags, owner names, serials, embedded thumbnails or free-form comments.
+_CAPTURE_TAGS = frozenset({
+    "DateTimeOriginal", "DateTime", "DateTimeDigitized", "Orientation", "Software",
+    "OffsetTime", "OffsetTimeOriginal", "OffsetTimeDigitized", "SubsecTime",
+    "SubsecTimeOriginal", "SubSecTime", "SubSecTimeOriginal", "Make", "Model",
+    "LensMake", "LensModel", "FNumber", "ExposureTime", "FocalLength", "Flash",
+    "FocalLengthIn35mmFilm", "ISOSpeedRatings", "PhotographicSensitivity", "ISOSpeed",
+    "ExposureProgram", "ExposureMode", "ExposureBiasValue", "MeteringMode",
+    "WhiteBalance", "ColorSpace", "ApertureValue", "ShutterSpeedValue",
+    "ExifImageWidth", "ExifImageHeight", "ImageWidth", "ImageLength",
+})
 
 
 @dataclass(frozen=True)
@@ -144,21 +157,22 @@ def _gps_coordinate(values, reference, *, latitude: bool) -> float | None:
 def _safe_exif_json(values: dict[str, Any]) -> str:
     """Bound EXIF before it reaches SQLite; binary values are never persisted."""
     safe: dict[str, Any] = {}
-    for key in sorted(values):
-        if str(key).casefold() in {"makernote", "cameraownername", "bodyserialnumber", "lensserialnumber",
-                                  "serialnumber", "42032", "42033", "42037", "37500"}:
-            continue
+    for key in sorted(_CAPTURE_TAGS.intersection(values)):
         value = values[key]
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            safe[key] = {"type": "bytes", "length": len(value)}
+        if isinstance(value, str):
+            safe[key] = value[:4096]
+        elif isinstance(value, (int, float)) or isinstance(value, Rational):
+            safe[key] = str(value)[:4096]
         else:
-            text = str(value)
-            safe[key] = text[:4096]
-        encoded = json.dumps(safe, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(encoded) > _EXIF_JSON_MAX_BYTES:
-            safe.pop(key)
-            break
-    return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+            continue
+    if values.get("gps") == "[已擷取；診斷包會遮蔽精確座標]":
+        safe["gps"] = values["gps"]
+    while safe:
+        encoded = json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) <= _EXIF_JSON_MAX_BYTES:
+            return encoded
+        safe.popitem()
+    return "{}"
 
 
 class PhotoPreprocessor:
@@ -182,14 +196,16 @@ class PhotoPreprocessor:
             original_width, original_height = opened.size
             exif = opened.getexif()
             exif_named = {
-                ExifTags.TAGS.get(key, str(key)): value for key, value in exif.items() if key != 34853
+                ExifTags.TAGS[key]: exif[key] for key in exif if ExifTags.TAGS.get(key) in _CAPTURE_TAGS
             }
             try:
                 exif_detail = exif.get_ifd(34665)
             except (AttributeError, KeyError, TypeError):
                 exif_detail = {}
             for key, value in exif_detail.items():
-                exif_named.setdefault(ExifTags.TAGS.get(key, str(key)), value)
+                tag = ExifTags.TAGS.get(key)
+                if tag in _CAPTURE_TAGS:
+                    exif_named.setdefault(tag, value)
             gps_raw = exif.get_ifd(34853) if include_metadata and exif and 34853 in exif else {}
             gps = {ExifTags.GPSTAGS.get(key, str(key)): value for key, value in gps_raw.items()}
             lat = (
@@ -230,9 +246,14 @@ class PhotoPreprocessor:
                 orientation = 1
             if orientation not in range(1, 9):
                 orientation = 1
-            camera_make = str(exif_named.get("Make", "")).strip() or None
-            camera_model = str(exif_named.get("Model", "")).strip() or None
-            lens_model = str(exif_named.get("LensModel", "")).strip() or None
+
+            def camera_label(key: str) -> str | None:
+                value = exif_named.get(key)
+                return (value[:256].strip() or None) if isinstance(value, str) else None
+
+            camera_make = camera_label("Make")
+            camera_model = camera_label("Model")
+            lens_model = camera_label("LensModel")
             width, height = (
                 (original_height, original_width)
                 if orientation in {5, 6, 7, 8} and original_format not in {"TIFF", "HEIF"}

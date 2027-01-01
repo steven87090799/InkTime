@@ -189,3 +189,30 @@ def test_budget_dashboard_and_cost_page_share_local_month_boundary(app, client, 
     assert counts["month_cost"] == summary["month"] == snapshot["monthly_known"]
     assert summary["today"] == snapshot["daily_known"]
     assert summary["today_unknown_count"] == counts["month_unknown_count"] == 1
+
+
+def test_diagnostic_settlement_failure_reuses_receipt_and_usage(app):
+    import sqlite3
+    from tests.unit.test_provider_contracts import FakeContractProvider
+
+    provider = FakeContractProvider()
+    provider.name = "diagnostic"
+    provider.estimate_cost = lambda *_args: 0.01
+    budget = app.extensions["inktime_budget_service"]
+    database = app.extensions["inktime_database"]
+    with database.transaction() as connection:
+        connection.execute(
+            "CREATE TRIGGER interrupt_settlement BEFORE UPDATE OF state ON budget_reservations "
+            "WHEN NEW.state='released' BEGIN SELECT RAISE(ABORT,'interrupted settlement'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted settlement"):
+        budget.call(provider, "repair_json", model="test", invalid_content="fixture")
+    with database.transaction() as connection:
+        connection.execute("DROP TRIGGER interrupt_settlement")
+        assert connection.execute("SELECT state FROM billable_operations").fetchone()[0] == "response"
+    budget.call(provider, "repair_json", model="test", invalid_content="fixture")
+    assert len(provider.repair_calls) == 1
+    with database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM api_usage").fetchone()[0] == 1
+        assert connection.execute("SELECT state FROM billable_operations").fetchone()[0] == "completed"
+        assert connection.execute("SELECT state FROM budget_reservations").fetchone()[0] == "released"

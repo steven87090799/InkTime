@@ -303,19 +303,13 @@ def _initialize(state_path: Path) -> None:
     )
 
 
-def _seed_release(state_path: Path, data_dir: Path) -> None:
-    state = _read_state(state_path)
-    device_id = str(state["device_id"])
-    database_path = data_dir / "inktime.db"
-    release_dir = data_dir / "releases" / RELEASE_ID
-    release_dir.mkdir(parents=True, exist_ok=True)
+def _release_fixture(now: str) -> tuple[dict, bytes]:
     payload = bytes([0x55]) * 96_000
     digest = sha256(payload).hexdigest()
-    now = datetime.now(timezone.utc).isoformat()
     manifest = {
-        "schema_version": 2,
+        "schema_version": 1,
         "release_id": RELEASE_ID,
-        "display_type": "epaper",
+        "display_type": "7.3-inch-four-color",
         "width": 480,
         "height": 800,
         "pixel_format": "2bpp",
@@ -329,6 +323,18 @@ def _seed_release(state_path: Path, data_dir: Path) -> None:
                                     "orientation": {"rotation_degrees": 0}}],
         },
     }
+    return manifest, payload
+
+
+def _seed_release(state_path: Path, data_dir: Path) -> None:
+    state = _read_state(state_path)
+    device_id = str(state["device_id"])
+    database_path = data_dir / "inktime.db"
+    release_dir = data_dir / "releases" / RELEASE_ID
+    release_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc).isoformat()
+    manifest, payload = _release_fixture(now)
+    digest = manifest["files"][0]["sha256"]
     (release_dir / "photo_1.bin").write_bytes(payload)
     (release_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
     connection = sqlite3.connect(database_path)
@@ -345,7 +351,7 @@ def _seed_release(state_path: Path, data_dir: Path) -> None:
             """,
             (
                 RELEASE_ID,
-                "epaper",
+                manifest["display_type"],
                 480,
                 800,
                 "2bpp",

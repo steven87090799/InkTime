@@ -387,14 +387,26 @@ class ReleaseCoordinator:
             rows = connection.execute(snapshot_sql).fetchall()
         known = {str(row["id"]) for row in rows}
         missing = []
+        restored: list[tuple[str, str]] = []
         valid: dict[str, list[tuple[str, str]]] = {}
         for row in rows:
             release_id = str(row["id"])
             if str(row["reconciliation_status"]) == "payload_pruned":
                 continue
             try:
-                self.publisher.validate(release_id)
-            except ValueError:
+                manifest = self.publisher.validate(release_id)
+                if row["reconciliation_status"] == "payload_missing":
+                    # A different but internally valid replacement must not
+                    # reactivate the old release or repair its latest pointer.
+                    with self.database.session() as connection:
+                        stored = connection.execute(
+                            "SELECT manifest_json FROM releases WHERE id=?", (release_id,)
+                        ).fetchone()
+                    if (stored is None or not isinstance(stored["manifest_json"], str)
+                            or json.loads(stored["manifest_json"]) != manifest):
+                        raise ValueError("Restored manifest differs from published metadata")
+                    restored.append((release_id, stored["manifest_json"]))
+            except (ValueError, RecursionError):
                 diagnostics["payload_missing"] += 1
                 missing.append(release_id)
             else:
@@ -416,6 +428,11 @@ class ReleaseCoordinator:
                     connection.executemany(
                         "UPDATE releases SET reconciliation_status='payload_missing' WHERE id=? AND reconciliation_status!='skipped'",
                         [(release_id,) for release_id in missing],
+                    )
+                    connection.executemany(
+                        "UPDATE releases SET reconciliation_status='ok' WHERE id=? "
+                        "AND reconciliation_status='payload_missing' AND manifest_json=?",
+                        restored,
                     )
                 self._repair_reconciled_pointers(known, valid, diagnostics)
         actions = sum(int(value) for value in diagnostics.values())

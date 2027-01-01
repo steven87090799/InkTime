@@ -864,7 +864,8 @@ class RenderService:
                 "show_capture_date": bool(self.settings.get("render.show_capture_date", True)),
                 "timezone": str(self.settings.get("general.timezone", "Asia/Taipei")),
                 "weather_enabled": bool(self.settings.get("render.weather_enabled", False)),
-                "output_dimensions": [480, 800],
+                # The web preview is rotated after quantization. Panel bytes stay portrait.
+                "output_dimensions": [800, 480] if effective_frame == "landscape" else [480, 800],
             },
             "font_version": {
                 "resolved_identifier": hashlib.sha256(str(font_path).encode("utf-8")).hexdigest(),
