@@ -437,11 +437,25 @@ def test_release_coordinator_abort_staged_retains_payload_for_reconciliation(app
         profile_key="safe_4c",
         activate=False,
     )
-    coordinator.publish([staged], created_by="abort-test", photo_ids=[])
+    coordinator.publish([staged], created_by="abort-test", photo_ids=[], activate_pointers=False)
+    active = publisher.publish(
+        [("active-frame", Image.new("RGB", (480, 800), "black"))],
+        profile_key="safe_4c",
+        activate=False,
+    )
+    coordinator.publish([active], created_by="abort-test", photo_ids=[])
+    assigned = publisher.publish(
+        [("assigned-frame", Image.new("RGB", (480, 800), "red"))],
+        profile_key="safe_4c",
+        activate=False,
+    )
+    device_id, _ = app.extensions["inktime_device_repository"].create("assigned-frame")
+    coordinator.publish([assigned], created_by="abort-test", photo_ids=[],
+                        device_assignments={device_id: assigned["release_id"]})
 
     coordinator.abort_staged([], "no-op")
     coordinator.abort_staged(
-        [staged["release_id"], staged["release_id"], "missing-release"],
+        [staged["release_id"], staged["release_id"], "missing-release", active["release_id"], assigned["release_id"]],
         "later offline slot failed",
     )
 
@@ -450,6 +464,11 @@ def test_release_coordinator_abort_staged_retains_payload_for_reconciliation(app
             "SELECT status,reconciliation_status,failure_reason FROM releases WHERE id=?",
             (staged["release_id"],),
         ).fetchone()
+        for manifest in (active, assigned):
+            assert connection.execute(
+                "SELECT status FROM releases WHERE id=?", (manifest["release_id"],)
+            ).fetchone()[0] == "published"
+    assert publisher.read_pointer("latest.safe_4c") == active["release_id"]
     assert row is not None
     assert tuple(row) == ("staged_failed", "aborted", "later offline slot failed")
     assert publisher.validate(staged["release_id"])["release_id"] == staged["release_id"]

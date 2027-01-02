@@ -369,11 +369,44 @@ class ReleaseCoordinator:
         if not identifiers:
             return
         with release_metadata_guard(self.publisher.root):
-            with self.database.transaction() as connection:
-                aborted = [identifier for identifier in identifiers if connection.execute(
-                    "UPDATE releases SET status='staged_failed',failure_reason=?,reconciliation_status='aborted' "
-                    "WHERE id=? AND status='staged'", (str(reason)[:500], identifier),
-                ).rowcount]
+            try:
+                pointer_ids = self.publisher.authoritative_pointer_ids()
+            except (OSError, ValueError):
+                LOGGER.warning("Preserving staged releases because publication pointers are unreadable")
+                return
+
+            store = DeviceTestReleaseStore(self.publisher.root)
+            with store.reference_snapshot() as (assigned_ids, complete, _examined):
+                if not complete:
+                    LOGGER.warning("Preserving staged releases because device assignments are unreadable")
+                    return
+                candidates = [
+                    identifier for identifier in identifiers
+                    if identifier not in pointer_ids and identifier not in assigned_ids
+                ]
+                with self.database.transaction() as connection:
+                    # Offline preparation produces verified, non-global releases
+                    # before the schedule transaction claims them. A race or
+                    # failure may abandon those, but never published content in use.
+                    aborted = [identifier for identifier in candidates if connection.execute(
+                        """UPDATE releases AS r SET status='staged_failed',failure_reason=?,
+                               reconciliation_status='aborted',published_at=NULL
+                           WHERE id=? AND (
+                               (status='staged' AND reconciliation_status='ok')
+                               OR (status='published' AND reconciliation_status='skipped')
+                           )
+                           AND NOT EXISTS (SELECT 1 FROM device_render_releases d WHERE d.release_id=r.id)
+                           AND NOT EXISTS (SELECT 1 FROM device_offline_schedule_slots s WHERE s.release_id=r.id)
+                           AND NOT EXISTS (SELECT 1 FROM device_content_queue_items q WHERE q.release_id=r.id)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM device_content_queues q
+                               WHERE r.id IN (q.current_release_id,q.last_known_good_release_id,
+                                              q.next_queued_release_id,q.emergency_fallback_release_id)
+                           )
+                           AND NOT EXISTS (SELECT 1 FROM rollout_campaigns c WHERE r.id IN (c.release_id,c.previous_release_id))
+                           AND NOT EXISTS (SELECT 1 FROM rollout_targets t WHERE t.rollback_release_id=r.id)""",
+                        (str(reason)[:500], identifier),
+                    ).rowcount]
             for release_id in aborted:
                 self.publisher.mark_orphan(release_id, "offline_prepare_aborted")
 

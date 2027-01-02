@@ -58,7 +58,7 @@ class MustNotThumbnail:
         raise AssertionError("本效能測試已停用縮圖")
 
 
-def seed(database: Database, library_id: str, count: int, previous_scan_id: str) -> None:
+def seed(database: Database, library_id: str, count: int, previous_scan_id: str | None = None) -> None:
     with database.transaction() as connection:
         for start in range(0, count, 1_000):
             connection.executemany(

@@ -220,7 +220,15 @@ def test_local_analysis_does_not_satisfy_model_coverage(app, monkeypatch):
 
 
 def test_render_waits_and_uses_requested_offline_display_date(app, monkeypatch):
+    from inktime.app.services import seasonal_analysis
+
+    class PreparationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2026-12-31T18:00:00+08:00").astimezone(tz)
+
     service = _setup(app, monkeypatch)
+    monkeypatch.setattr(seasonal_analysis, "datetime", PreparationClock)
     seen = []
     monkeypatch.setattr(service, "ensure", lambda target: seen.append(target) or {"waiting": True})
     assert service.before_render({"offline_prepare": {"target_date": "2027-01-01"}})
