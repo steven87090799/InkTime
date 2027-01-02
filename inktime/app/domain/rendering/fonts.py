@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 import shutil
@@ -94,6 +95,12 @@ class FontManager:
 
     @staticmethod
     def digest(path: Path) -> str:
+        info = path.stat()
+        return FontManager._cached_digest(path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _cached_digest(path: Path, device, inode, size, mtime, ctime) -> str:
         import hashlib
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -123,7 +130,11 @@ class FontManager:
     def resolve(self, reference: str, *, selectable_only: bool = False) -> Path:
         value = str(reference or "").strip()
         if value in BUILTIN_FONTS_BY_REFERENCE:
-            return self.builtin_root / BUILTIN_FONTS_BY_REFERENCE[value].filename
+            builtin = BUILTIN_FONTS_BY_REFERENCE[value]
+            path = self.builtin_root / builtin.filename
+            if path.is_symlink() or not path.is_file() or self.digest(path) != builtin.sha256:
+                raise ValueError("內建字型遺失或內容與發行版本不符")
+            return path
         if value.startswith("builtin:"):
             raise ValueError("找不到指定的內建字型")
         if value.startswith("uploaded:"):
@@ -196,9 +207,15 @@ class FontManager:
     def missing_characters(font_path: Path, text: str) -> list[str]:
         with TTFont(font_path, fontNumber=0, lazy=True) as font:
             cmap = font.getBestCmap() or {}
-        return sorted(
-            {character for character in text if not character.isspace() and ord(character) not in cmap}
-        )
+            candidates = {character for character in text if not character.isspace()}
+            missing = {char for char in candidates if cmap.get(ord(char)) in (None, ".notdef")}
+            if "glyf" in font and "loca" in font:
+                offsets = font["loca"].locations
+                for char in candidates - missing:
+                    index = font.getGlyphID(cmap[ord(char)])
+                    if index + 1 >= len(offsets) or offsets[index] == offsets[index + 1]:
+                        missing.add(char)
+        return sorted(missing)
 
     @staticmethod
     def family_and_version(font_path: Path) -> tuple[str, str]:
@@ -239,6 +256,7 @@ class FontManager:
             error = ""
             missing: tuple[str, ...] = ()
             try:
+                path = self.resolve(builtin.reference)
                 embedded = self.family_and_version(path)[1]
                 missing = tuple(self.missing_characters(path, FONT_COMPATIBILITY_TEXT))
             except (OSError, KeyError, ValueError, TTLibError) as exc:
@@ -255,8 +273,8 @@ class FontManager:
                     source_url=builtin.source_url,
                     license_url=builtin.license_url,
                     built_in=True,
-                    active=current_path == path.resolve(),
-                    digest=self.digest(path) if not error else "",
+                    active=not error and current_path == path,
+                    digest=builtin.sha256 if not error else "",
                     missing_characters=missing,
                     error=error,
                 )

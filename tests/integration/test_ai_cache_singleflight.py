@@ -42,7 +42,7 @@ def test_fallback_cache_tracks_selected_channel_behavior_revision(app, tmp_path,
     monkeypatch.setattr(service, "_perform_uncached_model_call", external_call)
     image = tmp_path / "synthetic.jpg"
     Image.new("RGB", (64, 64), "orange").save(image)
-    parameters = dict(provider=router, image_factory=lambda: nullcontext(image),
+    parameters = dict(provider=router, manual_request=True, image_factory=lambda: nullcontext(image),
                       model="vision", detail="high", stage="single", job_id=None,
                       photo_id=photo_id, content_sha256=photo["sha256"], schema_kind="full",
                       caption_controls=None, prompt_version="test-v5", vision_input={"max_side": 1024},
@@ -77,6 +77,8 @@ def test_ai_cache_reservation_has_one_owner_and_failed_lease_recovers(app):
     owner = "owner-a" if results[0] else "owner-b"
     repository.finish_ai_cache_reservation("same-cache-key", owner, error="provider failed")
     assert repository.acquire_ai_cache_reservation("same-cache-key", "takeover") is True
+    assert not repository.renew_ai_cache_reservation("same-cache-key", owner, 10)
+    assert repository.renew_ai_cache_reservation("same-cache-key", "takeover", 30)
 
 
 def test_vision_input_variants_keep_independent_cache_rows(app):
@@ -115,3 +117,24 @@ def test_vision_input_variants_keep_independent_cache_rows(app):
             )
             is not None
         )
+
+
+def test_expired_owner_cannot_dispatch_after_takeover(app, monkeypatch):
+    from inktime.app.services.analysis import CacheReservationLost
+
+    service = app.extensions["inktime_analysis_service"]
+    key = "expired-owner"
+    assert service.photos.acquire_ai_cache_reservation(key, "original", lease_seconds=30)
+    with service.photos.database.transaction() as connection:
+        connection.execute(
+            "UPDATE ai_cache_reservations SET lease_until='2000-01-01T00:00:00+00:00' WHERE cache_key=?", (key,)
+        )
+    assert service.photos.acquire_ai_cache_reservation(key, "replacement", lease_seconds=30)
+
+    def forbidden(**kwargs):
+        pytest.fail("expired owner reached provider dispatch")
+
+    monkeypatch.setattr(service, "_perform_uncached_model_call_locked", forbidden)
+    with pytest.raises(CacheReservationLost):
+        service._perform_uncached_model_call(content_sha256="a" * 64, reservation=(key, "original", 30))
+    assert service.photos.renew_ai_cache_reservation(key, "replacement", 30)

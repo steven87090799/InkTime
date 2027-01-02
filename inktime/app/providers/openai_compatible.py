@@ -379,7 +379,7 @@ def calculate_usage_cost(
     cached_tokens = max(0, int(usage.cached_tokens))
     output_tokens = max(0, int(usage.output_tokens))
     if input_tokens == 0 and cached_tokens == 0 and output_tokens == 0:
-        return 0.0
+        return None
     if not isinstance(pricing, dict):
         return None
     def decimal_price(value: Any) -> Decimal | None:
@@ -922,6 +922,11 @@ class OpenAICompatibleProvider(VisionProvider):
                         provider_error_code = str(error.get("code") or error.get("type") or "") or None
                         refusals = {400: {"invalid_request_error", "invalid_request"},
                                     401: {"invalid_api_key", "authentication_error"},
+                                    402: {"insufficient_quota", "insufficient_credits"},
+                                    403: {"permission_denied", "permission_error"},
+                                    404: {"model_not_found"},
+                                    413: {"request_too_large", "payload_too_large"},
+                                    422: {"validation_error", "invalid_request_error"},
                                     429: {"rate_limit_exceeded", "insufficient_quota"}}
                         if (str(provider_error_code) in refusals.get(status, set())
                                 and isinstance(body.get("error"), dict)
@@ -1720,7 +1725,10 @@ class OpenAICompatibleProvider(VisionProvider):
             headers=self._headers(),
             timeout=self.request_timeout,
         )
-        return self._json_response(response)
+        receipt = self._json_response(response)
+        if not isinstance(receipt, dict) or receipt.get("id") != file_id or receipt.get("deleted") is not True:
+            raise ProviderHTTPError("無法確認遠端檔案已刪除", "BATCH-FILE-DELETE-UNKNOWN")
+        return receipt
 
     def estimate_cost(self, model: str, usage: Usage) -> float | None:
         return calculate_usage_cost(self.pricing.get(model), usage)

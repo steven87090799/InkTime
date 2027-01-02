@@ -78,7 +78,7 @@ Stock 原始碼使用相對秒數 timer，不足以證明支援 InkTime 的任�
   拉低、再回到高電位，避免面板未供電或命令未送達時被上拉電位誤判成功。未拉低或
   逾時都會停止傳輸、reset、盡力 power-off，且回報錯誤。
 - 每次 full refresh 完全沿用官方 `POWER_ON`、第二段 booster、`DISPLAY_REFRESH`、
-  `POWER_OFF` 與 BUSY 完成順序。官方 PhotoPainter driver 未使用的額外面板 sleep command
+  `POWER_OFF` 與 BUSY 完成順序。草稿在關電後先觀察最多 25 ms 的延遲 BUSY 訊號，再等 ready。若訊號很短而未取樣到，允許穩定 ready。25 ms 是未經實機量測的暫定觀察窗口，不是硬體保證。官方 PhotoPainter driver 未使用的額外面板 sleep command
   或 GPIO pulldown／hold 不會加入；沒有宣稱快速刷新。
 
 ## Internal Flash、FFat、快取與斷電恢復
@@ -437,3 +437,9 @@ REG95 讀取回報 `PMIC-EPD-VOLTAGE-READ`，紅色 PWR 燈亮但 ACT 燈與面�
 本輪的安全結論來自官方 commit `a5e8f757…` 原始碼比對、compile-time 腳位鎖定與
 Hosted CI 編譯，不是對實體面板壽命或電池續航的保證；這項限制不會轉成使用者必須
 執行的電流／電壓驗收工作。
+
+## PR #329 升級前核對
+
+僅更新應用程式會保留舊分割表。先比對 `inktime_photopainter_3M_16MB.csv`，NVS 應位於 `0x610000` 且大小為 `0x80000`，FAT 位於 `0x690000` 且大小為 `0x970000`。不符時停止升級，保留可復原的完整 16 MiB 備份。禁止用自動格式化修復分割表差異。裝置不應自動重排既有資料。
+
+USB 實體復原沿用有時限的配對熱點。六色 PhotoPainter 只接受六色模式的 0 至 5 色碼，橙色 6 屬於另一款七色面板，不能直接把該值當作六色面板指令。

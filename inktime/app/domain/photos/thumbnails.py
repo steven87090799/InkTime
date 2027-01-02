@@ -13,7 +13,7 @@ from PIL import Image
 from inktime.app.core.locks import fcntl
 from inktime.app.domain.analysis.plan import AI_IMAGE_JPEG_QUALITY
 from inktime.app.domain.photos.formats import (
-    DERIVATIVE_FORMAT, DERIVATIVE_SIZES, DERIVATIVE_VERSION, ImageSourceError, SourceVerification, load_rgb,
+    MAX_FILE_BYTES, DERIVATIVE_FORMAT, DERIVATIVE_SIZES, DERIVATIVE_VERSION, ImageSourceError, SourceVerification, load_rgb,
 )
 
 
@@ -38,16 +38,18 @@ class ThumbnailCache:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock_root = self.root / ".locks"
+        if self.lock_root.is_symlink():
+            raise ValueError("縮圖鎖定目錄不得為符號連結")
         self.lock_root.mkdir(mode=0o700, exist_ok=True)
         self.lock_root.chmod(0o700)
         self.cleanup_lock_path = self.lock_root / "cleanup.lock"
 
     @contextmanager
     def _cleanup_lock(self):
-        descriptor = os.open(self.cleanup_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        descriptor = os.open(self.cleanup_lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         acquired = False
         try:
-            os.chmod(self.cleanup_lock_path, 0o600)
+            os.fchmod(descriptor, 0o600)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
@@ -65,10 +67,10 @@ class ThumbnailCache:
 
         shard = int(sha256(cache_key.encode("ascii")).hexdigest()[:8], 16) % self.LOCK_SHARDS
         shard_path = self.lock_root / f"shard-{shard:03d}.lock"
-        shard_descriptor = os.open(shard_path, os.O_RDWR | os.O_CREAT, 0o600)
+        shard_descriptor = os.open(shard_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         acquired = False
         try:
-            os.chmod(shard_path, 0o600)
+            os.fchmod(shard_descriptor, 0o600)
             try:
                 fcntl.flock(shard_descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -82,11 +84,19 @@ class ThumbnailCache:
             os.close(shard_descriptor)
 
     @staticmethod
-    def _validate(path: Path, size: int) -> bool:
+    def _validate(path: Path, size: int, expected_hash: str | None = None) -> bool:
         if path.is_symlink():
             return False
         try:
+            if path.stat().st_size > 16 * 1024 * 1024:
+                return False
             with Image.open(path) as image:
+                marker = image.info.get("comment", b"")
+                if expected_hash is not None and marker != f"InkTime:{expected_hash}:{size}".encode("ascii"):
+                    return False
+                if marker.startswith(b"InkTime:") and expected_hash is None:
+                    if marker != f"InkTime:{path.name[:64]}:{size}".encode("ascii"):
+                        return False
                 if image.format != "JPEG":
                     return False
                 width, height = image.size
@@ -100,8 +110,14 @@ class ThumbnailCache:
     @staticmethod
     def _content_sha256(path: Path) -> str:
         digest = sha256()
-        with path.open("rb") as stream:
+        import stat
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                raise ValueError("IMG-CHANGED 圖片來源不合法")
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if stream.tell() > MAX_FILE_BYTES:
+                    raise ValueError("IMG-CHANGED 圖片來源過大")
                 digest.update(chunk)
         return digest.hexdigest()
 
@@ -123,12 +139,10 @@ class ThumbnailCache:
 
     def _get_or_create_locked(self, source: Path, normalized_hash: str, destination: Path, size: int) -> Path:
         temporary: Path | None = None
-        if destination.is_file() and self._validate(destination, size):
+        if destination.is_file() and self._validate(destination, size, normalized_hash):
             # Cache hits refresh recency for cleanup without rewriting the generated thumbnail.
             os.utime(destination, None)
             return destination
-        if destination.exists():
-            destination.unlink()
         handle = tempfile.NamedTemporaryFile(
             dir=self.root,
             prefix=f".{normalized_hash}-{size}-",
@@ -139,10 +153,11 @@ class ThumbnailCache:
         handle.close()
         try:
             with load_rgb(source, size, expected_content_sha256=normalized_hash) as image:
-                image.save(temporary, format=DERIVATIVE_FORMAT, quality=AI_IMAGE_JPEG_QUALITY, optimize=True)
+                image.save(temporary, format=DERIVATIVE_FORMAT, quality=AI_IMAGE_JPEG_QUALITY, optimize=True,
+                           comment=f"InkTime:{normalized_hash}:{size}".encode("ascii"))
             if self._content_sha256(source) != normalized_hash:
                 raise ImageSourceError("THUMB-004", "原始照片內容已在縮圖建立期間改變", 409)
-            if not self._validate(temporary, size):
+            if not self._validate(temporary, size, normalized_hash):
                 raise ImageSourceError("THUMB-003", "縮圖格式或尺寸驗證失敗", 503)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())
@@ -254,21 +269,24 @@ class ThumbnailCache:
         candidates, checked = self._cleanup_candidates(
             max_bytes, retention_days, active_hashes, inventory, 500, "estimate"
         )
+        retained = sum(row[1] for row in inventory if row[4] in active_hashes and row[3] == 512)
         return {"files": len(candidates), "bytes": sum(row[1] for row in candidates),
+                "active_preview_budget_percent": round(100 * retained / max_bytes, 1) if max_bytes > 0 else None,
+                "active_preview_bytes": retained, "active_previews_over_budget": retained > max_bytes,
                 "checked": checked, "inventory": len(inventory)}
 
     def cleanup(
         self, *, max_bytes: int, retention_days: int, active_hashes: set[str],
         max_files_per_run: int = 500, max_bytes_per_run: int = 512 * 1024 * 1024,
         inventory: list[tuple[Path, int, float, int, str]] | None = None,
-        retained_lookup=None,
+        retained_lookup=None, clean_orphans: bool = True,
     ) -> dict:
         with self._cleanup_lock() as acquired:
             if not acquired:
                 return {"files": 0, "bytes": 0, "skipped": "cleanup_locked"}
             entries = inventory if inventory is not None else self.inventory()
             limit = max(1, int(max_files_per_run))
-            candidates, _ = self._cleanup_candidates(max_bytes, retention_days, active_hashes, entries, limit, "cleanup")
+            candidates, _ = self._cleanup_candidates(max_bytes, retention_days, active_hashes, entries, limit, "cleanup", clean_orphans=clean_orphans)
             removed = released = 0
             for path, length, _, size, stem, identity in candidates[:limit]:
                 if released + length > max(1, int(max_bytes_per_run)):
@@ -278,6 +296,8 @@ class ThumbnailCache:
                         if not acquired or path.is_symlink() or _identity(path.stat()) != identity:
                             continue
                         retained = retained_lookup([stem]) if retained_lookup else active_hashes
+                        if not clean_orphans and stem not in retained:
+                            continue
                         if stem in retained and size in self.ALLOWED_SIZES:
                             if self._validate(path, size) and self._keep_preview(path, stem):
                                 continue
@@ -288,14 +308,15 @@ class ThumbnailCache:
                     continue
             return {"files": removed, "bytes": released}
 
-    def _cleanup_candidates(self, max_bytes, retention_days, active_hashes, inventory, limit, mode):
+    def _cleanup_candidates(self, max_bytes, retention_days, active_hashes, inventory, limit, mode, *, clean_orphans=True):
         retention_seconds = max(0, int(retention_days)) * 86400
         now = time.time()
         # Persist a separate cursor across worker restarts. A preview never
         # advances the real cleanup pass. Concurrent estimates are advisory.
         cursor = self.lock_root / (mode + ".cursor")
         try:
-            previous = cursor.read_text(encoding="utf-8")
+            with os.fdopen(os.open(cursor, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as source:
+                previous = source.read(256)
         except (OSError, UnicodeError):
             previous = ""
         ordered = sorted(inventory, key=lambda row: row[0].name)
@@ -303,7 +324,9 @@ class ThumbnailCache:
         window = (ordered[start:] + ordered[:start])[:limit]
         validate = {row[0] for row in window}
         if window:
-            cursor.write_text(window[-1][0].name, encoding="utf-8")
+            with tempfile.NamedTemporaryFile(dir=self.lock_root, mode="w", delete=False) as marker:
+                marker.write(window[-1][0].name)
+            os.replace(marker.name, cursor)
         entries = []
         total = sum(row[1] for row in inventory)
         selected = {}
@@ -329,6 +352,8 @@ class ThumbnailCache:
                     if size == 512:
                         orphan = True
                 candidate = (*row, identity)
+                if orphan and not clean_orphans:
+                    continue
                 if orphan or (retention_seconds and now - accessed > retention_seconds):
                     selected[path] = candidate
                     total -= length

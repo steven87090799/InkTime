@@ -33,8 +33,10 @@ def main() -> None:
     database_path = args.database.expanduser().resolve()
     if not backup.is_file():
         parser.error("找不到指定備份")
-    if not database_path.is_file():
-        parser.error("找不到目前 SQLite 資料庫")
+    if args.database.expanduser().is_symlink() or not database_path.parent.is_dir():
+        parser.error("請指定已存在的資料夾及非符號連結資料庫路徑")
+    if database_path.exists() and not database_path.is_file():
+        parser.error("目前 SQLite 資料庫路徑不是檔案")
     service = BackupService(
         Database(database_path),
         (args.backup_dir or database_path.parent / "backups").expanduser().resolve(),

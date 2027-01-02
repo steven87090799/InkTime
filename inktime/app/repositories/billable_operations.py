@@ -236,6 +236,25 @@ class BillableOperationRepository:
                 (content_sha256, job_id),
             ).fetchone():
                 raise SavedModelResultAvailableError("這份重算工作已保存模型結果，改為讀取本機紀錄")
+            if guard_paid_photo:
+                # Reuse paid responses above even after a policy change. Only
+                # a new paid operation needs current permission.
+                mode_row = connection.execute(
+                    "SELECT value_json FROM settings WHERE key='analysis.execution_mode'"
+                ).fetchone()
+                if mode_row is not None:
+                    mode = json.loads(mode_row[0])
+                    if mode == "local_with_manual_ai":
+                        manual = connection.execute(
+                            "SELECT 1 FROM jobs WHERE id=? AND ?=1 "
+                            "AND COALESCE(created_by,'') NOT IN ('','system') "
+                            "AND json_extract(settings_json,'$.scheduled_task') IS NULL",
+                            (job_id, int((context or {}).get("manual_request") is True)),
+                        ).fetchone()
+                        if backfill or not (manual or (job_id is None and (context or {}).get("manual_request") is True)):
+                            raise ValueError("目前僅允許手動 AI，未送出背景請求")
+                    elif mode not in {"automatic_ai", "seasonal_ai"}:
+                        raise ValueError("目前設定不允許新的模型請求")
             assert_no_batch_content_owner(connection, content_sha256)
             operation_id = str(uuid4())
             connection.execute(

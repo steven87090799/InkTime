@@ -102,6 +102,9 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         result["render_duration_ms"] = int((time.perf_counter() - started) * 1000)
         return result
     if job["kind"] == "scan":
+        source_root = Path(settings["root_path"]).resolve()
+        if not source_root.is_relative_to(Path(app.extensions["inktime_runtime_config"].photo_dir).resolve()):
+            raise ValueError("SCAN-003 掃描路徑必須位於照片掛載目錄內")
         scanner = PhotoScanner(
             app.extensions["inktime_photo_repository"],
             PhotoPreprocessor(),
@@ -110,7 +113,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         )
         scan_result = scanner.scan(
             settings.get("library_name", "主要照片庫"),
-            Path(settings["root_path"]),
+            source_root,
             mode=str(settings.get("mode", "incremental")),
             trigger_source=str(settings.get("trigger_source", "api")),
             build_thumbnails=bool(settings.get("build_thumbnails", True)),
@@ -257,6 +260,7 @@ def _execute_job_item(app, item, *, job, settings, provider, provider_error, ana
         cache = app.extensions["inktime_thumbnail_cache"]
         inventory = cache.inventory()
         return cache.cleanup(
+            clean_orphans=settings.get("clean_orphans", True),
             retained_lookup=app.extensions["inktime_photo_repository"].active_hashes_for,
             max_bytes=int(settings.get("max_bytes", 5 * 1024 * 1024 * 1024)),
             retention_days=int(settings.get("retention_days", 30)),
@@ -325,6 +329,7 @@ class WorkerRunner:
         self.isolate_local = (not bool(getattr(config, "testing", False))) if isolate_local is None else isolate_local
         self.stop = threading.Event()
         self.current: BoundedJobWorker | None = None
+        self._retry_after: dict[str, float] = {}
 
     def request_stop(self, *_args) -> None:
         self.stop.set()
@@ -356,33 +361,60 @@ class WorkerRunner:
             # its remote work is owned by OpenAI and is never claimed here.
             if str(job["kind"]) == "analysis_batch":
                 continue
+            job_id = str(job["id"])
+            if only_job_id is None and self._retry_after.get(job_id, 0) > time.monotonic():
+                continue
+            self._retry_after.pop(job_id, None)
+            try:
+                restart = self._run_runnable(job, repository, targeted=only_job_id is not None)
+            except Exception as exc:
+                if only_job_id is not None:
+                    raise
+                # Do not change leases or replay paid items. Only this worker's
+                # automatic polling of the faulting parent is delayed.
+                if len(self._retry_after) >= 1024:
+                    self._retry_after.pop(next(iter(self._retry_after)))
+                self._retry_after[job_id] = time.monotonic() + 30
+                log_event(LOGGER, logging.ERROR, "工作執行異常，暫緩 30 秒並繼續其他工作",
+                          event="worker_job_failed", job_id=job_id, failure_class=type(exc).__name__)
+                continue
+            if restart is not None:
+                processed_jobs += 1
+                if restart:
+                    break
+        return processed_jobs
+
+    def _run_runnable(self, job, repository, *, targeted: bool) -> bool | None:
+        """Return None for skipped jobs, otherwise whether to restart priority selection."""
+        provider = None
+        try:
             try:
                 settings = validate_worker_settings(json.loads(job["settings_json"]))
             except (ValueError, TypeError):
                 repository.fail_invalid_settings(str(job["id"]))
-                continue
+                return None
             backfill = self.app.extensions.get("inktime_analysis_backfill_service")
             if settings.get("missing_analysis_backfill") and backfill is not None and not backfill.can_run(str(job["id"])):
-                continue
+                return None
             complementary = self.app.extensions.get("inktime_complementary_analysis_service")
             if settings.get("complementary_lane") == "openai_backfill" and complementary is not None and not complementary.can_run(str(job["id"])):
-                continue
+                return None
             seasonal = self.app.extensions.get("inktime_seasonal_analysis_service")
             if (seasonal is not None and seasonal.settings.get("analysis.complementary_enabled", False)
                     and settings.get("seasonal_analysis") and job["created_by"] == "system"
                     and (seasonal.openai_only() or settings.get("complementary_lane") != "openrouter_daily"
                          or settings.get("target_date") != (seasonal.today() + timedelta(days=1)).isoformat())):
                 repository.request_pause(str(job["id"]))
-                continue
+                return None
             if str(job["kind"]) == "render" and seasonal is not None:
                 try:
                     if seasonal.before_render(settings, job_id=str(job["id"])):
-                        continue
+                        return None
                 except ValueError as exc:
                     # No paid request is made here. Keep the render job queued
                     # while the operator repairs Provider/configuration state.
                     log_event(LOGGER, logging.WARNING, str(exc), event="seasonal_render_waiting", job_id=job["id"])
-                    continue
+                    return None
             try:
                 analysis_plan = json.loads(job["analysis_spec_json"] or "{}") if job["kind"] == "analysis" else {}
                 if not isinstance(analysis_plan, dict):
@@ -394,8 +426,7 @@ class WorkerRunner:
                     raise ValueError("分析計畫的執行政策或通道無效")
             except (TypeError, ValueError):
                 repository.fail_invalid_settings(str(job["id"]))
-                continue
-            provider = None
+                return None
             provider_error: ProviderUnavailableError | None = None
             execution = str(
                 (analysis_plan.get("ai_execution_policy") or {}).get("execution_mode", "automatic_ai")
@@ -716,14 +747,9 @@ class WorkerRunner:
                 event="job_started",
                 job_id=job["id"],
             )
-            try:
-                if only_job_id is None:
-                    self.current.max_items_per_run = max(16, self.current.concurrency * 2)
-                self.current.run_job(job["id"])
-            finally:
-                close_provider = getattr(provider, "close", None)
-                if callable(close_provider):
-                    close_provider()
+            if not targeted:
+                self.current.max_items_per_run = max(16, self.current.concurrency * 2)
+            self.current.run_job(job["id"])
             finished = repository.get(job["id"])
             if finished is not None:
                 level = logging.WARNING if int(finished["failed_items"]) else logging.INFO
@@ -744,21 +770,22 @@ class WorkerRunner:
                         "worker_child_terminated": self.current.child_terminated,
                     },
                 )
-            self.current = None
             if settings.get("complementary_lane") == "openai_backfill" and complementary is not None:
                 complementary.ensure()
-                processed_jobs += 1
-                break
+                return True
             if settings.get("missing_analysis_backfill") and backfill is not None:
                 backfill.repository.refresh()
                 backfill.ensure()
                 # Re-read priorities from the beginning after every small batch.
                 # A keyset iterator already at priority 6 cannot see a newly
                 # enqueued priority-1/2 frame job until the next run_once.
-                processed_jobs += 1
-                break
-            processed_jobs += 1
-        return processed_jobs
+                return True
+            return False
+        finally:
+            self.current = None
+            close_provider = getattr(provider, "close", None)
+            if callable(close_provider):
+                close_provider()
 
     def run_forever(self, poll_seconds: float | None = None) -> None:
         repository = self.app.extensions["inktime_settings_repository"]

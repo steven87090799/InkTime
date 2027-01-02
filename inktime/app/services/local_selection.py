@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from inktime.app.core.paths import UnsafePathError, safe_join
+from inktime.app.repositories.render_candidates import RenderCandidateRepository
 from inktime.app.domain.photos.quality_policy import evaluate_local_quality
 from inktime.app.domain.photos.rotation import exposure_count, last_exposure_at
 from inktime.app.domain.rendering.contrast_risk import calculate_epaper_contrast_risk
@@ -33,7 +34,8 @@ class LocalSelectionPolicy:
                 SELECT p.*,l.root_path
                 FROM photos p JOIN libraries l ON l.id=p.library_id
                 WHERE p.lifecycle_status='active' AND p.eligible=1 AND l.enabled=1
-                  AND p.exclusion_status NOT IN ('auto_excluded','manually_excluded')
+                  AND p.exclusion_status IN ('eligible','manually_restored') AND p.never_display=0
+                  AND p.status IN ('discovered','preprocessed','analyzed')
                   AND p.local_features_status='complete' AND p.local_candidate_score IS NOT NULL
                   AND (?=0 OR CAST(substr(p.captured_date,1,4) AS INTEGER)
                       IN (SELECT value FROM json_each(?)))
@@ -42,8 +44,11 @@ class LocalSelectionPolicy:
                 """,
                 (int(bool(candidate_years)), json.dumps(candidate_years or []), month_day, limit),
             ).fetchall()
+        allowed = RenderCandidateRepository(self.database).get_many((row["id"] for row in rows), local=True)
         result: list[dict[str, Any]] = []
         for row in rows:
+            if str(row["id"]) not in allowed:
+                continue
             item = dict(row)
             try:
                 if safe_join(Path(str(item["root_path"])), str(item["relative_path"]), decode_url=False).is_file():

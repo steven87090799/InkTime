@@ -135,11 +135,9 @@ class DiagnosticsService:
         ):
             backup_dir = self.backup_dir
             try:
-                candidates = sorted(
-                    backup_dir.glob("inktime-backup-*.zip"),
-                    key=lambda item: item.stat().st_mtime,
-                    reverse=True,
-                )
+                from inktime.app.services.backups import backup_inventory
+
+                candidates = backup_inventory(backup_dir)
             except OSError:
                 candidates = []
             self._backup_inventory_value = candidates[0].name if candidates else None
@@ -184,6 +182,7 @@ class DiagnosticsService:
         process_memory = self.process.memory_info()
         cache_bytes, cache_cached = self._cached_directory_size()
         wal = Path(str(self.database.path) + "-wal")
+        wal_bytes = self._file_size(wal)
         with self.database.session() as connection:
             queue = connection.execute(
                 """
@@ -242,7 +241,8 @@ class DiagnosticsService:
             "disk": {"used": disk.used, "total": disk.total, "free": disk.free, "percent": disk.percent},
             "database": {
                 "bytes": self._file_size(self.database.path),
-                "wal_bytes": self._file_size(wal),
+                "wal_bytes": wal_bytes,
+                "wal_large": wal_bytes > 64 * 1024 * 1024,
                 "integrity": self._cached_database_quick_check(force=force_integrity),
             },
             "cache_bytes": cache_bytes,

@@ -230,3 +230,74 @@ def test_new_analysis_job_selects_preprocessed_scan_results(app, tmp_path):
     )
 
     assert app.extensions["inktime_job_repository"].get(job_id)["total_items"] == 1
+
+
+@pytest.mark.parametrize("mount_exposes_ctime", [True, False])
+def test_same_size_and_mtime_replacement_and_nas_trash(app, tmp_path, monkeypatch, mount_exposes_ctime):
+    root = tmp_path / "replacement"
+    trash = root / "@Recycle"
+    trash.mkdir(parents=True)
+    source = root / "photo.bmp"
+    Image.new("RGB", (80, 60), "red").save(source)
+    (trash / "removed.bmp").write_bytes(source.read_bytes())
+    scanner, _ = make_scanner(app, tmp_path)
+    first = scanner.scan("replacement", root, build_thumbnails=False)
+    assert first["checked"] == first["new"] == 1
+    before = source.stat()
+    Image.new("RGB", (80, 60), "blue").save(source)
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert source.stat().st_size == before.st_size
+    expected = source.read_bytes()
+    if not mount_exposes_ctime:
+        from inktime.app.workers import scanner as scanner_module
+        get_attr = getattr
+
+        def stat_metadata(subject, name, *default):
+            if isinstance(subject, os.stat_result) and name == "st_ctime":
+                return 0.0
+            return get_attr(subject, name, *default)
+
+        monkeypatch.setattr(scanner_module, "getattr", stat_metadata, raising=False)
+    second = scanner.scan("replacement", root, build_thumbnails=False)
+    assert second["changed"] == 1
+    assert source.read_bytes() == expected
+    with scanner.repository.database.session() as connection:
+        assert connection.execute("SELECT sha256 FROM photos WHERE relative_path='photo.bmp'").fetchone()[0] == sha256(expected).hexdigest()
+
+
+def test_interrupted_scan_does_not_mark_photos_missing(app, tmp_path, monkeypatch):
+    root = tmp_path / "interrupt"
+    root.mkdir()
+    Image.new("RGB", (80, 60), "blue").save(root / "photo.bmp")
+    scanner, _ = make_scanner(app, tmp_path)
+    scanner.scan("interrupt", root, build_thumbnails=False)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("interrupted census")
+
+    monkeypatch.setattr(scanner.repository, "signatures_for_paths", fail)
+    with pytest.raises(RuntimeError, match="interrupted census"):
+        scanner.scan("interrupt", root, build_thumbnails=False)
+    with scanner.repository.database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scan_runs WHERE status='running'").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM scan_runs WHERE status='failed' AND full_census=0").fetchone()[0] == 1
+        assert connection.execute("SELECT lifecycle_status FROM photos WHERE relative_path='photo.bmp'").fetchone()[0] == "active"
+
+
+def test_periodic_scan_recovery_only_marks_unlocked_scans(app, tmp_path):
+    photos = app.extensions["inktime_photo_repository"]
+    root = tmp_path.resolve()
+    library_id = photos.ensure_library("crash recovery", root)
+    lock = photos.try_acquire_scan_lock(root)
+    assert lock is not None
+    with lock:
+        scan_id = photos.begin_scan(library_id, root, mode="incremental", trigger_source="test",
+                                    missing_threshold_ratio=0.25)
+        photos.recover_interrupted_scans()
+        with photos.database.session() as connection:
+            row = connection.execute("SELECT status FROM scan_runs WHERE id=?", (scan_id,)).fetchone()
+            assert row["status"] == "running"
+    photos.recover_interrupted_scans()
+    with photos.database.session() as connection:
+        row = connection.execute("SELECT status,full_census,warning_code FROM scan_runs WHERE id=?", (scan_id,)).fetchone()
+        assert tuple(row) == ("failed", 0, "SCAN-INCOMPLETE")

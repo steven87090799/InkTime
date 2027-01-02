@@ -34,7 +34,7 @@ OPENSSL_PACKAGES = {
 SQLITE_BACKPORT = "3.55.0-0inktime1"
 SQLITE_CVES = {
     "CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379",
-    "CVE-2026-119586", "CVE-2026-154739", "CVE-2026-154740",
+    "CVE-2026-119586", "CVE-2026-154739", "CVE-2026-154740", "CVE-2026-159452",
 }
 SID_FIXES = {
     "CVE-2026-146838": ("glibc", "2.44-6", {
@@ -127,7 +127,7 @@ def build_vex(report: dict, image_id: str) -> dict:
         "status_notes": (
             f"Exact InkTime SQLite {SQLITE_BACKPORT} source/binary; image {image_id}. "
             "SQLite 3.55.0 with upstream FTS5 commits 2e21a28e8d6f579abceae3e995797a866e83356e "
-            "and 2f98790dd224128726c92a5771334d50fbab5f3a. Source and patched files verified "
+            "2f98790dd224128726c92a5771334d50fbab5f3a and fce5d43893053024c604670a0d84c45a373bff37. Source and patched files verified "
             "by scripts/ci/native/build.sh. This is a local build, not a Debian vendor fix."
             if version == SQLITE_BACKPORT else
             f"Signed Debian sid 20261225T000000Z source/binary {version}; image {image_id}. "

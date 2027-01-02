@@ -45,6 +45,22 @@ def test_offline_notification_is_deduplicated_and_recovery_is_recorded(app):
     assert [row["kind"] for row in service.list()] == ["recovery", "offline"]
 
 
+def test_malformed_notification_does_not_hold_later_delivery(app):
+    _update_setting(app, "notification.webhook_enabled", True)
+    _update_setting(app, "notification.webhook_url", "https://hooks.example.test/inktime")
+    service = app.extensions["inktime_notification_service"]
+    fake = _WebhookSession()
+    service.session = fake
+    broken = service.create_test(created_by="test")
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE device_notifications SET details_json='{' WHERE id=?", (broken,))
+    assert service.deliver_one(broken)["status"] == "failed"
+    assert service.deliver_one(broken)["status"] == "failed"
+    healthy = service.create_test(created_by="test")
+    assert service.deliver_one(healthy)["delivered"]
+    assert len(fake.calls) == 1
+
+
 def test_webhook_token_is_not_in_payload_and_delivery_is_persisted(app):
     _update_setting(app, "notification.webhook_enabled", True)
     _update_setting(app, "notification.webhook_url", "https://hooks.example.test/inktime")

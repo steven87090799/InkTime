@@ -22,6 +22,7 @@ from inktime.app.core.idempotency import (
 from inktime.app.api.photo_derivatives import photo_derivative_response
 from inktime.app.core.paths import UnsafePathError, safe_join
 from inktime.app.domain.analysis.schema import ALLOWED_TYPES
+from inktime.app.domain.photos.preprocessing import exif_for_display
 from inktime.app.repositories.photo_locations import PhotoLocationRepository
 from inktime.app.domain.analysis.plan import stored_analysis_fingerprint, fingerprint
 from inktime.app.domain.analysis.execution_mode import execution_mode, permits_automatic_ai, permits_manual_ai
@@ -34,7 +35,6 @@ from inktime.app.domain.analysis.scoring import (
 )
 from inktime.app.domain.photos.quality_policy import (
     evaluate_local_quality,
-    is_confirmed_screenshot,
     local_candidate_score,
 )
 from inktime.app.web.access import administrator_required, login_required
@@ -115,10 +115,6 @@ def _queue_ai(
     )
     if not selected:
         raise ValueError("沒有符合資格且可送入 AI 的照片")
-    screenshot_ids = _repository().confirmed_screenshot_ids(selected)
-    selected = [photo_id for photo_id in selected if photo_id not in screenshot_ids]
-    if not selected:
-        raise ValueError("已確認為截圖；為保護隱私與額度，禁止送入 AI 模型")
     selected = _repository().active_eligible_requested_ids(selected, limit=len(selected))
     if not selected:
         raise ValueError("已排除的照片禁止送入 AI；請先明確恢復照片，再執行分析")
@@ -158,7 +154,7 @@ def _queue_ai(
     return {
         "id": job_id,
         "queued": len(selected),
-        "screenshot_excluded": len(screenshot_ids),
+        "screenshot_excluded": 0,
         "detail_url": f"/jobs/{job_id}",
     }
 
@@ -328,8 +324,9 @@ def excluded_photos_page():
     rows = [dict(row) for row in repository.search_exclusions(**filters, limit=201, offset=(page - 1) * 200)]
     has_next = len(rows) > 200
     rows = rows[:200]
+    allowed_ids = set(repository.active_eligible_requested_ids([row["id"] for row in rows], limit=200))
     for row in rows:
-        row["ai_blocked"] = is_confirmed_screenshot(row)
+        row["ai_blocked"] = row["id"] not in allowed_ids
     reasons = repository.exclusion_reasons()
     if filters["reason"] and filters["reason"] not in reasons:
         reasons = sorted([*reasons, filters["reason"]])
@@ -628,8 +625,16 @@ def queue_ai_mode_run():
                 raise ValueError("IDEMPOTENCY_LEDGER_INVALID")
             if snapshot.get("pricing_fp") != pricing_fp:
                 return {"message": "通道或價格已變更，請重新估算"}, 409
+            if not existing.get("reservation_owner"):
+                return {"error_code": "IDEMPOTENCY_IN_PROGRESS", "message": "相同請求正在處理"}, 409
+            owner_token = str(existing["reservation_token"])
             jobs, failures = [], []
             for batch in frozen_batches:
+                if not job_repository.renew_idempotent_request(
+                    request_scope, request_fp, owner_token,
+                    lease_seconds=IDEMPOTENCY_RESERVATION_LEASE_SECONDS,
+                ):
+                    return {"error_code": "IDEMPOTENCY_RESERVATION_LOST", "message": "請稍後以相同識別碼續建"}, 409
                 try:
                     if not batch.get("hashes"):
                         raise ValueError("缺少原始內容識別，請重新確認")
@@ -647,10 +652,11 @@ def queue_ai_mode_run():
                 "skipped": snapshot.get("skipped", {}), "failed": failures,
             }
             if failures:
+                job_repository.release_frozen_request(request_scope, owner_token)
                 return {**response, "message": "部分群組未排入，請檢查失敗原因後以相同識別碼續建"}, 409
             try:
                 completed = job_repository.complete_idempotent_request(
-                    request_scope, request_fp, response
+                    request_scope, request_fp, response, reservation_token=owner_token
                 )
                 return json.loads(str(completed["response_json"] or "{}")), 201
             except ValueError as exc:
@@ -864,6 +870,7 @@ def photo_detail(photo_id: str):
     ).as_dict()
     return render_template(
         "photo_detail.html",
+        photo_exif_json=exif_for_display(photo["exif_json"]),
         source_available=source_available,
         retained_preview=retained_preview,
         photo=photo,
@@ -898,7 +905,9 @@ def update_photo(photo_id: str):
         ) or len(raw_types) != len(set(raw_types)):
             abort(400, description="IMG-004 照片類型不合法")
         types = raw_types
-    side_caption = str(payload["side_caption"]).strip() if "side_caption" in payload else None
+    if "side_caption" in payload and not isinstance(payload["side_caption"], str):
+        abort(400, description="side_caption 必須是文字")
+    side_caption = payload["side_caption"].strip() if "side_caption" in payload else None
     if side_caption is not None and len(side_caption) > 120:
         abort(400, description="IMG-004 電子紙短文案不可超過 120 字")
     raw_date = payload.get("captured_at")
@@ -955,7 +964,7 @@ def update_photo_orientation(photo_id: str):
     if "rotation_cw" not in payload:
         abort(400, description="IMG-004 缺少 rotation_cw")
     rotation = payload["rotation_cw"]
-    if isinstance(rotation, bool) or rotation not in {0, 90, 180, 270, None}:
+    if rotation is not None and (type(rotation) is not int or rotation not in {0, 90, 180, 270}):
         abort(400, description="IMG-004 旋轉角度不合法")
     try:
         _repository().set_manual_orientation(photo_id, rotation, str(g.user["id"]))

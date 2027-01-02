@@ -20,6 +20,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 from inktime.app.domain.photos.formats import load_rgb
+from inktime.app.domain.photos.thumbnails import ThumbnailCache
+from inktime.app.domain.analysis.execution_mode import execution_mode, permits_manual_ai
 
 from inktime.app.domain.analysis.plan import repair_output_token_cap
 from inktime.app.domain.analysis.json_repair import (
@@ -40,7 +42,8 @@ from inktime.app.domain.analysis.scoring import (
 )
 from inktime.app.services.analysis import FULL_ANALYSIS_TOKEN_CAP
 from inktime.app.services.benchmark_metrics import calculate_benchmark_metrics
-from inktime.app.providers.base import ProviderResponse, VisionAttemptState, IncompleteProviderResponse, assert_complete_response
+from inktime.app.repositories.providers import ProviderRepository
+from inktime.app.providers.base import Usage, ProviderResponse, VisionAttemptState, IncompleteProviderResponse, assert_complete_response
 from inktime.app.providers.config import effective_provider_kind, normalize_options
 from inktime.app.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
 
@@ -302,6 +305,8 @@ def _validate_manifest_expected(expected: Any) -> dict[str, Any]:
     for field, maximum in (("memory_score", 100), ("visual_score", 100), ("special_level", 4)):
         if type(expected.get(field)) not in (int, float) or not 0 <= expected[field] <= maximum:
             raise BenchmarkError(f"golden manifest expected.{field} 不合法")
+    if not float(expected["special_level"]).is_integer():
+        raise BenchmarkError("golden manifest expected.special_level 必須是整數")
     if not isinstance(expected.get("should_keep"), bool):
         raise BenchmarkError("golden manifest expected.should_keep 必須是 Boolean")
     types = expected.get("types")
@@ -447,14 +452,16 @@ def _load_golden_records(dataset: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _resize_fixture_images(images: Iterable[Path], directory: Path, max_side: int) -> list[Path]:
+def _resize_fixture_images(
+    images: Iterable[Path], directory: Path, max_side: int, *, source_hashes: dict[Path, str] | None = None
+) -> list[Path]:
     """Materialize one bounded axis at its real maximum side; never upscale."""
 
     directory.mkdir(parents=True, exist_ok=True)
     resized: list[Path] = []
     for index, source in enumerate(images):
         target = directory / f"fixture-{index:04d}.jpg"
-        with load_rgb(source, max_side) as image:
+        with load_rgb(source, max_side, expected_content_sha256=source_hashes[source] if source_hashes else None) as image:
             image.save(target, format="JPEG", quality=88, optimize=False)
         resized.append(target)
     return resized
@@ -559,7 +566,20 @@ class ModelBenchmarkService:
         self.budgets = budgets
         self.provider_id = provider_id
 
-    def _paid_call(self, provider, method, **kwargs):
+    def _live_allowed(self, source_sha: str) -> bool:
+        if self.budgets is None:
+            return True  # Synthetic provider tests have no installation ledger.
+        policy = self.budgets.settings.get_many(["analysis.execution_mode"], fresh=True)
+        if not permits_manual_ai(execution_mode(policy)):
+            raise BenchmarkError("目前模式已停用模型請求，未執行付費測試")
+        if not source_sha:
+            return True
+        with self.budgets.database.session() as connection:
+            return connection.execute(
+                "SELECT 1 FROM photos WHERE sha256=? AND never_upload=1 LIMIT 1", (source_sha,)
+            ).fetchone() is None
+
+    def _paid_call(self, provider, method, *, source_sha: str | None = None, **kwargs):
         if self.budgets is not None:
             if self.provider_factory is OpenAICompatibleProvider:
                 with self.budgets.database.session() as connection:
@@ -568,6 +588,10 @@ class ModelBenchmarkService:
                 if (account is None or effective_provider_kind(str(account["kind"]), str(account["base_url"])) != provider.kind
                         or str(account["base_url"]).rstrip("/") != str(provider.base_url).rstrip("/")):
                     raise BenchmarkError("live benchmark 必須指定相符且已啟用的 Provider 帳戶 UUID")
+            if not source_sha and kwargs.get("image_path") is not None:
+                source_sha = ThumbnailCache._content_sha256(Path(kwargs["image_path"]))
+            if not self._live_allowed(source_sha or ""):
+                raise BenchmarkError("照片已禁止上傳，已停止測試")
             return self.budgets.call(provider, method, **kwargs)
         if self.provider_factory is OpenAICompatibleProvider:
             raise BenchmarkError("live benchmark requires the installation budget ledger")
@@ -652,7 +676,8 @@ class ModelBenchmarkService:
             and usage.cache_write_tokens <= 0
             and usage.reasoning_tokens <= 0
         )
-        estimated = None if usage_missing else provider.estimate_cost(model, usage)
+        billed_model = getattr(response, "served_model", None) or model
+        estimated = None if usage_missing else provider.estimate_cost(billed_model, usage)
         if estimated is not None:
             cost = max(0.0, float(estimated))
             metrics["estimated_cost"] = float(metrics["estimated_cost"] or 0) + cost
@@ -779,6 +804,18 @@ class ModelBenchmarkService:
         with tempfile.TemporaryDirectory(prefix="inktime-benchmark-live-") as directory:
             records = _load_golden_records(dataset)
             selected, excluded = _select_benchmark_records(records, sample_count=sample_count, seed=seed)
+            # Bind consent to the original bytes before creating JPEG derivatives.
+            source_hashes: dict[Path, str] = {}
+            allowed = []
+            for record in selected:
+                source = Path(str(record["path"]))
+                if source not in source_hashes:
+                    source_hashes[source] = ThumbnailCache._content_sha256(source)
+                if self._live_allowed(source_hashes[source]):
+                    allowed.append(record)
+                else:
+                    excluded["never_upload"] += 1
+            selected = allowed
             images = [Path(str(record["path"])) for record in selected]
             report["selected_count"] = len(images)
             report["excluded_counts"] = excluded
@@ -791,10 +828,17 @@ class ModelBenchmarkService:
             class _BudgetStop(Exception):
                 pass
 
+            def exceeds_remaining(provider, model, cap):
+                if self.provider_factory is not OpenAICompatibleProvider or self.budgets is None:
+                    return False
+                estimate = provider.estimate_cost(model, Usage(input_tokens=8000, output_tokens=cap))
+                return estimate is not None and math.isfinite(estimate) and estimate > max_cost - spent
+
             for axis in axes:
                 metrics = _new_metrics()
                 axis_images = _resize_fixture_images(
-                    images, Path(directory) / f"live-{len(report['axes']):03d}", axis.image_max_side
+                    images, Path(directory) / f"live-{len(report['axes']):03d}", axis.image_max_side,
+                    source_hashes=source_hashes,
                 )
                 metrics["total_photos"] = len(axis_images)
                 metrics["selected_photos"] = len(axis_images)
@@ -808,6 +852,9 @@ class ModelBenchmarkService:
                 quality_items: list[dict[str, Any]] = []
                 provider = self._provider(axis, api_key=api_key, base_url=base_url)
                 try:
+                    if self.provider_factory is OpenAICompatibleProvider and self.budgets is not None and self.provider_id:
+                        with self.budgets.database.session() as connection:
+                            provider.pricing = ProviderRepository.read_pricing(connection, self.provider_id)
                     if requests_used >= max_requests or report["stopped_by_budget"]:
                         report["stopped_by_budget"] = True
                         raise _BudgetStop
@@ -829,7 +876,11 @@ class ModelBenchmarkService:
                     if not valid:
                         raise BenchmarkError(f"Provider /models capability check 失敗：{message or 'unknown'}")
                     for record, image in zip(selected, axis_images, strict=True):
+                        source_sha = source_hashes[Path(str(record["path"]))]
                         if requests_used >= max_requests or spent >= max_cost or report["stopped_by_budget"]:
+                            report["stopped_by_budget"] = True
+                            break
+                        if exceeds_remaining(provider, axis.model, axis.live_cap):
                             report["stopped_by_budget"] = True
                             break
                         started = time.perf_counter()
@@ -839,7 +890,7 @@ class ModelBenchmarkService:
                         try:
                             metrics["attempted_photos"] += 1
                             metrics["vision_requests"] += 1
-                            response = self._paid_call(provider, "analyze",
+                            response = self._paid_call(provider, "analyze", source_sha=source_sha,
                                 image_path=image,
                                 model=axis.model,
                                 detail="high",
@@ -878,9 +929,12 @@ class ModelBenchmarkService:
                                         semantic_snapshot = semantic_repair_snapshot(repair_source)
                                     except AnalysisValidationError:
                                         continue
+                                    if exceeds_remaining(provider, axis.model, repair_output_token_cap(getattr(self.budgets, "settings", None))):
+                                        report["stopped_by_budget"] = True
+                                        break
                                     repairs += 1
                                     metrics["repair_requests"] += 1
-                                    repair_response = self._paid_call(provider, "repair_json",
+                                    repair_response = self._paid_call(provider, "repair_json", source_sha=source_sha,
                                         invalid_content=json.dumps(repair_source, ensure_ascii=False),
                                         validation_error="benchmark schema validation",
                                         immutable_semantic_values=semantic_snapshot,
@@ -920,6 +974,8 @@ class ModelBenchmarkService:
                                         pass
                         except IncompleteProviderResponse:
                             pass  # Already accounted; terminal metadata must never trigger repair.
+                        except BenchmarkError:
+                            raise
                         except (ProviderHTTPError, OSError, ValueError):
                             # An attempted call without a response has no
                             # trustworthy usage/cost denominator entry.

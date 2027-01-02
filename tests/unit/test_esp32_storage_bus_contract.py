@@ -54,7 +54,8 @@ def test_internal_storage_capacity_and_interrupted_replacement_guards():
         assert block.index("restoreStorageBackup(finalPath, backupPath)") < block.index(
             "FFat.remove(backupPath)"
         )
-        assert block.index("file.flush()") < block.index(
+        assert block.index("file.flush()") < block.index("stagedBytesMatch(verified")
+        assert block.index("stagedBytesMatch(verified") < block.index(
             "FFat.rename(temporaryPath, finalPath)"
         )
     promote = support[support.index("bool PhotoPainterSupport::promoteStagedNextSchedule()") :]
@@ -171,6 +172,8 @@ def test_epd_uses_official_spi3_write_path_and_observed_busy_cycles():
     assert 'lastError_ = "EPD-BUSY-NOT-ASSERTED"' in spectra
     assert "waitForBusyAssertion() && waitUntilReady()" in spectra
     assert spectra.count("waitForBusyCycle()") >= 2
+    off = spectra[spectra.index("bool Spectra6_73::powerOff(uint32_t timeoutMs)"):spectra.index("bool Spectra6_73::displayFrame")]
+    assert off.index("sendCommand(0x02)") < off.index("gpio_get_level") < off.index("waitUntilReady(timeoutMs)")
     assert "controller can complete POWER_ON before BUSY is sampled" in spectra
     refresh = spectra[spectra.index("bool Spectra6_73::displayFrame") :]
     assert refresh.index("sendCommand(0x04)") < refresh.index("waitUntilReady()")
@@ -234,6 +237,10 @@ def test_status_api_validates_and_persists_phase_four_telemetry():
 def test_queue_ack_journal_is_compact_bounded_crc_checked_and_failure_visible():
     firmware = FIRMWARE.read_text(encoding="utf-8")
     for marker in (
+        "DEVICE-QUEUE-ACK-CONFLICT",
+        "left.displaySkipped == right.displaySkipped",
+        "left.errorCode == right.errorCode",
+        "left.eventEpoch == right.eventEpoch",
         "AckJournalBlob",
         "AckJournalSnapshotMeta",
         "AckJournalActivePointer",

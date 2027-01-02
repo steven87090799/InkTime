@@ -177,7 +177,7 @@ def test_openssl_attests_only_signed_debian_security_build(arch, name, code, ver
     *((name, "glibc", "2.44", "6", "CVE-2026-146838")
       for name in ("libc6", "libc-bin", "libc-gconv-modules-extra")),
     *(("libsqlite3-0", "sqlite3", "3.55.0", "0inktime1", "CVE-2026-" + code)
-      for code in ("119373", "119374", "119379", "119586", "154739", "154740")),
+      for code in ("119373", "119374", "119379", "119586", "154739", "154740", "159452")),
 ])
 def test_native_fix_requires_exact_source_and_binary(arch, name, source, version, release, code):
     report = _report()

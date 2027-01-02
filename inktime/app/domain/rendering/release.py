@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - production containers are Linux/POSIX.
 
 from PIL import Image
 
+from .manifest_io import encode_release_manifest, read_panel_preview, read_release_manifest
 from .palette import DisplayProfile, encode_image, get_display_profile, quantization_parameters
 from .text_mask import render_plan_text_mask
 
@@ -186,6 +187,8 @@ class AtomicReleasePublisher:
     ) -> dict:
         if not images:
             raise ValueError("RENDER-001 至少需要一張圖片")
+        if (width, height) != (480, 800):
+            raise ValueError("RENDER-002 正式輸出必須為 480×800")
         if orientation not in {"portrait", "landscape"}:
             raise ValueError("RENDER-005 不支援的相框方向")
         profile = profile_override or get_display_profile(profile_key)
@@ -226,8 +229,7 @@ class AtomicReleasePublisher:
                 try:
                     payload = encoded.payload
                     output_palette = encoded.palette
-                    expected = width * height // (4 if profile.pixel_format == "2bpp" else 2)
-                    if len(payload) != expected:
+                    if len(payload) != profile.bytes_per_image or encoded.preview.size != (width, height):
                         raise ValueError("RENDER-002 索引影像檔案大小驗證失敗")
                     filename = f"photo_{index}.bin"
                     preview = f"preview_{index}.png"
@@ -240,6 +242,7 @@ class AtomicReleasePublisher:
                             "sha256": sha256(payload).hexdigest(),
                             "source_photo_id": photo_id,
                             "preview": preview,
+                            "preview_sha256": sha256((temporary / preview).read_bytes()).hexdigest(),
                         }
                     )
                 finally:
@@ -294,7 +297,7 @@ class AtomicReleasePublisher:
                 # Additive metadata: device payload readers continue to use files.
                 if "photo_orientations" in metadata:
                     manifest["photo_orientations"] = metadata["photo_orientations"]
-            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            manifest_bytes = encode_release_manifest(manifest)
             (temporary / "manifest.json").write_bytes(manifest_bytes)
             for path in temporary.iterdir():
                 with path.open("rb") as stream:
@@ -327,7 +330,7 @@ class AtomicReleasePublisher:
             try:
                 if manifest_path.parent.is_symlink() or manifest_path.is_symlink():
                     continue
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest = read_release_manifest(manifest_path)
                 if (
                     not isinstance(manifest, dict)
                     or str(manifest.get("release_id") or "") != manifest_path.parent.name
@@ -801,15 +804,12 @@ class AtomicReleasePublisher:
             metadata["stock_direct_expires_at"] = (
                 datetime.now(timezone.utc) + timedelta(seconds=STOCK_DIRECT_TEST_TTL_SECONDS)
             ).isoformat()
-        expected = 480 * 800 // (4 if profile.pixel_format == "2bpp" else 2)
+        expected = profile.bytes_per_image
         with payload_path.open("rb") as stream:
             payload = stream.read(expected + 1)
         if len(payload) != expected:
             raise ValueError("RENDER-002 索引影像檔案大小驗證失敗")
-        with Image.open(preview_path) as opened:
-            opened.verify()
-            if opened.size != (480, 800):
-                raise ValueError("RENDER-002 Preview 尺寸不合法")
+        preview_bytes = read_panel_preview(preview_path)
         for attempt in range(8):
             release_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + (f"-{attempt}" if attempt else "")
             temporary = self.root / f".{release_id}.tmp"
@@ -826,8 +826,8 @@ class AtomicReleasePublisher:
         try:
             payload_target = temporary / "photo_1.bin"
             preview_target = temporary / "preview_1.png"
-            shutil.copyfile(payload_path, payload_target)
-            shutil.copyfile(preview_path, preview_target)
+            payload_target.write_bytes(payload)
+            preview_target.write_bytes(preview_bytes)
             manifest: dict[str, Any] = {
                 "schema_version": 1 if profile.pixel_format == "2bpp" else 2,
                 "release_id": release_id,
@@ -858,13 +858,12 @@ class AtomicReleasePublisher:
                         "sha256": sha256(payload).hexdigest(),
                         "source_photo_id": source_photo_id,
                         "preview": "preview_1.png",
+                        "preview_sha256": sha256(preview_bytes).hexdigest(),
                     }
                 ],
                 "render_options": dict(metadata, linear_light=bool(linear_light)),
             }
-            (temporary / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            (temporary / "manifest.json").write_bytes(encode_release_manifest(manifest))
             for path in temporary.iterdir():
                 with path.open("rb") as stream:
                     os.fsync(stream.fileno())
@@ -897,20 +896,31 @@ class AtomicReleasePublisher:
         ):
             raise ValueError("RENDER-010 Release Manifest 不存在")
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = read_release_manifest(manifest_path)
         except json.JSONDecodeError as exc:
             raise ValueError("RENDER-010 Release Manifest 無法解析") from exc
         if not isinstance(manifest, dict):
             raise ValueError("RENDER-010 Release Manifest 格式不合法")
         if str(manifest.get("release_id")) != release_id:
             raise ValueError("RENDER-010 Release ID 與 Manifest 不一致")
-        get_display_profile(str(manifest.get("render_profile", "")))
+        profile = get_display_profile(str(manifest.get("render_profile", "")))
+        if (manifest.get("orientation", "portrait") not in ("portrait", "landscape")
+                or manifest.get("width") != 480 or manifest.get("height") != 800
+                or manifest.get("pixel_format") != profile.pixel_format
+                or manifest.get("display_type") != profile.display_type
+                or manifest.get("schema_version") != (1 if profile.pixel_format == "2bpp" else 2)):
+            raise ValueError("RENDER-010 Release 與面板規格不符")
         files = manifest.get("files")
         if not isinstance(files, list) or not files:
             raise ValueError("RENDER-010 Release 沒有 Payload")
+        seen_names = set()
         for entry in files:
             if not isinstance(entry, dict):
                 raise ValueError("RENDER-010 Release 檔案描述不合法")
+            name = entry.get("name")
+            if not isinstance(name, str) or name.casefold() in seen_names or entry.get("size") != profile.bytes_per_image:
+                raise ValueError("RENDER-010 Release 檔名重複或 Payload 大小不符")
+            seen_names.add(name.casefold())
             name = str(entry.get("name", ""))
             path = release_dir / name
             size = entry.get("size")

@@ -1715,3 +1715,64 @@ def test_missing_backfill_scheduler_is_throttled_without_stopping_other_ticks(ap
     clock[0] += 240
     runner.tick()
     assert ensure.call_count == 2
+
+
+def test_config_change_preserves_due_cursor_and_bad_json_is_isolated(app):
+    _due_task(app, "incremental_scan")
+    _due_task(app, "ai_schedule")
+    repo = app.extensions["inktime_schedule_repository"]
+    before = repo.get("incremental_scan")
+    saved = repo.update("incremental_scan", {"timeout_seconds": 450}, "Asia/Taipei")
+    assert saved["next_run"] == before["next_run"]
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE scheduled_tasks SET config_json='[]' WHERE key='ai_schedule'")
+    due = {task["key"] for task in repo.due(datetime.now(timezone.utc))}
+    assert "incremental_scan" in due
+    assert "ai_schedule" not in due
+
+
+def test_seasonal_preparation_error_and_bad_weekdays_do_not_block_scan(app, tmp_path, monkeypatch):
+    root = tmp_path / "photos"
+    root.mkdir()
+    _due_task(app, "incremental_scan", root_path=str(root), delay_high_load=False)
+    _due_task(app, "ai_schedule")
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE scheduled_tasks SET weekdays_json='[99]' WHERE key='ai_schedule'")
+    seasonal = app.extensions["inktime_seasonal_analysis_service"]
+    monkeypatch.setattr(seasonal, "enabled", lambda: True)
+
+    def broken_target(_now):
+        raise ValueError("invalid seasonal configuration")
+
+    monkeypatch.setattr(seasonal, "preparation_target", broken_target)
+    runner = SchedulerRunner(app)
+    runner.last_seasonal_scan_at = -301
+    runner.tick()
+    jobs = app.extensions["inktime_job_repository"].list()
+    scheduled = {json.loads(job["settings_json"]).get("scheduled_task") for job in jobs}
+    assert "incremental_scan" in scheduled
+    assert "ai_schedule" not in scheduled
+
+
+def test_bad_timezone_preserves_data_recovery_without_starting_local_time_jobs(app, monkeypatch):
+    settings = app.extensions["inktime_settings_repository"]
+    original_get = settings.get
+
+    def get(key, default=None, **options):
+        if key == "general.timezone":
+            return "Invalid/Time_Zone"
+        return original_get(key, default, **options)
+
+    monkeypatch.setattr(settings, "get", get)
+    releases = app.extensions["inktime_release_coordinator"]
+    photos = app.extensions["inktime_photo_repository"]
+    recover_release = Mock()
+    recover_scan = Mock()
+    due = Mock()
+    monkeypatch.setattr(releases, "reconcile", recover_release)
+    monkeypatch.setattr(photos, "recover_interrupted_scans", recover_scan)
+    monkeypatch.setattr(app.extensions["inktime_schedule_repository"], "due", due)
+    SchedulerRunner(app).tick()
+    recover_release.assert_called_once()
+    recover_scan.assert_called_once()
+    due.assert_not_called()

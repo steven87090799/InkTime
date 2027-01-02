@@ -220,7 +220,15 @@ def test_local_analysis_does_not_satisfy_model_coverage(app, monkeypatch):
 
 
 def test_render_waits_and_uses_requested_offline_display_date(app, monkeypatch):
+    from inktime.app.services import seasonal_analysis
+
+    class PreparationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2026-12-31T18:00:00+08:00").astimezone(tz)
+
     service = _setup(app, monkeypatch)
+    monkeypatch.setattr(seasonal_analysis, "datetime", PreparationClock)
     seen = []
     monkeypatch.setattr(service, "ensure", lambda target: seen.append(target) or {"waiting": True})
     assert service.before_render({"offline_prepare": {"target_date": "2027-01-01"}})
@@ -431,12 +439,13 @@ def test_daily_and_status_queries_are_paged_and_deduplicate_across_page_edges(ap
     monkeypatch.setattr(repository, "_candidate_page", bounded_page)
     monkeypatch.setattr(repository, "candidates", lambda *a, **k: pytest.fail("daily paths cannot materialize the window"))
     jobs = [service.ensure()["job_id"] for _ in range(3)]
-    assert [service.jobs.get(job)["total_items"] for job in jobs] == [2, 2, 1]
-    assert len({row["content_sha256"] for row in _tasks(service)}) == 5
+    assert [service.jobs.get(job)["total_items"] for job in jobs] == [2, 2, 2]
+    assert len({row["content_sha256"] for row in _tasks(service)}) == 6
     status = repository.status(date(2026, 10, 22), 5)
-    assert status["candidate_count"] == 5
+    assert status["candidate_count"] == 6
     assert observed and max(observed) <= 2
-    assert not {"Screenshot-test", "do-not-show"} & {row["photo_id"] for row in _tasks(service)}
+    photo_ids = {row["photo_id"] for row in _tasks(service)}
+    assert "Screenshot-test" in photo_ids and "do-not-show" not in photo_ids
 
 
 def test_next_day_waits_for_real_display_not_preparation(app):

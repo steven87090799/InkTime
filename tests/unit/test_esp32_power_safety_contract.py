@@ -351,26 +351,10 @@ def test_max_awake_guard_is_independent_bounded_and_usb_exempt():
     )
     assert "if (!photoPainter.usbConnected()) return false;" not in usb_service
     assert "if (!explicitRecoveryRequested) return false;" in usb_service
-    assert "servicePowerSource == inktime::PowerSourceState::Battery" in usb_service
-    assert "servicePowerSource == inktime::PowerSourceState::Usb" in usb_service
-    assert "servicePowerSource == inktime::PowerSourceState::Unknown" in usb_service
-    assert "millis() - serviceStartedMs > AP_TIMEOUT_MS" in usb_service
-    assert usb_service.index("PowerSourceState::Usb) {") < usb_service.index(
-        "disarmMaxAwakeSupervisor();"
-    )
-    service_loop = _between(usb_service, "for (;;)", "server.stop();")
-    usb_to_non_usb = _between(
-        service_loop,
-        "} else if (servicePowerSource == inktime::PowerSourceState::Usb",
-        "servicePowerSource = nextPowerSource;",
-    )
-    loop_rearm = usb_to_non_usb.index("\n        armMaxAwakeSupervisor();")
-    assert usb_to_non_usb.index(
-        "nextPowerSource != inktime::PowerSourceState::Usb"
-    ) < loop_rearm
-    server_stop = usb_service.index("server.stop();")
-    final_rearm = usb_service.rindex("\n  armMaxAwakeSupervisor();")
-    assert server_stop < final_rearm < usb_service.index("return true;", server_stop)
+    assert "photoPainter.powerSourceState() == inktime::PowerSourceState::Battery" in usb_service
+    assert "startConfigPortal();" in usb_service
+    assert "server.begin();" not in usb_service
+    assert firmware.count("server.client().localIP() != WiFi.softAPIP()") >= 2
     portal = _between(
         firmware,
         "void startConfigPortal()",
@@ -640,7 +624,8 @@ def test_unused_audio_keeps_pa_low_without_disabling_shared_audio_rail():
     )
     assert begin.index("digitalWrite(board_.audio.paEnable, LOW)") < begin.index("Wire.begin(")
     assert "impl_->power.powerDownUnusedAudio()" not in begin
-    assert "const bool audioReady = true;" in begin
+    assert "const bool audioReady = pmicReady;" in begin
+    assert "PMIC-ALDO3-OFF" in support
     assert "if (audioReady)" in begin
     sleep = _between(
         support,

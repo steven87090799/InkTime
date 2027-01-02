@@ -1,0 +1,2 @@
+# Historical false positive: lease_seconds=IDEMPOTENCY_RESERVATION_LEASE_SECONDS (integer 60).
+6716b13f0419eda1fab63b0ab180bc5b7e834fcc:inktime/app/api/photos.py:generic-api-key:633

@@ -565,6 +565,7 @@ bool offlineDeliveryModeMismatchDetected = false;
 bool offlineScheduleTransientFailure = false;
 #if !INKTIME_PHOTOPAINTER_ENABLED
 static bool displayPairingCode(const Config &cfg, const String &pairingCode);
+static bool displayPortalCredentials(const Config &cfg, const String &ssid, const String &password);
 #endif
 #if INKTIME_PHOTOPAINTER_ENABLED
 bool offlineScheduleTxnBlocked = false;
@@ -643,7 +644,7 @@ static String randomApPassword() {
   return candidate;
 }
 
-static void clearConfigNVS() {
+static bool clearConfigNVS() {
 #if DEBUG_LOG
   DBG_PRINTLN("[NVS] clearConfigNVS()");
 #endif
@@ -684,6 +685,7 @@ static void clearConfigNVS() {
     lastDeviceErrorCode = "PAIRING-NVS-006";
     lastDeviceErrorMessage = storeError.length() > 0U ? storeError : "NVS clear/readback 失敗";
   }
+  return storeCleared && legacyCleared;
 }
 
 static bool isFactoryResetRequestedAtBoot() {
@@ -1461,6 +1463,13 @@ static bool samePendingQueueAck(
     && left.event == right.event;
 }
 
+static bool samePendingAckResult(const PendingQueueAck &left, const PendingQueueAck &right) {
+  return left.displaySkipped == right.displaySkipped
+    && left.errorCode == right.errorCode
+    && left.delayedTerminal == right.delayedTerminal
+    && (!left.delayedTerminal || (left.releaseId == right.releaseId && left.eventEpoch == right.eventEpoch));
+}
+
 static bool terminalAckEvidence(const PendingQueueAck &pending) {
   return (pending.event == inktime::QueueEvent::DisplayCompleted
       || pending.event == inktime::QueueEvent::DisplayFailed);
@@ -1967,6 +1976,11 @@ static bool persistPendingQueueAck(const PendingQueueAck &pending) {
     const PendingQueueAck &existing = current[index];
     if (existing.valid && samePendingQueueAck(existing, pending)) {
       journal.end();
+      if (!samePendingAckResult(existing, pending)) {
+        lastDeviceErrorCode = "DEVICE-QUEUE-ACK-CONFLICT";
+        lastDeviceErrorMessage = "ACK 結果不一致，保留原始紀錄";
+        return false;
+      }
       return true;
     }
   }
@@ -1989,9 +2003,17 @@ static bool persistPendingQueueAck(const PendingQueueAck &pending) {
       // Terminal display evidence is the last class allowed to leave the
       // bounded journal.  If every entry is terminal, retain a visible
       // diagnostic while making the bounded forward-progress decision.
+      // Preserve successful displays for server history. Keep the newest
+      // failure too when possible, even during a prolonged outage.
       evictionIndex = 0U;
+      for (uint8_t index = 0; index < count; ++index) {
+        if (current[index].event == inktime::QueueEvent::DisplayFailed) {
+          evictionIndex = index;
+          break;
+        }
+      }
       lastDeviceErrorCode = "DEVICE-QUEUE-ACK-JOURNAL-OVERFLOW";
-      lastDeviceErrorMessage = "ACK journal 已滿，最舊 terminal display evidence 已淘汰";
+      lastDeviceErrorMessage = "ACK 日誌已滿，已優先保留成功顯示紀錄";
     } else {
       lastDeviceWarningCode = "DEVICE-QUEUE-ACK-JOURNAL-COMPACTED";
       lastDeviceWarningMessage = "ACK journal 已滿，已優先淘汰可重建的 non-terminal ACK";
@@ -2034,6 +2056,10 @@ static bool removePendingQueueAck(const PendingQueueAck &pending) {
   for (uint8_t index = 0; index < count; ++index) {
     const PendingQueueAck &existing = current[index];
     if (existing.valid && samePendingQueueAck(existing, pending)) {
+      if (!samePendingAckResult(existing, pending)) {
+        journal.end();
+        return false;
+      }
       found = index;
       break;
     }
@@ -2616,6 +2642,11 @@ String buildConfigPage() {
 //  WebServer 处理
 // =======================
 void handleRoot() {
+  if (server.client().localIP() != WiFi.softAPIP() || !portalSaveAllowed) {
+    server.send(403, "text/plain", "PAIRING-001");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
 #if DEBUG_LOG
   DBG_PRINTLN("[HTTP] GET /");
 #endif
@@ -2623,6 +2654,11 @@ void handleRoot() {
 }
 
 void handleSave() {
+  if (server.client().localIP() != WiFi.softAPIP() || !portalSaveAllowed) {
+    server.send(403, "text/plain", "PAIRING-001");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
 #if DEBUG_LOG
   DBG_PRINTLN("[HTTP] POST /save");
 #endif
@@ -2922,6 +2958,7 @@ void startConfigPortal() {
   portalApPassword = apPassword;
 
   bool apOk = WiFi.softAP(apSsid.c_str(), apPassword.c_str());
+  portalSaveAllowed = apOk;
   (void)apOk;
 
 #if DEBUG_LOG
@@ -2942,6 +2979,10 @@ void startConfigPortal() {
     } else {
       INK_LOG_ERROR("pairing_display_failed", photoPainter.lastError());
     }
+  }
+#else
+  if (apOk && !displayPortalCredentials(g_cfg, apSsid, apPassword)) {
+    INK_LOG_ERROR("pairing_display_failed", "EPD unavailable");
   }
 #endif
 
@@ -3112,54 +3153,12 @@ void startConfigPortal() {
 }
 
 #if INKTIME_PHOTOPAINTER_ENABLED
-// Explicit recovery stays long-lived only while USB is positively confirmed.
-// Unknown sources remain bounded; battery operation remains one-shot.
+// Physical recovery uses the same bounded AP as initial setup, even on USB.
 bool runUsbServiceMode(bool explicitRecoveryRequested) {
-  photoPainter.refreshPowerState();
-  // USB power alone is not authorization to alter Wi-Fi or a device token.
   if (!explicitRecoveryRequested) return false;
-
-  inktime::PowerSourceState servicePowerSource = photoPainter.powerSourceState();
-  if (servicePowerSource == inktime::PowerSourceState::Battery) return false;
-  if (servicePowerSource == inktime::PowerSourceState::Usb) {
-    disarmMaxAwakeSupervisor();
-  }
-  portalSetupSecret = randomPortalSecret();
-  portalNonce = randomPortalSecret();
-  portalSaveAttempts = 0;
-  portalSaveAllowed = true;
-
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.begin();
-#if DEBUG_LOG
-  DBG_PRINTLN("[USB] explicit configuration service started");
-#endif
-
-  const uint32_t serviceStartedMs = millis();
-  uint32_t lastPowerCheckMs = millis();
-  for (;;) {
-    server.handleClient();
-    if (millis() - lastPowerCheckMs >= 5000) {
-      photoPainter.refreshPowerState();
-      lastPowerCheckMs = millis();
-      const inktime::PowerSourceState nextPowerSource = photoPainter.powerSourceState();
-      if (servicePowerSource != inktime::PowerSourceState::Usb
-          && nextPowerSource == inktime::PowerSourceState::Usb) {
-        disarmMaxAwakeSupervisor();
-      } else if (servicePowerSource == inktime::PowerSourceState::Usb
-                 && nextPowerSource != inktime::PowerSourceState::Usb) {
-        armMaxAwakeSupervisor();
-      }
-      servicePowerSource = nextPowerSource;
-    }
-    if (servicePowerSource == inktime::PowerSourceState::Battery) break;
-    if (servicePowerSource == inktime::PowerSourceState::Unknown
-        && millis() - serviceStartedMs > AP_TIMEOUT_MS) break;
-    delay(10);
-  }
-  server.stop();
-  armMaxAwakeSupervisor();
+  photoPainter.refreshPowerState();
+  if (photoPainter.powerSourceState() == inktime::PowerSourceState::Battery) return false;
+  startConfigPortal();
   return true;
 }
 #endif
@@ -4560,7 +4559,11 @@ bool downloadLatestPhotoBin(Config &cfg) {
   String renderProfile = manifest["render_profile"] | "safe_4c";
   bool compatibleRenderProfile = renderProfile == "safe_4c"
     || renderProfile == String(INKTIME_PANEL_PROFILE);
-  if (width != FB_WIDTH || height != FB_HEIGHT || files.size() == 0
+  const bool formatMatchesProfile = (renderProfile == "safe_4c")
+    ? pixelFormat == "2bpp" : pixelFormat == "indexed4";
+  const bool schemaMatchesFormat = (schemaVersion == 1 && pixelFormat == "2bpp")
+    || (schemaVersion == 2 && pixelFormat == "indexed4");
+  if (!schemaMatchesFormat || !formatMatchesProfile || width != FB_WIDTH || height != FB_HEIGHT || files.size() == 0
       || strlen(downloadBaseRaw) == 0 || !compatibleRenderProfile) {
     lastDeviceErrorCode = "DEVICE-DISPLAY-MISMATCH";
     lastDeviceErrorMessage = "發布尺寸、Profile、檔案或下載路徑不相容";
@@ -4594,7 +4597,9 @@ bool downloadLatestPhotoBin(Config &cfg) {
       : (hasPrevious ? (previousIndex + 1U) % files.size() : 0);
   }
 #endif
-  for (size_t attempt = 0; attempt < files.size(); ++attempt) {
+  const uint32_t legacyStartedMs = millis();
+  for (size_t attempt = 0; attempt < files.size() && attempt < 4U; ++attempt) {
+    if (millis() - legacyStartedMs >= 60000UL) break;
     const size_t fileIndex = (startIndex + attempt) % files.size();
     JsonObject file = files[fileIndex];
     String fileName = file["name"] | "";
@@ -5220,6 +5225,26 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
     return false;
   }
   const uint32_t remoteConfigVersion = rawConfigVersion.as<uint32_t>();
+  // Compare only the same device configuration and target day. A new
+  // configuration may legitimately restart the schedule counter.
+  {
+    String previousJson;
+    const bool loaded = targetNext ? photoPainter.readStagedNextSchedule(previousJson)
+                                   : photoPainter.readActiveSchedule(previousJson);
+    JsonDocument previous;
+    JsonDocument fields;
+    fields["config_version"] = true;
+    fields["target_start_epoch"] = true;
+    fields["offline_schedule_version"] = true;
+    if (loaded && !deserializeJson(previous, previousJson, DeserializationOption::Filter(fields))
+        && previous["config_version"].as<uint32_t>() == remoteConfigVersion
+        && previous["target_start_epoch"].as<int64_t>() == targetStartEpoch
+        && previous["offline_schedule_version"].as<int32_t>() > rawScheduleVersion.as<int32_t>()) {
+      lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-STALE";
+      lastDeviceErrorMessage = "保留同日較新的離線排程";
+      return false;
+    }
+  }
   const int32_t remoteRotation = rawRotation.as<int32_t>();
   inktime::OfflineScheduleContract contract = {
     1,
@@ -5430,12 +5455,13 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
       offlineScheduleTransientFailure = slotTransientFailure && remoteConfigVersion == cfg.config_version;
       return false;
     }
-    if (!sendQueueEvent(cfg, inktime::QueueEvent::DownloadCompleted)) return false;
-    currentPayloadShaVerified = true;
-    if (!sendQueueEvent(cfg, inktime::QueueEvent::HashVerified)) return false;
   }
   String scheduleJson;
-  serializeJson(schedule, scheduleJson);
+  const size_t expectedLength = measureJson(schedule);
+  if (serializeJson(schedule, scheduleJson) != expectedLength || scheduleJson.length() != expectedLength) {
+    lastDeviceErrorCode = "DEVICE-OFFLINE-SCHEDULE-JSON";
+    return false;
+  }
   if (targetNext) {
     const bool stored = photoPainter.writeStagedNextSchedule(
       scheduleJson.c_str(), scheduleJson.length());
@@ -5446,17 +5472,29 @@ static bool downloadOfflineScheduleAndFrames(Config &cfg, bool targetNext = fals
     }
     // The future snapshot remains a staged artifact.  Its rotation, schedule,
     // lead and config version are not applied until the target local midnight.
-    currentFromQueue = false;
-    currentPayloadIntegrityTrusted = true;
-    return true;
+  } else {
+    String persistError;
+    if (!commitActiveScheduleAndConfig(
+          cfg, scheduleCandidate, scheduleId, scheduleJson, persistError)) {
+      if (persistError.length() > 0U) setConfigPersistenceError(persistError);
+      return false;
+    }
+    clearOfflineRetryState();
   }
-  String persistError;
-  if (!commitActiveScheduleAndConfig(
-        cfg, scheduleCandidate, scheduleId, scheduleJson, persistError)) {
-    if (persistError.length() > 0U) setConfigPersistenceError(persistError);
-    return false;
+  // Completion describes a durable schedule, not a downloaded temporary slot.
+  for (size_t index = 0; index < slots.size(); ++index) {
+    const JsonObjectConst slot = slots[index].as<JsonObjectConst>();
+    currentFromQueue = true;
+    currentQueueItemId = slot["queue_item_id"] | "";
+    currentQueueVersion = slot["queue_version"].as<int32_t>();
+    currentReleaseId = slot["release_id"] | "";
+    currentRenderProfile = slot["render_profile"] | "";
+    currentPayloadSha256 = slot["sha256"] | "";
+    currentPayloadShaVerified = false;
+    if (!sendQueueEvent(cfg, inktime::QueueEvent::DownloadCompleted)) return false;
+    currentPayloadShaVerified = true;
+    if (!sendQueueEvent(cfg, inktime::QueueEvent::HashVerified)) return false;
   }
-  clearOfflineRetryState();
   currentFromQueue = false;
   currentPayloadIntegrityTrusted = true;
   return true;
@@ -5601,6 +5639,11 @@ static QueueDownloadResult downloadQueuePhotoBin(Config &cfg) {
     return QueueDownloadResult::Failed;
   }
   const JsonArrayConst items = rawItems.as<JsonArrayConst>();
+  if (manifest["head_blocked"] | false) {
+    lastDeviceErrorCode = "DEVICE-QUEUE-BLOCKED";
+    lastDeviceErrorMessage = "佇列第一張暫時無法下載，保留目前畫面";
+    return QueueDownloadResult::Failed;
+  }
   if (items.size() == 0U) return QueueDownloadResult::EmptyOrUnsupported;
   if (items.size() > 14U) {
     lastDeviceErrorCode = "DEVICE-QUEUE-COUNT";
@@ -6498,7 +6541,16 @@ static bool deliverTestResult(Config &cfg) {
   prefs.end();
   if (!pending) return true;
   JsonDocument saved;
-  if (deserializeJson(saved, body) || saved.overflowed()) return false;
+  const DeserializationError decodeError = deserializeJson(saved, body);
+  if (decodeError == DeserializationError::NoMemory || saved.overflowed()) return false;
+  if (decodeError || !saved["test_display_result"]["assigned_at"].is<const char*>()
+      || !saved["test_display_result"]["release_id"].is<const char*>()) {
+    // Keep the original bytes intact. An invalid receipt cannot be posted
+    // or acknowledged, but must not indefinitely block formal updates.
+    lastDeviceWarningCode = "DEVICE-TEST-RECEIPT";
+    lastDeviceWarningMessage = "測試回報資料損壞，已略過回報";
+    return true;
+  }
   if (String(saved["origin"] | "") != cfg.backend_hostport
       || String(saved["device"] | "") != cfg.device_id) return true;
   saved.remove("origin");
@@ -6808,6 +6860,23 @@ void reportDeviceStatus(Config &cfg, bool displayUpdated) {
 // =======================
 //  墨水屏显示
 // =======================
+#if !INKTIME_PHOTOPAINTER_ENABLED
+// GxEPD2 1.6.9 logs BUSY timeouts without returning an error. Observe
+// each active-low wait and latch failure through power-off and hibernate.
+static bool panelWaitFailed = false;
+static void observePanelBusy(const void*) {
+  const uint32_t started = millis();
+  const uint32_t timeoutMs = INKTIME_PANEL_GDEP073E01 ? 20000U : 60000U;
+  do {
+    delay(1);
+    if (millis() - started >= timeoutMs - 10U) {
+      panelWaitFailed = true;
+      break;
+    }
+  } while (digitalRead(kBoardConfig.display.busy) == LOW);
+}
+#endif
+
 void initDisplay(const Config &cfg) {
 #if INKTIME_PHOTOPAINTER_ENABLED
   (void)cfg;
@@ -6823,6 +6892,8 @@ void initDisplay(const Config &cfg) {
     kBoardConfig.display.spi.cs
   );
 
+  panelWaitFailed = false;
+  display.epd2.setBusyCallback(observePanelBusy);
   display.init(0, true, 2, false);
 
   if (cfg.rotate180) display.setRotation(3);
@@ -6831,7 +6902,33 @@ void initDisplay(const Config &cfg) {
 }
 
 #if !INKTIME_PHOTOPAINTER_ENABLED
+static bool displayPortalCredentials(const Config &cfg, const String &ssid, const String &password) {
+  if (!beginPanelMutation()) return false;
+  initDisplay(cfg);
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    display.setTextSize(3);
+    display.setCursor(20, 80);
+    display.print("INKTIME WI-FI");
+    display.setCursor(20, 180);
+    display.print(ssid);
+    display.setCursor(20, 260);
+    display.print("Password:");
+    display.setCursor(20, 310);
+    display.print(password);
+    display.setTextSize(2);
+    display.setCursor(20, 420);
+    display.print("http://192.168.4.1");
+  } while (display.nextPage());
+  display.hibernate();
+  return !panelWaitFailed;
+}
+
 static bool displayPairingCode(const Config &cfg, const String &pairingCode) {
+  if (!beginPanelMutation()) return false;
   initDisplay(cfg);
   const uint32_t refreshStarted = millis();
   display.setFullWindow();
@@ -6853,12 +6950,21 @@ static bool displayPairingCode(const Config &cfg, const String &pairingCode) {
   } while (display.nextPage());
   display.hibernate();
   lastRefreshDurationMs = millis() - refreshStarted;
-  return true;
+  return !panelWaitFailed;
 }
 #endif
 
 bool drawFromFrameData(const Config &cfg) {
   (void)cfg;
+#if !INKTIME_PHOTOPAINTER_ENABLED
+  if (!frameData || frameDataSize != (size_t)FB_WIDTH * FB_HEIGHT / (frameIndexed4 ? 2 : 4)) return false;
+  if (frameIndexed4) {
+    const uint8_t maxIndex = INKTIME_PANEL_GDEP073E01 ? 5 : 6;
+    for (size_t i = 0; i < frameDataSize; ++i) {
+      if ((frameData[i] >> 4) > maxIndex || (frameData[i] & 15) > maxIndex) return false;
+    }
+  }
+#endif
   if (!beginPanelMutation()) return false;
 
 #if INKTIME_PHOTOPAINTER_ENABLED
@@ -6918,6 +7024,7 @@ bool drawFromFrameData(const Config &cfg) {
   lastRefreshDurationMs = millis() - refreshStarted;
   runtimeTelemetry.epd_transfer_ms = lastRefreshDurationMs;
   display.hibernate();
+  if (panelWaitFailed) return false;
   saveCompletedRefresh(lastRefreshDurationMs);
   return true;
 #endif
@@ -7369,7 +7476,12 @@ void setup() {
   DBG_PRINT("[BOOT] factory reset GPIO=");
   DBG_PRINTLN((int)kBoardConfig.buttons.factoryReset);
 #endif
-  clearConfigNVS();
+  if (!clearConfigNVS()) {
+    // Never use pre-reset credentials during a failed reset.
+    WiFi.mode(WIFI_OFF);
+    goDeepSleepMinutes(5);
+    return;
+  }
 
   WiFi.disconnect(true, true);
   WiFi.mode(WIFI_OFF);

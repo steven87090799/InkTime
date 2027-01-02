@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import signal
 import threading
 import time
@@ -142,7 +143,13 @@ class SchedulerRunner:
             "recover_stale",
             self.app.extensions["inktime_job_repository"].recover_stale,
         )
-        batch_poll_seconds = int(settings.get("batch.poll_seconds", 300))
+        def interval(key: str) -> int:
+            try:
+                return max(1, int(settings.get(key, 300)))
+            except (TypeError, ValueError, OverflowError):
+                return 300
+
+        batch_poll_seconds = interval("batch.poll_seconds")
         if time.monotonic() - self.last_batch_poll_at >= max(60, batch_poll_seconds):
             try:
                 self.app.extensions["inktime_batch_analysis_service"].enqueue_poll()
@@ -157,7 +164,7 @@ class SchedulerRunner:
                 )
             self.last_batch_poll_at = time.monotonic()
         notification_service = self.app.extensions["inktime_notification_service"]
-        scan_seconds = int(settings.get("notification.scan_seconds", 300))
+        scan_seconds = interval("notification.scan_seconds")
         if time.monotonic() - self.last_notification_scan_at >= scan_seconds:
             self._safe_step("notification_scan", notification_service.scan)
             self.last_notification_scan_at = time.monotonic()
@@ -173,14 +180,24 @@ class SchedulerRunner:
                 ),
             )
             self.last_notification_enqueue_at = time.monotonic()
-        zone = ZoneInfo(str(settings.get("general.timezone", "Asia/Taipei")))
+        try:
+            zone = ZoneInfo(str(settings.get("general.timezone", "Asia/Taipei")))
+        except (KeyError, ValueError):
+            # Never run a paid schedule at an invented time.
+            LOGGER.error("排程時區無效，暫緩依本地時間觸發的工作")
+            self._run_periodic_maintenance(monotonic_now)
+            return
         now = datetime.now(zone)
         seasonal = self.app.extensions.get("inktime_seasonal_analysis_service")
-        if seasonal is not None and seasonal.enabled() and time.monotonic() - self.last_seasonal_scan_at >= 300:
-            target = seasonal.preparation_target(now)
-            if target is not None:
-                self._safe_step("seasonal_analysis", lambda: seasonal.ensure(target))
-            self.last_seasonal_scan_at = time.monotonic()
+        if seasonal is not None and time.monotonic() - self.last_seasonal_scan_at >= 300:
+            def prepare_seasonal():
+                if seasonal.enabled():
+                    self.last_seasonal_scan_at = time.monotonic()
+                    target = seasonal.preparation_target(now)
+                    if target is not None:
+                        seasonal.ensure(target)
+
+            self._safe_step("seasonal_analysis", prepare_seasonal)
         schedule_repository = self.app.extensions["inktime_schedule_repository"]
         job_repository = self.app.extensions["inktime_job_repository"]
         for task in schedule_repository.due(now):
@@ -265,6 +282,14 @@ class SchedulerRunner:
         complementary = self.app.extensions.get("inktime_complementary_analysis_service")
         if complementary is not None:
             self._safe_step("openai_oldest_first", complementary.ensure)
+        self._run_periodic_maintenance(monotonic_now)
+        if not settings.get("backup.schedule_enabled", True):
+            return
+        if now.hour >= int(settings.get("backup.hour", 3)) and self.last_backup_date != now.date().isoformat():
+            if self._safe_step("backup_enqueue", lambda: self._enqueue_backup(now, settings)):
+                self.last_backup_date = now.date().isoformat()
+
+    def _run_periodic_maintenance(self, monotonic_now: float) -> None:
         if monotonic_now - self.last_release_reconcile_at >= RELEASE_RECONCILE_INTERVAL_SECONDS:
             coordinator = self.app.extensions.get("inktime_release_coordinator")
             if coordinator is not None:
@@ -278,6 +303,9 @@ class SchedulerRunner:
         if callable(rollout_evaluator):
             self._safe_step("rollout_evaluate", rollout_evaluator)
         if monotonic_now - self.last_operational_retention_at >= OPERATIONAL_RETENTION_INTERVAL_SECONDS:
+            photos = self.app.extensions.get("inktime_photo_repository")
+            if photos is not None:
+                self._safe_step("photo_scan_recovery", photos.recover_interrupted_scans)
             resilience = self.app.extensions.get("inktime_resilience_repository")
             if resilience is not None:
                 self._safe_step("operational_expire", resilience.expire_operational_data)
@@ -289,11 +317,6 @@ class SchedulerRunner:
                 # Unknown paid work must retain its budget across restarts.
                 self._safe_step("budget_reservation_expiry", budgets.expire_stale_reservations)
             self.last_operational_retention_at = monotonic_now
-        if not settings.get("backup.schedule_enabled", True):
-            return
-        if now.hour >= int(settings.get("backup.hour", 3)) and self.last_backup_date != now.date().isoformat():
-            if self._safe_step("backup_enqueue", lambda: self._enqueue_backup(now, settings)):
-                self.last_backup_date = now.date().isoformat()
 
     @staticmethod
     def _offline_prefetch_target_date(
@@ -717,6 +740,15 @@ class SchedulerRunner:
         request_key: str | None = None,
     ) -> dict | None:
         is_scheduled = trigger_source == "scheduler"
+        if is_scheduled and not force:
+            latest = self.app.extensions["inktime_schedule_repository"].get(task["key"])
+            if not latest or not latest["enabled"] or not latest["next_run"] or (
+                latest["next_run"] != task.get("next_run")
+                or latest["updated_at"] != task.get("updated_at")
+                or datetime.fromisoformat(latest["next_run"]) > now
+            ):
+                return None
+            task = latest
         config = dict(task["config"])
         if not force and not self._within_window(task, now):
             self.app.extensions["inktime_schedule_repository"].record_failure(
@@ -752,6 +784,10 @@ class SchedulerRunner:
             root_path = str(
                 config.get("root_path") or self.app.extensions["inktime_runtime_config"].photo_dir
             )
+            root = Path(root_path).resolve()
+            if not root.is_relative_to(Path(self.app.extensions["inktime_runtime_config"].photo_dir).resolve()):
+                raise ValueError("SCAN-003 掃描路徑必須位於照片掛載目錄內")
+            root_path = str(root)
             mode = str(config.get("mode", "incremental"))
             job_id = repository.create_maintenance(
                 kind="scan",

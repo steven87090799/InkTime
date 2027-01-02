@@ -1,5 +1,6 @@
 name: inktime
 
+# 未指定版本時，重新拉取 latest 可能更新程式與資料庫結構。固定部署可指定 INKTIME_IMAGE_REF 含 digest。
 # NAS 正式部署只拉取 GitHub Container Registry 映像，不在 NAS 上建置原始碼。
 x-common: &common
   # UGREEN Project redeploy follows stable latest by default. The guarded updater injects its requested tag.
@@ -47,7 +48,8 @@ x-common: &common
         create_host_path: false
   read_only: true
   tmpfs:
-    - /tmp:size=256m,mode=1777
+    - /tmp:size=256m,mode=0700,uid=10001,gid=10001
+  cap_drop: [ALL]
   security_opt:
     - no-new-privileges:true
   logging:
@@ -65,7 +67,7 @@ services:
     mem_limit: ${INKTIME_WEB_MEMORY:-1g}
     pids_limit: ${INKTIME_WEB_PIDS:-128}
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=128m,mode=0700,uid=10001,gid=10001
 
   inktime-worker:
     <<: *common
@@ -83,7 +85,7 @@ services:
     mem_limit: ${INKTIME_WORKER_MEMORY:-1g}
     pids_limit: ${INKTIME_WORKER_PIDS:-192}
     tmpfs:
-      - /tmp:size=256m,mode=1777
+      - /tmp:size=256m,mode=0700,uid=10001,gid=10001
 
   inktime-scheduler:
     <<: *common
@@ -101,4 +103,4 @@ services:
     mem_limit: ${INKTIME_SCHEDULER_MEMORY:-1g}
     pids_limit: ${INKTIME_SCHEDULER_PIDS:-64}
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=64m,mode=0700,uid=10001,gid=10001

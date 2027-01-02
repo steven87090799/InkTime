@@ -25,6 +25,6 @@ Activity 增量 API `GET /api/v1/activity?after=<next_cursor>` 的游標包含�
 - Run 狀態為 `RUNNING`、`SUCCESS`、`FAILED`、`TIMEOUT`、`AMBIGUOUS`；attempt 另可為 `VALIDATION_FAILED`。Vision 與 `json_repair` 分開記錄，requested model 與 served model 不一定相同。
 - administrator 可查看經遮蔽、截斷的 request／response 與結果；viewer 只取得允許的摘要。遮蔽不保證模型文字不含個人內容，仍不可公開分享完整 trace。
 - `TIMEOUT`／`AMBIGUOUS` 不代表供應商沒有處理或計費。用 Provider request ID、`api_usage_id` 與供應商帳務進一步確認，再決定是否重試。
-- Trace 屬有界可觀測性資料，Migration 51 的預設保留期為 30 天。缺少 trace 不證明從未分析，可能是歷史資料、清理、cache 或未走同步 Vision 路徑；Batch 應另查 Batch／Item 與 usage。
+- 目前預設開啟 Trace 記錄，停用自動清理。30 天是保留政策的初始天數，啟用清理且取消試算後才會生效。缺少 trace 不證明從未分析，可能是歷史資料、清理、cache 或未走同步 Vision 路徑；Batch 應另查 Batch／Item 與 usage。
 
 本文件描述原始碼契約，不宣稱目前部署有無待處理告警。更多操作見[Log 指南](../operations/LOGGING_GUIDE_ZH_TW.md)及[疑難排解](../operations/TROUBLESHOOTING_ZH_TW.md)。

@@ -1,6 +1,6 @@
 # InkTime｜照片分析與電子紙回憶管理平台
 
-> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 84、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.11 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
+> NAS 上正在執行的程式版本可在 Web「診斷」頁查 Git revision。現行 SQLite Migration 85、AI Schema v6、NAS 部署契約 3 與 ESP32 韌體 2.8.11 各有自己的版本。詳細預設值與驗收範圍見[現行基線](docs/reference/CURRENT_STATE_ZH_TW.md)，每版修正與升級重點見[版本紀錄](docs/reference/CHANGELOG.md)。
 
 [English README](README.en.md) · [HTML 手冊與文件入口](USER_MANUAL.html) · [完整 Markdown 文件地圖](docs/README.md) · [完整程式流程圖](#完整程式流程圖從啟動照片分析到電子紙顯示) · [快速開始](docs/getting-started/QUICK_START_ZH_TW.md) · [電子紙模擬器](docs/guides/EPAPER_SIMULATOR_ZH_TW.md) · [N100 Docker 部署規格](docs/operations/DOCKER_GUIDE_ZH_TW.md) · [完整上線指南](docs/operations/PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md) · [NAS Tag 更新](docs/operations/NAS_TAG_DEPLOYMENT_ZH_TW.md) · [ESP32／電子紙指南](docs/devices/ESP32_GUIDE_ZH_TW.md) · [ESP32 自動配對與憑證](docs/devices/ESP32_AUTOMATIC_PAIRING_ZH_TW.md) · [Waveshare PhotoPainter](docs/devices/WAVESHARE_PHOTOPAINTER_ZH_TW.md) · [ESP32 TLS／配網信任根](docs/devices/ESP32_TLS_PROVISIONING_ZH_TW.md) · [OpenRouter Provider](docs/providers/OPENROUTER_ZH_TW.md) · [模型 Benchmark](docs/providers/MODEL_BENCHMARK_ZH_TW.md) · [資源與低功耗](docs/operations/N100_RESOURCE_GUIDE_ZH_TW.md) · [Log 指南](docs/operations/LOGGING_GUIDE_ZH_TW.md)
 
@@ -71,7 +71,7 @@ Provider 連線／合成圖片診斷有自己的操作入口，圖片測試、�
 
 - 以 SHA-256、pHash、dHash、EXIF、亮度、對比、模糊與曝光做本地預處理；符合內容與請求相容性的結果可重用，避免重複呼叫模型。
 - 512／1024／1600px 內容雜湊縮圖快取；預設不傳原始 4K／8K 圖片。
-- 單一分析請求回傳 Schema v6：類型、回憶與視覺分數、特殊程度、依照片生成且不超過 20 字的一句短文案、內容分類與方向；本機抽取 JSON 後嚴格驗證，不追加模型修復或長描述請求。既有 v4 描述與結果保留可讀。
+- 單一分析請求回傳 Schema v6：類型、回憶與視覺分數、特殊程度、依照片生成的一句短文案（預設最多 16 字，Schema 上限 20 字）、內容分類與方向；本機抽取 JSON 後嚴格驗證，不追加模型修復或長描述請求。既有 v4 描述與結果保留可讀。
 - 正式 OpenRouter Provider contract：受控 routing／privacy options、reasoning 與 session routing；OpenRouter 不進入 InkTime Batch 路徑。完整設定見 [OpenRouter Provider 文件](docs/providers/OPENROUTER_ZH_TW.md)。
 - 每筆 usage 區分 `provider_reported`／`estimated`／`unknown`；unknown 不會被當作 US$0，預算與新請求採 fail-closed。Token、cache 與 request-size 指標見 [Token 與成本指南](docs/reference/TOKEN_COST_GUIDE_ZH_TW.md)。
 - 提供預設 offline、bounded、可重現的 [模型 Benchmark](docs/providers/MODEL_BENCHMARK_ZH_TW.md)；不會修改 production DB、analysis、release 或 AI cache。

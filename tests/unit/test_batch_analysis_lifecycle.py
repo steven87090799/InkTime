@@ -3302,7 +3302,7 @@ def test_candidate_keyset_and_paid_content_fences_have_supporting_indexes(app, t
             after=(-1.0, row["created_at"], "candidate-000010"), size=128,
         )
         details = " ".join(str(item[3]) for item in connection.execute("EXPLAIN QUERY PLAN " + page_sql, parameters))
-        assert "idx_photos_batch_candidate_page" in details
+        assert "idx_photos_analysis_page" in details
         assert "USE TEMP B-TREE FOR ORDER BY" not in details
         assert "idx_billable_content_state" in details
         assert connection.execute("PRAGMA index_info(idx_analysis_batch_items_fingerprint)").fetchone()[2] == "content_sha256"
@@ -3544,3 +3544,89 @@ def test_batch_estimate_counts_byte_bound_and_reports_sampling_limits(app):
     assert estimate["estimated_jsonl_bytes"] == 1750000
     assert estimate["estimated_shard_count"] == 3
     assert "100000" in estimate["estimate_scope_note"]
+
+
+def test_upload_receipt_survives_local_completion_failure(app, tmp_path, monkeypatch):
+    _prepare_photos(app, tmp_path, count=1)
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+
+    def fail_save(*args, **kwargs):
+        raise OSError("temporary local write failure")
+
+    monkeypatch.setattr(service.batches, "complete_upload", fail_save)
+    result = service.submit(scope="sample", sample_count=1, created_by="tester")
+    batch = service.batches.get(result["prepared_batch_ids"][0])
+    assert batch["status"] == "cleanup_pending"
+    assert batch["cleanup_final_action"] == "fail"
+    assert batch["input_file_id"] == "file-counted"
+    assert fake.upload_calls == 1 and fake.create_calls == 0
+
+
+@pytest.mark.parametrize("receipt", [{}, {"id": "wrong", "deleted": True},
+                                     {"id": "file-test", "deleted": False},
+                                     {"id": "file-test", "deleted": 1}])
+def test_file_deletion_requires_matching_affirmative_receipt(receipt):
+    from unittest.mock import Mock
+    from inktime.app.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
+
+    provider = Mock()
+    provider._json_response.return_value = receipt
+    with pytest.raises(ProviderHTTPError, match="無法確認"):
+        OpenAICompatibleProvider.delete_remote_file(provider, "file-test")
+
+
+def test_poll_cannot_claim_while_sender_is_alive_after_lease_expiry(app, monkeypatch):
+    _insert_batch(app, "slow-post", "in_progress")
+    service = _wire_fake(app, CountingBatchProvider())
+    claims = []
+    monkeypatch.setattr(service.batches, "claim_poll", lambda *args: claims.append(args) or False)
+    with service.database.operation_lock(service._submission_lock_name("slow-post")):
+        service.poll_due(limit=1)
+        assert not claims
+    service.poll_due(limit=1)
+    assert claims[0][0] == "slow-post"
+
+
+@pytest.mark.parametrize("reason", ["screenshot", "explicit_nudity", "sexualized_content", "adult_media_cover"])
+def test_display_exclusion_can_use_batch_without_price(app, tmp_path, reason):
+    photo_id = _prepare_photos(app, tmp_path, count=1)[0]
+    fake = CountingBatchProvider()
+    service = _wire_fake(app, fake)
+    with service.database.transaction() as connection:
+        connection.execute("DELETE FROM model_pricing WHERE provider_id='fake-batch'")
+        connection.execute(
+            "UPDATE photos SET eligible=0,exclusion_status='auto_excluded',reject_reason=?,"
+            "screenshot_likelihood=? WHERE id=?", (reason, int(reason == "screenshot"), photo_id),
+        )
+    result = service.submit(scope="sample", sample_count=1, created_by="tester")
+    assert len(result["batch_ids"]) == fake.upload_calls == fake.create_calls == 1
+    with service.database.session() as connection:
+        assert connection.execute("SELECT eligible FROM photos WHERE id=?", (photo_id,)).fetchone()[0] == 0
+        amount = connection.execute("SELECT amount FROM budget_reservations WHERE state='active'").fetchone()[0]
+    assert amount == pytest.approx(float(service.settings.get("budget.unknown_request_reserve")))
+
+
+def test_slow_batch_poll_keeps_ownership_past_provider_timeout(app, monkeypatch):
+    from inktime.app.repositories import analysis_batches
+
+    _insert_batch(app, "slow-poll", "in_progress")
+    service = _wire_fake(app, CountingBatchProvider())
+    claim_poll = service.batches.claim_poll
+    monkeypatch.setattr(service.providers, "get", lambda _provider_id: {"timeout_seconds": 600})
+    competing_claims = []
+
+    def observe_claim(batch_id, owner, lease_until, version):
+        started_at = datetime.now(timezone.utc)
+        assert datetime.fromisoformat(lease_until) - started_at > timedelta(seconds=600)
+        assert claim_poll(batch_id, owner, lease_until, version)
+        later = started_at + timedelta(seconds=600)
+        with monkeypatch.context() as patch:
+            patch.setattr(analysis_batches, "utc_now", lambda: later.isoformat())
+            competing_claims.append(claim_poll(batch_id, "other-process", lease_until, version + 1))
+        service.batches.release_side_effect_claim(batch_id, owner)
+        return False  # Stop before an outbound poll in this repository test.
+
+    monkeypatch.setattr(service.batches, "claim_poll", observe_claim)
+    service.poll_due(limit=1)
+    assert competing_claims == [False]

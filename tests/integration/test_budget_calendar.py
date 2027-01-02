@@ -69,6 +69,26 @@ def test_concurrent_paid_reservations_share_atomic_global_budget(app):
     assert budget.snapshot()["reserved"] == pytest.approx(0.6)
 
 
+def test_lost_diagnostic_response_never_reposts_after_temp_path_changes(app, tmp_path):
+    from types import SimpleNamespace
+    from inktime.app.repositories.billable_operations import UnreconciledOperationError
+
+    calls = []
+
+    def interrupted(**kwargs):
+        calls.append(kwargs["image_path"])
+        raise TimeoutError("unknown outcome")
+
+    budget = app.extensions["inktime_budget_service"]
+    provider = SimpleNamespace(name="benchmark", analyze=interrupted, estimate_cost=lambda *_: 0.01)
+    for name, error in (("first.jpg", TimeoutError), ("second.jpg", UnreconciledOperationError)):
+        image = tmp_path / name
+        image.write_bytes(b"synthetic")
+        with pytest.raises(error):
+            budget.call(provider, "analyze", model="test", image_path=image)
+    assert len(calls) == 1
+
+
 def test_paid_vision_overrun_blocks_diagnostic_repair(app):
     from tests.unit.test_provider_contracts import FakeContractProvider
     from inktime.app.services.provider_contracts import run_provider_contract
@@ -169,3 +189,30 @@ def test_budget_dashboard_and_cost_page_share_local_month_boundary(app, client, 
     assert counts["month_cost"] == summary["month"] == snapshot["monthly_known"]
     assert summary["today"] == snapshot["daily_known"]
     assert summary["today_unknown_count"] == counts["month_unknown_count"] == 1
+
+
+def test_diagnostic_settlement_failure_reuses_receipt_and_usage(app):
+    import sqlite3
+    from tests.unit.test_provider_contracts import FakeContractProvider
+
+    provider = FakeContractProvider()
+    provider.name = "diagnostic"
+    provider.estimate_cost = lambda *_args: 0.01
+    budget = app.extensions["inktime_budget_service"]
+    database = app.extensions["inktime_database"]
+    with database.transaction() as connection:
+        connection.execute(
+            "CREATE TRIGGER interrupt_settlement BEFORE UPDATE OF state ON budget_reservations "
+            "WHEN NEW.state='released' BEGIN SELECT RAISE(ABORT,'interrupted settlement'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted settlement"):
+        budget.call(provider, "repair_json", model="test", invalid_content="fixture")
+    with database.transaction() as connection:
+        connection.execute("DROP TRIGGER interrupt_settlement")
+        assert connection.execute("SELECT state FROM billable_operations").fetchone()[0] == "response"
+    budget.call(provider, "repair_json", model="test", invalid_content="fixture")
+    assert len(provider.repair_calls) == 1
+    with database.session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM api_usage").fetchone()[0] == 1
+        assert connection.execute("SELECT state FROM billable_operations").fetchone()[0] == "completed"
+        assert connection.execute("SELECT state FROM budget_reservations").fetchone()[0] == "released"

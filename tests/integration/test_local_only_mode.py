@@ -98,3 +98,16 @@ def test_analysis_idempotency_conflict_has_stable_api_error_code(client, app):
     assert first.status_code == 201
     assert second.status_code == 409
     assert second.json["error_code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_live_mode_blocks_background_work_and_overrides_frozen_permission(app):
+    settings = app.extensions["inktime_settings_repository"]
+    settings.update("analysis.execution_mode", "local_with_manual_ai", changed_by="test", source_ip="test")
+    for key in ("inktime_analysis_backfill_service", "inktime_complementary_analysis_service"):
+        assert app.extensions[key].ensure()["job_id"] is None
+    allowed = app.extensions["inktime_analysis_service"]._allow_ai_for_photo
+    frozen = {"execution_mode": "automatic_ai", "ai_mode": "eligible"}
+    assert not allowed("test", force_ai=False, execution_policy=frozen)
+    assert allowed("test", force_ai=True, execution_policy=frozen)
+    settings.update("analysis.execution_mode", "disabled", changed_by="test", source_ip="test")
+    assert not allowed("test", force_ai=True, execution_policy=frozen)

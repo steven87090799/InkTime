@@ -165,6 +165,7 @@
   const update = async (index, action) => {
     const photo = items[Number(index)];
     if (!photo || busy.has(photo.id)) return;
+    if (action === 'keep' && photo.orientation_review_required && photo.manual_orientation_rotation_cw == null) return;
     const draft = drafts.get(photo.id);
     if (action === 'use_latest' || action === 'use_draft') {
       if (action === 'use_latest') drafts.delete(photo.id);

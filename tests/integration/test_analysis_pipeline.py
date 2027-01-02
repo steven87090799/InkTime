@@ -1332,7 +1332,8 @@ def test_worker_context_reuses_the_same_bytes_after_model_change(app, tmp_path):
     assert second.analyze_calls == 0
 
 
-def test_cloud_strategy_prefilters_screenshot_without_token_usage(app, tmp_path):
+def test_local_only_prefilters_screenshot_without_token_usage(app, tmp_path):
+    app.extensions["inktime_settings_repository"].update("analysis.execution_mode", "local_only", changed_by="test", source_ip="test")
     root = tmp_path / "screenshots"
     root.mkdir()
     Image.new("RGB", (900, 600), "white").save(root / "螢幕快照.png")
@@ -1370,6 +1371,7 @@ def test_cloud_strategy_prefilters_screenshot_without_token_usage(app, tmp_path)
 
 
 def test_prefilter_persists_photo_analysis_and_audit_in_one_transaction(app, tmp_path):
+    app.extensions["inktime_settings_repository"].update("analysis.execution_mode", "local_only", changed_by="test", source_ip="test")
     root = tmp_path / "screenshots"
     root.mkdir()
     Image.new("RGB", (900, 600), "white").save(root / "螢幕快照.png")
@@ -1444,6 +1446,7 @@ def test_prefilter_does_not_overwrite_a_manual_restore(app, tmp_path):
 
 
 def test_prefilter_transaction_rolls_back_photo_and_audit_when_analysis_insert_fails(app, tmp_path):
+    app.extensions["inktime_settings_repository"].update("analysis.execution_mode", "local_only", changed_by="test", source_ip="test")
     root = tmp_path / "screenshots"
     root.mkdir()
     Image.new("RGB", (900, 600), "white").save(root / "螢幕快照.png")

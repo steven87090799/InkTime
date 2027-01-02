@@ -24,6 +24,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from inktime.app.core.runtime_config import RuntimeConfig
+from inktime.app.domain.rendering.palette import get_display_profile
 from inktime.app.factory import create_app
 from inktime.app.repositories.auth import AuthRepository
 from inktime.app.repositories.jobs import ACTIVE_STATUSES
@@ -173,12 +174,15 @@ def _seed_release(app, device_id: str, index: int) -> dict[str, Any]:
         )
     source_sha = sha256(source_path.read_bytes()).hexdigest()
     release_id = f"soak-release-{index:06d}"
-    payload = f"soak-payload-{index}".encode()
+    profile = get_display_profile("safe_4c")
+    # Vary a few pixels without allocating or quantizing a fresh source photo.
+    payload = index.to_bytes(4, "big") + bytes([0x55]) * (profile.bytes_per_image - 4)
     digest = sha256(payload).hexdigest()
     manifest = {
         "release_id": release_id,
         "render_profile": "safe_4c",
-        "display_type": "epaper",
+        "schema_version": 1,
+        "display_type": profile.display_type,
         "width": 480,
         "height": 800,
         "pixel_format": "2bpp",
@@ -196,6 +200,7 @@ def _seed_release(app, device_id: str, index: int) -> dict[str, Any]:
     release_dir.mkdir(parents=True)
     (release_dir / "photo_1.bin").write_bytes(payload)
     (release_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    app.extensions["inktime_release_publisher"].validate(release_id)
     (app.config["INKTIME_RELEASE_DIR"] / "latest.safe_4c").write_text(release_id, encoding="utf-8")
     with app.extensions["inktime_database"].transaction() as connection:
         connection.execute(
@@ -207,7 +212,7 @@ def _seed_release(app, device_id: str, index: int) -> dict[str, Any]:
             """,
             (
                 release_id,
-                "epaper",
+                profile.display_type,
                 480,
                 800,
                 "2bpp",
@@ -375,8 +380,12 @@ def main() -> int:
                     failures.append(f"{label}:{response.status_code}")
             manifest_response = client.get("/api/device/v1/queue/manifest", headers=auth_headers)
             manifest = manifest_response.get_json()
-            if manifest_response.status_code != 200 or not manifest.get("items"):
+            if manifest_response.status_code != 200:
                 failures.append(f"queue-manifest:{manifest_response.status_code}")
+            elif not manifest.get("items"):
+                failures.append("queue-manifest:blocked" if manifest.get("head_blocked") else "queue-manifest:empty")
+            elif manifest["items"][0]["queue_item_id"] != item["id"]:
+                failures.append("queue-manifest:unexpected-head")
             else:
                 for event_index, event in enumerate(
                     (
@@ -425,6 +434,8 @@ def main() -> int:
                 peak[field] = max(int(peak[field]), int(current[field]))
 
         work_finished = time.monotonic()
+        if args.duration_seconds is not None and work_finished - work_started < args.duration_seconds:
+            failures.append("duration-not-reached")
         if not completed_iterations:
             failures.append("zero-iterations")
         deadline = min(started + args.timeout_seconds, work_finished + 15)

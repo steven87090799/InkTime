@@ -52,7 +52,8 @@ x-common: &common
   # 容器 Root filesystem 唯讀；需要的暫存空間另外掛在 /tmp。
   read_only: true
   tmpfs:
-    - /tmp:size=256m,mode=1777
+    - /tmp:size=256m,mode=0700,uid=10001,gid=10001
+  cap_drop: [ALL]
   security_opt:
     # 即使程序遭利用，也禁止透過 setuid 等方式取得更高權限。
     - no-new-privileges:true
@@ -81,7 +82,7 @@ services:
     mem_limit: ${INKTIME_WEB_MEMORY:-1g}
     pids_limit: ${INKTIME_WEB_PIDS:-128}
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=128m,mode=0700,uid=10001,gid=10001
 
   # 背景 Worker：照片掃描、預處理、模型分析、重試與渲染工作。
   inktime-worker:
@@ -101,7 +102,7 @@ services:
     mem_limit: ${INKTIME_WORKER_MEMORY:-1g}
     pids_limit: ${INKTIME_WORKER_PIDS:-192}
     tmpfs:
-      - /tmp:size=256m,mode=1777
+      - /tmp:size=256m,mode=0700,uid=10001,gid=10001
 
   # Scheduler：週期性工作、逾期租約回收、自動備份與保留策略。
   inktime-scheduler:
@@ -121,4 +122,4 @@ services:
     mem_limit: ${INKTIME_SCHEDULER_MEMORY:-1g}
     pids_limit: ${INKTIME_SCHEDULER_PIDS:-64}
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=64m,mode=0700,uid=10001,gid=10001

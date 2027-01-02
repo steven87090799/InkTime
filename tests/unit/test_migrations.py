@@ -176,7 +176,7 @@ def test_shadow_upgrade_clears_old_preview_default_and_keeps_configuration(tmp_p
         connection.execute("UPDATE shadow_config SET enabled=1,sample_percent=25 WHERE id=1")
         assert connection.execute("SELECT generate_preview FROM shadow_config WHERE id=1").fetchone()[0] == 1
     monkeypatch.setattr(migrations_module, "MIGRATIONS", MIGRATIONS)
-    assert migrate(database) == [83, 84]
+    assert migrate(database) == [83, 84, 85]
     with database.session() as connection:
         assert tuple(connection.execute(
             "SELECT enabled,sample_percent,generate_preview FROM shadow_config WHERE id=1"
@@ -184,7 +184,7 @@ def test_shadow_upgrade_clears_old_preview_default_and_keeps_configuration(tmp_p
 
 
 def test_fresh_database_is_migrated(tmp_path):
-    assert CURRENT_SCHEMA_VERSION == 84
+    assert CURRENT_SCHEMA_VERSION == 85
     database = Database(tmp_path / "inktime.db")
     assert migrate(database) == list(range(1, CURRENT_SCHEMA_VERSION + 1))
     assert database.integrity_check() == "ok"
@@ -1074,7 +1074,14 @@ def test_migration_44_backfills_missing_device_008_warning_idempotently(monkeypa
 
     with database.transaction() as connection:
         connection.execute("DELETE FROM schema_migrations WHERE version=44")
-    assert migrate(database) == [44]
+    with pytest.raises(MigrationError, match="MIGRATION-004"):
+        migrate(database)
+    # Test the released migration's idempotency separately from startup,
+    # which must not accept a hole in the migration history.
+    with database.transaction() as connection:
+        migration = next(item for item in MIGRATIONS if item.version == 44)
+        for statement in migration.statements:
+            connection.execute(statement)
     with database.session() as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM device_events WHERE device_id=? AND error_code='DEVICE-008'",
@@ -1561,6 +1568,19 @@ def test_unfinished_migration_recovery_write_failure_stays_running(tmp_path):
             ).fetchone()[0]
             == "running"
         )
+
+
+def test_newer_committed_history_cannot_hide_an_older_unknown_migration(tmp_path):
+    database = Database(tmp_path / "inktime.db")
+    migrate(database)
+    with database.transaction() as connection:
+        connection.executemany(
+            "INSERT INTO migration_history(schema_version,migration_name,migration_started_at,migration_status) "
+            "VALUES (?,?,datetime('now'),'running')",
+            [(999, "未知 Migration"), (MIGRATIONS[-1].version, MIGRATIONS[-1].name)],
+        )
+    with pytest.raises(MigrationError, match="MIGRATION-002"):
+        migrate(database)
 
 
 def test_unknown_unfinished_migration_stays_fail_closed(tmp_path):

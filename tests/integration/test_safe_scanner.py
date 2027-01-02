@@ -142,8 +142,14 @@ def test_media_enumeration_does_not_hit_python_recursion_limit(tmp_path, monkeyp
                                 is_dir=lambda **_kwargs: not leaf,
                                 is_file=lambda **_kwargs: leaf)
         return nullcontext(iter([entry]))
-    monkeypatch.setattr("inktime.app.workers.scanner.os.scandir", scandir)
-    rows = list(iter_media(tmp_path))
+    # The synthetic directories need distinct identities for cycle detection.
+    with monkeypatch.context() as patch:
+        patch.setattr("inktime.app.workers.scanner.os.scandir", scandir)
+        patch.setattr(type(tmp_path), "lstat", lambda path: SimpleNamespace(
+            st_dev=1, st_ino=str(path).count("/nested") + 1,
+        ))
+        patch.setattr(type(tmp_path), "is_symlink", lambda path: False)
+        rows = list(iter_media(tmp_path))
     assert len(rows) == 1 and rows[0][1] == "image"
     assert str(rows[0][0]).count("/nested") == 1200
 
@@ -538,3 +544,88 @@ def test_scan_modes_fill_only_requested_sections(app, tmp_path):
     assert scanner.scan("模式", root, mode="manual", build_thumbnails=False)["skipped"] == 1
     assert scanner.scan("模式", root, mode="full", build_thumbnails=False)["processed"] == 1
     assert processor.calls == 3
+
+
+def test_incremental_scan_retries_transient_thumbnail_without_new_analysis(app, tmp_path, monkeypatch):
+    root = tmp_path / "photos"
+    seed_files(root, 1)
+    scanner, processor = make_scanner(app, tmp_path)
+    calls = []
+
+    def build(path, digest, size):
+        calls.append((path, digest, size))
+        if len(calls) == 1:
+            raise OSError("temporary disk failure")
+
+    monkeypatch.setattr(scanner.thumbnails, "get_or_create", build)
+    assert scanner.scan("預覽復原", root, build_thumbnails=True)["failed"] == 1
+    assert scanner.scan("預覽復原", root, build_thumbnails=True)["failed"] == 0
+    scanner.scan("預覽復原", root, build_thumbnails=True)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert processor.calls == 1
+
+
+def test_unreadable_path_syntax_is_reported_without_indexing_or_renaming(app, tmp_path):
+    root = tmp_path / "photos"
+    seed_files(root, 1)
+    source = root / r"family\name.jpg"
+    source.write_bytes(b"untouched")
+    scanner, processor = make_scanner(app, tmp_path)
+    result = scanner.scan("路徑", root, build_thumbnails=False)
+    assert result["skipped"] == 1 and processor.calls == 1
+    assert source.read_bytes() == b"untouched"
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 1
+        error = connection.execute("SELECT error_code,masked_path FROM scan_errors").fetchone()
+        assert error["error_code"] == "SCAN-PATH-001" and "family" not in error["masked_path"]
+
+
+def test_inaccessible_move_source_is_not_proof_of_removal(tmp_path, monkeypatch):
+    from pathlib import Path
+    path = tmp_path / "existing.jpg"
+    real_stat = Path.stat
+
+    def denied(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("NAS unavailable")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    assert PhotoRepository._path_is_still_present(tmp_path, path.name)
+    assert not PhotoRepository._path_is_still_present(tmp_path, "absent.jpg")
+
+
+def test_flat_photos_with_matching_hashes_do_not_form_near_duplicate_group(app, tmp_path):
+    from dataclasses import replace
+
+    class FlatProcessor(FastPreprocessor):
+        def analyze(self, path, **options):
+            return replace(super().analyze(path, **options), contrast=0.5,
+                           perceptual_hash="ab" * 8, difference_hash="cd" * 8)
+
+    root = tmp_path / "flat"
+    seed_files(root, 2)
+    scanner, _ = make_scanner(app, tmp_path, FlatProcessor())
+    scanner.scan("平坦影像", root, build_thumbnails=False)
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM photos WHERE duplicate_group_id IS NULL").fetchone()[0] == 2
+
+
+def test_manual_cleanup_matches_worker_for_shared_and_missing_previews(app, tmp_path):
+    from inktime.app.api.operations import _active_thumbnail_hashes
+
+    photos = app.extensions["inktime_photo_repository"]
+    library = photos.ensure_library("cache", tmp_path)
+    with app.extensions["inktime_database"].transaction() as connection:
+        for i, (digest, state) in enumerate([
+            ("a", "missing"), ("b", "archived"), ("c", "deleted"),
+            ("d", "deleted"), ("d", "active"),
+        ]):
+            connection.execute(
+                """INSERT INTO photos(id,library_id,relative_path,sha256,status,lifecycle_status,created_at,updated_at)
+                   VALUES (?,?,?,?,'preprocessed',?,datetime('now'),datetime('now'))""",
+                (f"cache-{i}", library, f"{i}.jpg", digest * 64, state),
+            )
+    with app.app_context():
+        expected = photos.active_hashes_for([c * 64 for c in "abcd"])
+        assert _active_thumbnail_hashes() == expected == {"a" * 64, "d" * 64}

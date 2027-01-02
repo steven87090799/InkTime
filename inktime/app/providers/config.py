@@ -280,6 +280,15 @@ def validate_base_url(
         raise ValueError("PROVIDER-016 base_url 的 host 或 port 不合法") from exc
     if parsed.scheme not in {"http", "https"} or not hostname or parsed.username or parsed.password:
         raise ValueError("PROVIDER-016 base_url 必須是沒有帳密的完整 http/https URL")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        pass  # Keep configured LAN names available.
+    else:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if address.is_link_local or address.is_unspecified or address.is_multicast:
+            raise ValueError("PROVIDER-018 不允許連線到鏈路本地、未指定位址或群播位址")
     effective_kind = effective_provider_kind(kind, value)
     normalized_options = normalize_options(effective_kind, options)
     if parsed.query or parsed.fragment:

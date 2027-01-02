@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 import secrets
 import tempfile
 
@@ -37,8 +38,8 @@ from inktime.app.services.rendering import (
     PORTRAIT_ONLY_LAYOUTS,
 )
 from inktime.app.services.render_cache import RENDERER_VERSION
-from inktime.app.domain.analysis.execution_mode import execution_mode
 from inktime.app.domain.rendering.content_mode import content_mode
+from inktime.app.domain.rendering.manifest_io import read_panel_preview, read_release_manifest
 
 
 bp = Blueprint("rendering", __name__)
@@ -340,8 +341,8 @@ def _latest_virtual_manifest(profile_key: str) -> dict:
     if not manifest_path.is_file():
         abort(404, description="找不到虛擬墨水屏發布 Manifest")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        manifest = read_release_manifest(manifest_path)
+    except (OSError, ValueError):
         abort(500, description="DEVICE-002 發布 Manifest 無法讀取")
     if (
         manifest.get("release_id") != release_id
@@ -651,6 +652,9 @@ def publish_test_release():
     delivery = str(request.form.get("delivery", "next_wake"))
     if delivery not in {"immediate", "next_wake"}:
         abort(400, description="DEVICE-006 測試傳送時機不合法")
+    for flag in ("one_time", "restore_formal"):
+        if request.form.get(flag, "true").lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            abort(400, description=f"DEVICE-006 {flag} 必須是布林值")
     one_time = str(request.form.get("one_time", "true")).lower() in {"1", "true", "yes", "on"}
     restore_formal = str(request.form.get("restore_formal", "true")).lower() in {
         "1",
@@ -880,6 +884,14 @@ def background_render_result(token: str, name: str):
 def publish_release():
     payload = _payload()
     repository = current_app.extensions["inktime_job_repository"]
+    for key in ("profile_keys", "device_ids", "photo_ids"):
+        if key not in payload:
+            continue
+        values = payload[key]
+        if not isinstance(values, list) or not values or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            abort(400, description=f"RENDER-003 {key} 必須是非空文字清單")
     profile_keys = [str(value) for value in payload.get("profile_keys", [])]
     if profile_keys and any(value not in DISPLAY_PROFILES for value in profile_keys):
         abort(400, description="RENDER-003 包含不支援的顯示 Profile")
@@ -889,9 +901,8 @@ def publish_release():
     requested_photo_ids = [str(value) for value in payload.get("photo_ids", [])]
     if requested_photo_ids:
         try:
-            current_app.extensions["inktime_render_candidate_repository"].require_for_execution_mode(
+            current_app.extensions["inktime_render_candidate_repository"].require_for_presentation(
                 requested_photo_ids,
-                execution_mode(current_app.extensions["inktime_settings_repository"]),
                 content_mode=content_mode(current_app.extensions["inktime_settings_repository"]),
             )
         except ValueError as exc:
@@ -930,9 +941,7 @@ def publish_release():
         )
     except ValueError as exc:
         abort(409, description=str(exc))
-    current = repository.get(job_id)
-    if current is not None and str(current["status"]) == "pending":
-        current_app.extensions["inktime_job_service"].start(job_id)
+    current_app.extensions["inktime_job_service"].start_if_pending(job_id)
     return {"id": job_id, "detail_url": f"/jobs/{job_id}"}, 202
 
 
@@ -1013,6 +1022,7 @@ def publish_history_test_release():
         abort(409, description="HISTORY-002 來源內容已變更，請重新掃描並預覽")
     job_settings = {
         "operation": "history_test_release",
+        "content_mode": content_mode(settings),
         "input_token": token,
         "input_suffix": suffix,
         "photo_sha": photo_sha,
@@ -1052,42 +1062,33 @@ def publish_history_test_release():
 @bp.get("/rendering/releases/<release_id>/<filename>")
 @login_required
 def release_preview(release_id: str, filename: str):
-    if not filename.startswith("preview_") or not filename.endswith(".png"):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release_id):
+        abort(404)
+    if not re.fullmatch(r"preview_[0-9]+[.]png", filename):
         abort(404)
     if _release_payload_pruned(release_id):
         abort(410, description="RENDER-012 Release Payload 已依保留政策移除")
+    directory = Path(current_app.config["INKTIME_RELEASE_DIR"]) / release_id
     try:
-        path = safe_join(current_app.config["INKTIME_RELEASE_DIR"], f"{release_id}/{filename}")
-    except UnsafePathError:
-        abort(404)
-    if not path.is_file():
-        abort(404)
-    if request.args.get("view") == "display":
-        try:
-            manifest_path = safe_join(
-                current_app.config["INKTIME_RELEASE_DIR"], f"{release_id}/manifest.json"
-            )
-            with manifest_path.open("rb") as handle:
-                raw = handle.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                abort(404)
-            manifest = json.loads(raw)
-            if not isinstance(manifest, dict) or manifest.get("release_id") != release_id:
-                abort(404)
-        except (OSError, ValueError, UnsafePathError):
+        if directory.is_symlink():
             abort(404)
-        # Published PNGs retain panel coordinates. Undo only the lossless
-        # landscape rotation for web viewing, using this release's frozen plan.
-        if manifest.get("orientation") == "landscape":
+        manifest = read_release_manifest(directory / "manifest.json")
+        files = manifest.get("files")
+        if manifest.get("release_id") != release_id or not isinstance(files, list):
+            abort(404)
+        matches = [f for f in files if isinstance(f, dict) and f.get("preview") == filename]
+        if len(matches) != 1:
+            abort(404)
+        raw = read_panel_preview(directory / filename, matches[0].get("preview_sha256"))
+    except (OSError, ValueError):
+        abort(404)
+    output = BytesIO(raw)
+    if request.args.get("view") == "display" and manifest.get("orientation") == "landscape":
+        with Image.open(output) as image, image.transpose(Image.Transpose.ROTATE_90) as display:
             output = BytesIO()
-            with Image.open(path) as image:
-                if image.width < image.height:
-                    with image.transpose(Image.Transpose.ROTATE_90) as display:
-                        display.save(output, "PNG")
-            if output.tell():
-                output.seek(0)
-                return send_file(output, mimetype="image/png", max_age=0, download_name=filename)
-    return send_file(path, mimetype="image/png", conditional=True)
+            display.save(output, "PNG")
+            output.seek(0)
+    return send_file(output, mimetype="image/png", conditional=True, max_age=0, download_name=filename)
 
 
 @bp.post("/api/v1/releases/<release_id>/rollback")

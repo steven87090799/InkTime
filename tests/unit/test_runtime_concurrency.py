@@ -215,7 +215,7 @@ def test_soft_timeout_reaches_shutdown_fence_without_external_stop(app, monkeypa
         def __init__(self, **kwargs):
             pass
 
-        def submit(self, function, item):
+        def submit(self, function, item, accepted):
             future = Future()
             future.set_running_or_notify_cancel()
             return future
@@ -750,6 +750,10 @@ def test_weather_cold_failure_retry_ttl_suppresses_repeated_calls(app):
 
 def test_sql_detection_covers_comments_cte_scripts_and_write_pragma():
     requires = ManagedConnection._requires_writer
+    assert not requires("BEGIN")
+    assert not requires("BEGIN DEFERRED; SELECT 1; COMMIT")
+    assert requires("BEGIN IMMEDIATE")
+    assert requires("BEGIN; UPDATE example SET value=1; COMMIT")
     assert requires("-- comment\n INSERT INTO example VALUES (1)")
     assert requires("/* comment */ WITH x AS (SELECT 1) UPDATE example SET value=1")
     assert requires("WITH x AS (SELECT 1) DELETE FROM example")
@@ -804,6 +808,9 @@ def test_renderer_cache_fingerprint_is_bounded_atomic_and_corruption_safe(tmp_pa
     cache = BoundedRenderCache(
         tmp_path / "cache", max_entries=2, max_bytes=2 * 1024 * 1024, retention=timedelta(days=1)
     )
+    spec = {"render_settings": {"output_dimensions": [480, 800]}}
+    cache.put(spec, Image.new("RGB", (20, 20), "white"))
+    assert cache.get_bytes(spec) is None
     base = {
         "photo_sha": "a",
         "effective_orientation": 0,
@@ -828,6 +835,8 @@ def test_renderer_cache_fingerprint_is_bounded_atomic_and_corruption_safe(tmp_pa
     changed = dict(base, crop=[0.2, 0.5])
     assert cache.get(changed) is None
     path = cache.root / f"{cache.fingerprint(base)}.png"
+    Image.new("RGB", (1, 1), "red").save(path)
+    assert cache.get_bytes(base) is None
     path.write_bytes(b"broken")
     assert cache.get(base) is None
     assert not path.exists()

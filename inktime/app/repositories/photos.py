@@ -3,14 +3,17 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 from threading import Lock
 import time
-from typing import Any, Iterable, Sequence
+from typing import Any, IO, Iterable, Sequence
 from uuid import uuid4
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL, PRIVACY_SQL
 from inktime.app.core.paths import UnsafePathError, safe_join
 from inktime.app.db import Database
 from inktime.app.domain.analysis.captions import photo_caption_context
@@ -101,6 +104,7 @@ class StoredPhotoSignature:
     local_features_status: str
     feature_version: str
     status: str
+    seen_since: float = 0.0
 
     def matches(self, *, file_size: int, modified_time: float) -> bool:
         return bool(self.sha256) and self.file_size == file_size and self.modified_time == modified_time
@@ -162,7 +166,9 @@ class PhotoRepository:
                     connection.execute(
                         f"""
                         SELECT id,relative_path,file_size,modified_time,sha256,lifecycle_status,
-                               metadata_status,local_features_status,feature_version,status
+                               metadata_status,local_features_status,feature_version,status,
+                               (SELECT (julianday(started_at)-2440587.5)*86400.0
+                                FROM scan_runs WHERE id=photos.last_seen_scan_id) AS seen_since
                         FROM photos
                         WHERE library_id=? AND relative_path IN ({placeholders})
                         """,  # noqa: S608 -- placeholders are generated; values remain bound
@@ -181,9 +187,36 @@ class PhotoRepository:
                 local_features_status=str(row["local_features_status"]),
                 feature_version=str(row["feature_version"] or ""),
                 status=str(row["status"]),
+                seen_since=float(row["seen_since"] or 0.0),
             )
             for row in rows
         }
+
+    def try_acquire_scan_lock(self, root: Path) -> IO[bytes] | None:
+        identity = sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
+        return self.database.try_acquire_operation_lock("photo-scan-" + identity)
+
+    def recover_interrupted_scans(self) -> None:
+        """Fail abandoned scan history without touching a live scanner or its photos."""
+        with self.database.session() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT root_path FROM scan_runs WHERE status='running'"
+            ).fetchall()
+        for row in rows:
+            root = Path(row["root_path"])
+            lock = self.try_acquire_scan_lock(root)
+            if lock is not None:
+                with lock:
+                    self.fail_interrupted_scans(root)
+
+    def fail_interrupted_scans(self, root: Path) -> None:
+        """Caller owns the exclusive scan lock for this canonical root."""
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE scan_runs SET status='failed',full_census=0,warning_code='SCAN-INCOMPLETE',completed_at=? "
+                "WHERE root_path=? AND status='running'",
+                (datetime.now(timezone.utc).isoformat(), str(root)),
+            )
 
     def begin_scan(
         self,
@@ -282,7 +315,11 @@ class PhotoRepository:
     @staticmethod
     def _path_is_still_present(root: Path, relative_path: str) -> bool:
         try:
-            return safe_join(root, relative_path, decode_url=False).is_file()
+            # Path.is_file can hide permission and network errors as False.
+            safe_join(root, relative_path, decode_url=False).stat()
+            return True
+        except FileNotFoundError:
+            return False
         except (OSError, ValueError):
             # An inaccessible NAS path is not evidence that the old photo has
             # moved. Preserve its identity until a later successful census.
@@ -322,8 +359,9 @@ class PhotoRepository:
                         (library_id, *chunk),
                     ).fetchall()
                 )
+        batch_paths = {item.relative_path: item.features.sha256 for item in items}
         present_candidate_paths = {
-            relative_path: self._path_is_still_present(root, relative_path)
+            relative_path: relative_path in batch_paths or self._path_is_still_present(root, relative_path)
             for relative_path in dict.fromkeys(candidate_paths)
         }
         results: list[BatchPhotoResult] = []
@@ -371,8 +409,12 @@ class PhotoRepository:
             by_hash: dict[str, list[dict]] = {}
             by_phash: dict[str, list[dict]] = {}
             for row in content_rows:
+                if batch_paths.get(row["relative_path"], row["sha256"]) != row["sha256"]:
+                    continue  # This path is being replaced in the same batch.
                 by_hash.setdefault(str(row["sha256"]), []).append(row)
             for row in phash_rows:
+                if batch_paths.get(row["relative_path"], row["sha256"]) != row["sha256"]:
+                    continue
                 by_phash.setdefault(str(row["perceptual_hash"]), []).append(row)
 
             plans: list[dict] = []
@@ -407,7 +449,7 @@ class PhotoRepository:
                         for row in exact
                         if str(row["id"]) not in reserved_move_ids
                         and str(row["id"]) not in plans_by_id
-                        and not present_candidate_paths.get(str(row["relative_path"]), False)
+                        and not present_candidate_paths.get(str(row["relative_path"]), True)
                     ]
                     if len(movable) == 1:
                         source = movable[0]
@@ -430,13 +472,17 @@ class PhotoRepository:
                 content_changed = bool(existing and existing.get("sha256") != features.sha256)
                 eligible_exact = [row for row in exact if str(row["id"]) not in reserved_move_ids]
                 near = []
-                if features.perceptual_hash is not None:
+                if features.perceptual_hash is not None and (features.contrast or 0) >= 2:
                     near = [
                         row
                         for row in by_phash.get(features.perceptual_hash, [])
                         + pending_by_phash.get(features.perceptual_hash, [])
-                        if existing is None or str(row["id"]) != str(existing["id"])
+                        if (existing is None or str(row["id"]) != str(existing["id"]))
+                        and features.difference_hash not in {None, "", "0000000000000000", "ffffffffffffffff"}
+                        and row.get("difference_hash") == features.difference_hash
+                        and (row.get("contrast") or 0) >= 2
                     ]
+                    near.sort(key=lambda row: str(row["relative_path"]))
                 duplicate_source = eligible_exact[0] if eligible_exact else (near[0] if near else None)
                 inherited = bool(eligible_exact)
                 if existing is not None:
@@ -485,6 +531,8 @@ class PhotoRepository:
                 pending = {
                     "id": photo_id,
                     "relative_path": item.relative_path,
+                    "difference_hash": features.difference_hash,
+                    "contrast": features.contrast,
                     "duplicate_group_id": duplicate_group,
                 }
                 pending_by_hash.setdefault(features.sha256, []).append(pending)
@@ -947,6 +995,21 @@ class PhotoRepository:
             invalidate_score_population_cache()
         return results
 
+    def retryable_thumbnails(self, library_id: str, scan_id: str) -> set[str]:
+        """One indexed lookup per scan. Never rebuild intentionally absent previews."""
+        with self.database.session() as connection:
+            rows = connection.execute(
+                """SELECT DISTINCT photo_id FROM scan_errors
+                   WHERE scan_id=(
+                       SELECT id FROM scan_runs
+                       WHERE library_id=? AND id<>? AND mode!='metadata-only'
+                       ORDER BY started_at DESC LIMIT 1
+                   ) AND stage='thumbnail' AND retryable=1 AND photo_id IS NOT NULL
+                   LIMIT 5000""",
+                (library_id, scan_id),
+            )
+            return {str(row[0]) for row in rows}
+
     def record_scan_errors(self, scan_id: str, errors: Sequence[dict]) -> None:
         if not errors:
             return
@@ -1053,7 +1116,7 @@ class PhotoRepository:
                 reconciliation = "applied"
                 if marked:
                     self._mark_library_ranking_dirty(connection, str(scan["library_id"]), now)
-            if status == "completed" and int(counts.get("failed", 0)) > 0:
+            if status == "completed" and any(int(counts.get(k, 0)) > 0 for k in ("failed", "unsupported_raw", "unsupported_images")):
                 status = "completed_with_warnings"
                 warning_code = "SCAN-PHOTO-WARNINGS"
             connection.execute(
@@ -1808,8 +1871,7 @@ class PhotoRepository:
 
     def eligible_photo_ids(self, *, limit: int | None = None, include_all_active: bool = False) -> list[str]:
         where = "p.lifecycle_status='active' AND p.local_features_status='complete' AND COALESCE(p.never_upload,0)=0"
-        if not include_all_active:
-            where += " AND p.eligible=1 AND p.exclusion_status IN ('eligible','manually_restored')"
+        where += " AND " + (PRIVACY_SQL if include_all_active else AI_ELIGIBLE_SQL)
         # Advance through pending photos on successive bounded runs. Technical
         # quality is a gate, not a permanent top-N admission score for the AI.
         query = f"""SELECT p.id FROM photos p WHERE {where}
@@ -1827,9 +1889,7 @@ class PhotoRepository:
     def count_active_eligible(self) -> int:
         with self.database.session() as connection:
             row = connection.execute(
-                "SELECT COUNT(*) FROM photos WHERE lifecycle_status='active' AND eligible=1 "
-                "AND COALESCE(never_upload,0)=0 AND exclusion_status "
-                "IN ('eligible','manually_restored')"
+                f"SELECT COUNT(*) FROM photos p WHERE p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL}"
             ).fetchone()
         return int(row[0] or 0)
 
@@ -1861,7 +1921,8 @@ class PhotoRepository:
                 active.update(
                     str(row["sha256"]).casefold()
                     for row in connection.execute(
-                        f"SELECT DISTINCT sha256 FROM photos WHERE sha256 IN ({placeholders})",  # noqa: S608
+                        f"SELECT DISTINCT sha256 FROM photos WHERE sha256 IN ({placeholders}) "  # noqa: S608
+                        "AND lifecycle_status NOT IN ('deleted','archived')",
                         tuple(chunk),
                     ).fetchall()
                 )
@@ -1877,9 +1938,8 @@ class PhotoRepository:
                 allowed.update(
                     str(row["id"])
                     for row in connection.execute(
-                        f"SELECT id FROM photos WHERE lifecycle_status='active' AND eligible=1 "
-                        f"AND COALESCE(never_upload,0)=0 AND exclusion_status "
-                        f"IN ('eligible','manually_restored') AND id IN ({placeholders})",  # noqa: S608
+                        f"SELECT id FROM photos p WHERE p.lifecycle_status='active' AND {AI_ELIGIBLE_SQL} "
+                        f"AND p.id IN ({placeholders})",  # noqa: S608
                         tuple(chunk),
                     ).fetchall()
                 )
@@ -1891,8 +1951,7 @@ class PhotoRepository:
         """完整照片庫模式以年份或第一層資料夾拆成可暫停／續跑的既有工作。"""
         where = ("p.lifecycle_status='active' AND COALESCE(p.never_upload,0)=0 "
                  "AND EXISTS (SELECT 1 FROM libraries l WHERE l.id=p.library_id AND l.enabled=1)")
-        if not include_all_active:
-            where += " AND p.eligible=1 AND p.exclusion_status IN ('eligible','manually_restored')"
+        where += " AND " + (PRIVACY_SQL if include_all_active else AI_ELIGIBLE_SQL)
         remaining = max(0, min(int(limit), 100_000))
         with self.database.session() as connection:
             if scope_info is not None:
@@ -1921,8 +1980,7 @@ class PhotoRepository:
         for row in rows:
             if identities is not None:
                 sha = row["sha256"]
-                reason = ("missing_identity" if not sha else "screenshot" if is_confirmed_screenshot(row)
-                          else "duplicate" if sha in seen else None)
+                reason = ("missing_identity" if not sha else "duplicate" if sha in seen else None)
                 if reason:
                     if skipped is not None:
                         skipped[reason] = skipped.get(reason, 0) + 1
@@ -2188,6 +2246,17 @@ class PhotoRepository:
             )
             return True
 
+    def renew_ai_cache_reservation(self, cache_key: str, owner_id: str, lease_seconds: int) -> bool:
+        """Extend only the current owner under the paid operation lock."""
+        with self.database.transaction() as connection:
+            now = datetime.now(timezone.utc)
+            until = now + timedelta(seconds=max(5, lease_seconds))
+            return connection.execute(
+                "UPDATE ai_cache_reservations SET lease_until=?,updated_at=? "
+                "WHERE cache_key=? AND owner_id=? AND status='reserved'",
+                (until.isoformat(), now.isoformat(), cache_key, owner_id),
+            ).rowcount == 1
+
     def finish_ai_cache_reservation(self, cache_key: str, owner_id: str, *, error: str | None = None) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self.database.session() as connection:
@@ -2323,7 +2392,8 @@ class PhotoRepository:
         """Toggle model-upload privacy without changing display or saved analysis."""
 
         now = datetime.now(timezone.utc).isoformat()
-        with self.database.transaction() as connection:
+        # Coordinate with Batch transport before opening the write transaction.
+        with self.database.operation_lock("batch-upload-privacy"), self.database.transaction() as connection:
             row = connection.execute(
                 "SELECT id,never_upload,never_display FROM photos WHERE id=?", (photo_id,)
             ).fetchone()
@@ -2488,7 +2558,17 @@ class PhotoRepository:
     def score_population(self, library_id: str | None = None) -> list[float]:
         """Pure read of active, eligible Vision v4/v5 semantic scores for one library."""
         global _SCORE_POPULATION_CACHE
-        cache_key = f"{self.database.path}:{library_id or 'all'}"
+        # Observe changes by other workers without opening an extra SQLite reader.
+        def file_revision(path: Path):
+            try:
+                info = path.stat()
+                return info.st_ino, info.st_size, info.st_mtime_ns
+            except OSError:
+                return None
+
+        path = Path(self.database.path)
+        revision = (file_revision(path), file_revision(Path(str(path) + "-wal")))
+        cache_key = f"{path}:{library_id or 'all'}:{revision}"
         now = time.monotonic()
         with _SCORE_POPULATION_LOCK:
             if (

@@ -1,5 +1,7 @@
 # NAS 一鍵追蹤 latest 與安全更新 InkTime Docker
 
+> 注意：直接部署未指定版本的 Compose 會在重新拉取時跟隨可變的 `latest`，同一份設定可能取得不同程式及資料庫遷移。需要固定版本時，使用 Release 安裝包附的版本設定或以 `INKTIME_IMAGE_REF` 指定完整映像 digest。更新前保留可還原的資料備份。
+
 從 NAS 初次部署、Web 首張 Release 到 ESP32 配對與顯示驗收，請先看[完整上線指南](PRODUCTION_DEPLOYMENT_GUIDE_ZH_TW.md)。
 
 使用共用唯讀照片庫、處理十萬張照片與重新安裝前，請完成[首次使用 Checklist](../getting-started/FIRST_USE_CHECKLIST_ZH_TW.md)。每次新版本映像發布成功後，GitHub Release 會提供 `inktime-nas-vX.Y.Z.zip` 安裝包，內含 Compose、已指定版本的 `.env.example`、Checklist 與映像 digest；NAS 不需要 clone 原始碼或自行 build。解壓、填妥環境檔後即可 pull／部署。需要固定版本時使用 `INKTIME_IMAGE_TAG=vX.Y.Z`；下方 `latest` 是另外可選的一鍵追蹤方式。
@@ -31,6 +33,8 @@ main 上的程式碼
 
 每次發布會產生 `linux/amd64` 與 `linux/arm64` 映像、Commit SHA Tag、OCI metadata 與 provenance attestation。映像另帶 `io.inktime.nas-deployment-contract` 標籤；更新器會在 pull 後、重建容器前，與 Repository 內唯一的 `nas-deployment-contract.version` 比對，不相容就停止。目前 NAS fail-closed mount／recovery 邊界是 deployment contract `3`，不可與 contract `2` 部署檔靜默混用。Intel N100／一般 x86 NAS 使用 `amd64`；ARM NAS 使用 `arm64`，Docker 會自動選擇正確架構。
 
+發布流程會比對主分支同一個 Commit 的 CI 證據。GitHub Release 同時標示驗證模式與執行紀錄。 `full` 執行完整驗證，`impact` 執行影響範圍檢查並可用於一般發布；指定完整驗收的版本須確認同版紀錄為 `full`。
+
 ## 2. 維護者建立版本
 
 先確認變更已合併、`origin/main` 是要發布的版本，而且 Hosted CI 已成功。不要對尚未合併的功能分支建立正式 Tag。
@@ -58,7 +62,7 @@ docker login ghcr.io -u YOUR_GITHUB_USERNAME
 
 ## 3. NAS 首次設定（只做一次）
 
-UGREEN Compose 專案的一鍵方式需要準備 Compose 設定與它使用的 `.env`。`scripts/update_nas.sh` 另外需要 Docker Engine 24+、Compose v2、`realpath`、`flock` 及主機 Python 3（3.8 以上）。更新器會在建立鎖及復原目錄前，以 Linux 掛載資訊確認資料目錄與原始圖庫彼此獨立。首次取得本專案只需一次。
+UGREEN Compose 專案的一鍵方式需要準備 Compose 設定與它使用的 `.env`。`scripts/update_nas.sh` 另外需要 Docker Engine 24+、Compose v2、`realpath`、`flock` 及主機 Python 3.11 以上。請使用該版本完整原始碼，更新器會匯入 `inktime.app.core.preflight`。更新器會在建立鎖及復原目錄前，以 Linux 掛載資訊確認資料目錄與原始圖庫彼此獨立。首次取得本專案只需一次。
 
 ```bash
 git clone https://github.com/steven87090799/InkTime.git
@@ -180,7 +184,7 @@ sudo ./scripts/update_nas.sh v1.2.2
 | `NAS-UPDATE-004` | `.env.nas` 仍有 `/CHANGE_ME` 或範例網域，替換後再執行。 |
 | `NAS-UPDATE-PATH-*` | 路徑不存在、不是 canonical、使用 symlink、不可讀／寫，或 data/photos 相同或巢狀；修正 host 目錄，不要建立替身空目錄。 |
 | `NAS-UPDATE-MARKER-*` | 首次未用 `--initialize`、marker 損壞或路徑改變；先人工確認 root，只有真實搬移才使用 `--accept-path-change`。 |
-| `NAS-UPDATE-CONTRACT-001`／`NAS-UPDATE-MARKER-006` | 映像、本機部署檔或既有 marker 契約不同；同步同一 Release 的四份部署檔，人工核對後以 `--accept-path-change` 接受契約更新，或改用相容 Tag。 |
+| `NAS-UPDATE-CONTRACT-001`／`NAS-UPDATE-MARKER-006` | 映像、本機部署檔或既有 marker 契約不同；同步同一 Release 的完整原始碼與部署檔，人工核對後以 `--accept-path-change` 接受契約更新，或改用相容 Tag。 |
 | `NAS-UPDATE-IDENTITY-001` | Compose resolved data、photos、Tag 或 image identity 與 updater 已驗證值不同；檢查同版 `.env.nas`／Compose／updater，勿繞過更新器。 |
 | `NAS-UPDATE-RECOVERY-*`／`NAS-RECOVERY-*` | 唯讀 SQLite snapshot、source／destination mount、Session Key 或 metadata 驗證失敗；既有容器尚未被替換，修正安全前置條件後再更新，不可改用 RW fallback。 |
 | `NAS-UPDATE-LOCK-002` | 另一個更新程序持有相同 data root 的 lock；等待該程序結束，不要刪 lock file。 |

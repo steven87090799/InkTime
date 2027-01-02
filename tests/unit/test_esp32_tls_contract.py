@@ -46,6 +46,9 @@ def test_trusted_lan_http_is_strictly_rfc1918_and_https_remains_verified():
     assert "secure_client_.setCACert(effective_ca_pem_.c_str());" in transport
     assert "const String ca = effectiveCa(ca_pem_);" not in transport
     assert "setInsecure" not in transport
+    for check in ("ca_istrue", "MBEDTLS_X509_KU_KEY_CERT_SIGN", "mbedtls_x509_time_is_past",
+                  "mbedtls_x509_time_is_future", "crt = crt->next"):
+        assert check in transport
 
 
 def test_device_save_reports_nvs_write_and_readback_failures_before_restart():
@@ -127,7 +130,7 @@ def test_portal_normalizes_lan_origin_and_keeps_tls_ca_advanced_only():
 def test_ap_password_is_eight_random_digits_and_shared_by_every_surface():
     firmware = FIRMWARE.read_text(encoding="utf-8")
     generator = firmware[
-        firmware.index("static String randomApPassword()") : firmware.index("static void clearConfigNVS")
+        firmware.index("static String randomApPassword()") : firmware.index("static bool clearConfigNVS")
     ]
     portal = firmware[
         firmware.index("void startConfigPortal()") : firmware.index("bool runUsbServiceMode")

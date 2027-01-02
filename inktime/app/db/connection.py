@@ -110,6 +110,16 @@ class ManagedConnection(sqlite3.Connection):
             if keyword_match is None:
                 return True
             keyword = keyword_match.group(1).upper()
+            if keyword == "BEGIN" and re.fullmatch(
+                r"BEGIN(?:\s+DEFERRED)?(?:\s+TRANSACTION)?\s*;?", statement.strip(), re.I
+            ):
+                # Deferred snapshots do not write. DML still takes the writer lock.
+                continue
+            if keyword in {"COMMIT", "ROLLBACK"} and re.fullmatch(
+                r"(?:COMMIT|ROLLBACK)(?:\s+TRANSACTION)?\s*;?", statement.strip(), re.I
+            ):
+                # Write transactions already hold the lock until SQLite exits.
+                continue
             if keyword in _WRITE_KEYWORDS:
                 return True
             if keyword == "WITH":
@@ -306,6 +316,9 @@ class Database:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA wal_autocheckpoint = 1000")
+        # Limit retained space after reset. A live reader may still pin the WAL.
+        connection.execute("PRAGMA journal_size_limit = 67108864")
         # Paid-operation checkpoints and accepted analysis must survive power loss.
         # FULL syncs each WAL commit; NORMAL may lose recently committed rows.
         connection.execute("PRAGMA synchronous = FULL")
@@ -416,17 +429,17 @@ class Database:
         return lock
 
     @contextmanager
-    def operation_lock(self, name: str):
+    def operation_lock(self, name: str, *, shared: bool = False):
         """Serialize controls with external submissions without holding SQLite open."""
         if not re.fullmatch(r"[a-z0-9-]+", name):
             raise ValueError("invalid database operation lock name")
         lock_path = Path(f"{self.path}.{name}.lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+b") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             yield
 
-    def try_acquire_operation_lock(self, name: str) -> IO[bytes] | None:
+    def try_acquire_operation_lock(self, name: str, *, shared: bool = False) -> IO[bytes] | None:
         """Try to acquire a database-scoped cross-process maintenance lock.
 
         Callers that lose the race return immediately and let the lock holder
@@ -440,7 +453,8 @@ class Database:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock = lock_path.open("a+b")
         try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lock.fileno(), mode | fcntl.LOCK_NB)
         except BlockingIOError:
             lock.close()
             return None

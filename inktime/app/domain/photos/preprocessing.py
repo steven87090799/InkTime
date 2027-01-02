@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import math
+import re
+from numbers import Rational
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,7 @@ from inktime.app.domain.rendering.composition import (
     analyze_crop_focus,
 )
 from inktime.app.domain.rendering.composition import evaluate_e6_suitability
-from inktime.app.domain.photos.dates import materialized_capture_fields, parse_photo_datetime
+from inktime.app.domain.photos.dates import parse_photo_datetime
 
 from inktime.app.domain.photos.formats import MAX_SOURCE_EDGE, MAX_SOURCE_PIXELS, bounded_rgb, safe_image_open
 
@@ -22,7 +24,18 @@ _DCT_COS = tuple(
     for frequency in range(8)
 )
 _EXIF_JSON_MAX_BYTES = 64 * 1024
-_EXIF_BYTES_MAX = 1024
+# Store capture and rendering metadata only. Do not copy arbitrary private
+# tags, owner names, serials, embedded thumbnails or free-form comments.
+_CAPTURE_TAGS = frozenset({
+    "DateTimeOriginal", "DateTime", "DateTimeDigitized", "Orientation", "Software",
+    "OffsetTime", "OffsetTimeOriginal", "OffsetTimeDigitized", "SubsecTime",
+    "SubsecTimeOriginal", "SubSecTime", "SubSecTimeOriginal", "Make", "Model",
+    "LensMake", "LensModel", "FNumber", "ExposureTime", "FocalLength", "Flash",
+    "FocalLengthIn35mmFilm", "ISOSpeedRatings", "PhotographicSensitivity", "ISOSpeed",
+    "ExposureProgram", "ExposureMode", "ExposureBiasValue", "MeteringMode",
+    "WhiteBalance", "ColorSpace", "ApertureValue", "ShutterSpeedValue",
+    "ExifImageWidth", "ExifImageHeight", "ImageWidth", "ImageLength",
+})
 
 
 @dataclass(frozen=True)
@@ -121,7 +134,6 @@ def _blur_variance(image: Image.Image) -> float:
 
 
 def _gps_coordinate(values, reference, *, latitude: bool) -> float | None:
-    import math
 
     try:
         if isinstance(reference, bytes):
@@ -145,20 +157,56 @@ def _gps_coordinate(values, reference, *, latitude: bool) -> float | None:
 def _safe_exif_json(values: dict[str, Any]) -> str:
     """Bound EXIF before it reaches SQLite; binary values are never persisted."""
     safe: dict[str, Any] = {}
-    for key in sorted(values):
+    for key in sorted(_CAPTURE_TAGS.intersection(values)):
         value = values[key]
-        if isinstance(value, bytes):
-            safe[key] = (
-                {"type": "bytes", "length": len(value)} if len(value) > _EXIF_BYTES_MAX else value.hex()
-            )
+        if isinstance(value, str):
+            safe[key] = value[:4096]
+        elif isinstance(value, (int, float)) or isinstance(value, Rational):
+            safe[key] = str(value)[:4096]
         else:
-            text = str(value)
-            safe[key] = text[:4096]
-        encoded = json.dumps(safe, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(encoded) > _EXIF_JSON_MAX_BYTES:
-            safe.pop(key)
-            break
-    return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+            continue
+    if values.get("gps") == "[已擷取；診斷包會遮蔽精確座標]":
+        safe["gps"] = values["gps"]
+    while safe:
+        encoded = json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) <= _EXIF_JSON_MAX_BYTES:
+            return encoded
+        safe.popitem()
+    return "{}"
+
+
+def exif_for_display(raw: object) -> str:
+    """Apply the same allowlist to old EXIF without rewriting photo history."""
+    if not isinstance(raw, str) or not raw or len(raw) > 4 * _EXIF_JSON_MAX_BYTES:
+        return "{}"
+    try:
+        values = json.loads(raw)
+    except (ValueError, RecursionError):
+        return "{}"
+    return _safe_exif_json(values) if isinstance(values, dict) else "{}"
+
+
+def _capture_time(tags: dict[str, Any]) -> tuple[str | None, str]:
+    """Keep each timestamp with its own fraction and offset, in local wall time."""
+    status = "missing"
+    for suffix in ("Original", ""):
+        raw = tags.get("DateTime" + suffix)
+        if not raw:
+            continue
+        parsed_captured = parse_photo_datetime(str(raw))
+        if parsed_captured is None:
+            status = "invalid"
+            continue
+        fraction = str(tags.get("SubsecTime" + suffix)
+                       or tags.get("SubSecTime" + suffix) or "").strip()
+        if re.fullmatch(r"[0-9]+", fraction):
+            parsed_captured = parsed_captured.replace(microsecond=int(fraction[:6].ljust(6, "0")))
+        captured_at = parsed_captured.isoformat()
+        offset = str(tags.get("OffsetTime" + suffix) or "").strip()
+        if parsed_captured.tzinfo is None and re.fullmatch(r"[+-](?:0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00", offset):
+            captured_at += offset
+        return captured_at, "valid"
+    return None, status
 
 
 class PhotoPreprocessor:
@@ -182,14 +230,16 @@ class PhotoPreprocessor:
             original_width, original_height = opened.size
             exif = opened.getexif()
             exif_named = {
-                ExifTags.TAGS.get(key, str(key)): value for key, value in exif.items() if key != 34853
+                ExifTags.TAGS[key]: exif[key] for key in exif if ExifTags.TAGS.get(key) in _CAPTURE_TAGS
             }
             try:
                 exif_detail = exif.get_ifd(34665)
             except (AttributeError, KeyError, TypeError):
                 exif_detail = {}
             for key, value in exif_detail.items():
-                exif_named.setdefault(ExifTags.TAGS.get(key, str(key)), value)
+                tag = ExifTags.TAGS.get(key)
+                if tag in _CAPTURE_TAGS:
+                    exif_named.setdefault(tag, value)
             gps_raw = exif.get_ifd(34853) if include_metadata and exif and 34853 in exif else {}
             gps = {ExifTags.GPSTAGS.get(key, str(key)): value for key, value in gps_raw.items()}
             lat = (
@@ -202,24 +252,23 @@ class PhotoPreprocessor:
                 if include_metadata
                 else None
             )
-            captured = (
-                exif_named.get("DateTimeOriginal") or exif_named.get("DateTime") if include_metadata else None
-            )
             if lat is None or lon is None:
                 lat = lon = None
-            captured_at = None
-            capture_date_status = "missing"
-            if captured:
-                parsed_captured = parse_photo_datetime(str(captured))
-                if parsed_captured is not None:
-                    captured_at = parsed_captured.isoformat()
-                _captured_date, _month_day, capture_date_status = materialized_capture_fields(
-                    str(captured), warn=False
-                )
-            orientation = int(opened.info.get("original_orientation") or exif.get(274, 1) or 1)
-            camera_make = str(exif_named.get("Make", "")).strip() or None
-            camera_model = str(exif_named.get("Model", "")).strip() or None
-            lens_model = str(exif_named.get("LensModel", "")).strip() or None
+            captured_at, capture_date_status = _capture_time(exif_named) if include_metadata else (None, "missing")
+            try:
+                orientation = int(opened.info.get("original_orientation") or exif.get(274, 1) or 1)
+            except (ValueError, TypeError, OverflowError):
+                orientation = 1
+            if orientation not in range(1, 9):
+                orientation = 1
+
+            def camera_label(key: str) -> str | None:
+                value = exif_named.get(key)
+                return (value[:256].strip() or None) if isinstance(value, str) else None
+
+            camera_make = camera_label("Make")
+            camera_model = camera_label("Model")
+            lens_model = camera_label("LensModel")
             width, height = (
                 (original_height, original_width)
                 if orientation in {5, 6, 7, 8} and original_format not in {"TIFF", "HEIF"}

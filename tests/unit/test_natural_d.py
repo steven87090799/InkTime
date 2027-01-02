@@ -96,8 +96,8 @@ def test_natural_d_retains_other_panel_native_codes(profile, allowed, size):
 def test_natural_d_release_records_actual_calibration_and_fixed_recipe(tmp_path):
     publisher = AtomicReleasePublisher(tmp_path / "releases")
     manifest = publisher.publish(
-        [("synthetic-photo", Image.new("RGB", (8, 8), (225, 177, 133)))],
-        profile_key="gdep073e01_6c", dither="natural_d", width=8, height=8,
+        [("synthetic-photo", Image.new("RGB", (480, 800), (225, 177, 133)))],
+        profile_key="gdep073e01_6c", dither="natural_d", width=480, height=800,
         dither_strength=0, color_distance="oklab", activate=False,
     )
     assert manifest["dither_strength"] == 1

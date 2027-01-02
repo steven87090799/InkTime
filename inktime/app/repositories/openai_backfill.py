@@ -108,7 +108,7 @@ class OpenAIBackfillRepository(AnalysisBackfillRepository):
         ).fetchone()[0] == 2 and connection.execute(
             "SELECT 1 FROM openai_backfill_control WHERE id=1 AND pause_kind IS NULL "
             "AND NOT EXISTS(SELECT 1 FROM settings WHERE key='analysis.execution_mode' "
-            "AND json_extract(value_json,'$') IN ('disabled','local_only'))"
+            "AND json_extract(value_json,'$') NOT IN ('automatic_ai','seasonal_ai'))"
         ).fetchone() is not None
 
     def active_jobs(self):

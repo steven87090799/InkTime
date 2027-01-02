@@ -10,6 +10,7 @@ import threading
 from uuid import uuid4
 from typing import Any, Callable
 
+from inktime.app.repositories.analysis_eligibility import content_only_exclusion
 from inktime.app.core.paths import safe_join
 from inktime.app.core.logging import log_event
 from inktime.app.domain.jobs.failure_policy import JobConfigurationError
@@ -66,6 +67,10 @@ from inktime.app.services.usage_tracking import record_failed_unknown_usage
 from inktime.app.services.usage_periods import usage_periods
 
 
+
+
+class CacheReservationLost(TimeoutError):
+    """Another worker owns this request. Do not fall back to another provider."""
 
 
 class AnalysisDisabledError(RuntimeError):
@@ -425,6 +430,12 @@ class PhotoAnalysisService:
             (execution_policy or {}).get("execution_mode")
             or (execution_mode(self.settings) if self.settings is not None else "automatic_ai")
         )
+        if self.settings is not None and hasattr(self.settings, "get_many"):
+            live = execution_mode(self.settings.get_many(
+                ["analysis.execution_mode", "analysis.ai_mode", "analysis.prefilter_enabled"], fresh=True,
+            ))
+            if not (permits_manual_ai(live) if force_ai else permits_automatic_ai(live)):
+                return False
         if force_ai:
             return permits_manual_ai(execution)
         if not permits_automatic_ai(execution):
@@ -833,6 +844,7 @@ class PhotoAnalysisService:
         provider_prompt_contract_sha256: str | None = None,
         analysis_spec: dict | None = None,
         force_recompute: bool = False,
+        manual_request: bool = False,
         _excluded_providers: set[str] | None = None,
         _trace_id: str | None = None,
     ) -> tuple[dict, str, float, bool, str, str, str, str, Usage, int, str | None]:
@@ -874,13 +886,36 @@ class PhotoAnalysisService:
         selected_revision = str(getattr(selected_channel, "analysis_revision", "") or "")
         if selected_revision:
             fingerprint_material["selected_provider_analysis_revision"] = selected_revision
-        schema_version = 5 if prompt_version.startswith("photo-analysis-v5-") else SCHEMA_VERSION
-        request_fingerprint = fingerprint(
-            {
-                **fingerprint_material,
-                "schema_version": schema_version,
+        if analysis_spec is not None:
+            schema_version = int(analysis_spec.get("schema_version") or 5)
+        else:
+            schema_version = 5 if prompt_version.startswith("photo-analysis-v5-") else SCHEMA_VERSION
+        if schema_version not in {5, SCHEMA_VERSION}:
+            raise ValueError("分析計畫的 Schema 版本不支援")
+        request_fingerprint = fingerprint({**fingerprint_material, "schema_version": schema_version})
+        if not provider_prompt_contract_sha256 and analysis_spec is not None:
+            legacy_controls = {
+                "scoring_rules": analysis_spec.get("scoring_rules_sha256") or analysis_spec.get("scoring_rules"),
+                "caption_controls": caption_controls or analysis_spec.get("caption_controls"),
+                "provider_revision": analysis_spec.get("provider_behavior_revision"),
             }
-        )
+            if any(legacy_controls.values()):
+                # Never strand an already paid response on its original key.
+                original_key = request_fingerprint
+                if not force_recompute and (
+                    self.photos.get_ai_cache(
+                        content_sha256=content_sha256, provider=actual_provider, model_name=model,
+                        prompt_version=prompt_version, schema_version=schema_version,
+                        schema_kind=schema_kind, vision_request_fingerprint=original_key,
+                    ) is not None or BillableOperationRepository(self.photos.database).check_retry(
+                        content_sha256, original_key, reuse_completed=True, job_id=job_id,
+                    )
+                ):
+                    raise SavedModelResultAvailableError("舊版分析有付費紀錄，先復原原始回覆")
+                request_fingerprint = fingerprint({
+                    **fingerprint_material, "schema_version": schema_version,
+                    "legacy_controls": legacy_controls,
+                })
         cache_schema_kind = schema_kind
         cache_schema_version = schema_version
         vision_json = canonical_json(vision_input)
@@ -1035,6 +1070,8 @@ class PhotoAnalysisService:
             # The only owner generates a JPEG, after both cache checks.
             with image_factory() as image:
                 result, raw, cost, usage, latency, checkpoint_reused = self._perform_uncached_model_call(
+                    cache_reader=get_cache, fresh_generation=is_force_generation,
+                    reservation=(cache_key, owner_id, reservation_lease_seconds),
                     provider=provider,
                     selected_channel=selected_channel,
                     image=image,
@@ -1061,10 +1098,14 @@ class PhotoAnalysisService:
                     trace_id=trace_id,
                     reuse_completed=not force_recompute,
                     operation_context={
+                        "manual_request": manual_request,
                         "analysis_fingerprint": analysis_fingerprint,
                         "analysis_spec_json": canonical_json(analysis_spec) if analysis_spec is not None else None,
                     },
                 )
+        except CacheReservationLost as exc:
+            self._trace_write("complete_run", trace_id, status="FAILED", error_message=str(exc))
+            raise
         except Exception as exc:
             self.photos.finish_ai_cache_reservation(cache_key, owner_id, error=str(exc))
             if getattr(exc, "code", None) == SavedModelResultAvailableError.code and request_definitely_not_sent(exc):
@@ -1138,6 +1179,7 @@ class PhotoAnalysisService:
                     provider_prompt_contract_sha256=provider_prompt_contract_sha256,
                     analysis_spec=analysis_spec,
                     force_recompute=force_recompute,
+                    manual_request=manual_request,
                     _excluded_providers=excluded,
                     _trace_id=trace_id,
                 )
@@ -1170,8 +1212,16 @@ class PhotoAnalysisService:
             trace_id,
         )
 
-    def _perform_uncached_model_call(self, **kwargs):
+    def _perform_uncached_model_call(self, *, cache_reader=None, fresh_generation=None, reservation=None, **kwargs):
         with self.photos.database.operation_lock(paid_operation_lock_name(kwargs["content_sha256"])):
+            # A previous owner can finish while this caller waits for the paid lock.
+            # Recheck here even on force, using the generation seen before waiting.
+            if cache_reader is not None and fresh_generation is not None:
+                latest = cache_reader()
+                if latest is not None and fresh_generation(latest):
+                    return validate_analysis_result(latest["result"]), str(latest["raw_json"]), 0.0, Usage(), 0, True
+            if reservation is not None and not self.photos.renew_ai_cache_reservation(*reservation):
+                raise CacheReservationLost("AI-CACHE-001 其他工作已接手，未再次送出照片")
             return self._perform_uncached_model_call_locked(**kwargs)
 
     def _perform_uncached_model_call_locked(
@@ -1695,9 +1745,10 @@ class PhotoAnalysisService:
             )
             return {"analysis": result, "stage": "local", "_actual_cost": 0}
 
-        if not bool(photo["eligible"]) or str(photo["exclusion_status"] or "") in {
+        content_candidate = content_only_exclusion(photo)
+        if not content_candidate and (not bool(photo["eligible"]) or str(photo["exclusion_status"] or "") in {
             "auto_excluded", "manually_excluded"
-        }:
+        }):
             result = validate_analysis_result(
                 self._prefilter_result(
                     photo, policy_settings=plan_prefilter, schema_version=plan_schema_version,
@@ -1741,17 +1792,13 @@ class PhotoAnalysisService:
         if provider_error is not None:
             raise provider_error
 
-        confirmed_screenshot = is_confirmed_screenshot(photo)
-        prefiltered = (
-            None
-            if (force_ai or self.settings is None) and not confirmed_screenshot
-            else self._prefilter_result(
-                photo, policy_settings=plan_prefilter, schema_version=plan_schema_version,
-            )
-        )
-        if prefiltered is not None:
-            prefilter_evaluation = self.prefilter_snapshot(photo, policy_settings=plan_prefilter)
-            result = validate_analysis_result(prefiltered)
+        prefilter_evaluation = self.prefilter_snapshot(photo, policy_settings=plan_prefilter)
+        classify_content = content_candidate or prefilter_evaluation["primary_reason"] == "screenshot"
+        if (not force_ai and self.settings is not None and prefilter_evaluation["excluded"]
+                and not (classify_content and self._allow_ai_for_photo(
+                    photo_id, force_ai=False, execution_policy=execution_policy, job_id=job_id,
+                ))):
+            result = validate_analysis_result(self._local_result(photo, schema_version=plan_schema_version))
             raw = json.dumps(result, ensure_ascii=False)
             result = self._save_result(
                 photo_id=photo_id,
@@ -1818,6 +1865,7 @@ class PhotoAnalysisService:
                 result, raw, cost, cache_hit, actual_provider, actual_model, request_fingerprint,
                 input_spec_json, _usage, _latency, ai_trace_id,
             ) = self._model_call(
+                manual_request=force_ai,
                 provider=provider,
                 image_factory=lambda: self.thumbnails.acquire_for_use(
                     source, sha, image_max_side, verify_source=True, source_verification=source_verification,

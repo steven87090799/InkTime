@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import json
 import logging
+import os
 import re
 import sqlite3
+import tempfile
 import time
 from urllib.parse import urlparse
 
@@ -2951,6 +2954,20 @@ MIGRATIONS = (
                  AND NOT EXISTS(SELECT 1 FROM openai_budget_receipts WHERE usage_id=u.id)""",
         ),
     ),
+    Migration(
+        85,
+        "分析分頁索引及錯誤活動時鐘保護",
+        (
+            """CREATE TRIGGER error_clock_singleton BEFORE INSERT ON error_activity_clock
+               WHEN EXISTS(SELECT 1 FROM error_activity_clock)
+               BEGIN SELECT RAISE(ABORT,'error_activity_clock already initialized'); END""",
+            """CREATE TRIGGER error_clock_preserve BEFORE DELETE ON error_activity_clock
+               BEGIN SELECT RAISE(ABORT,'error_activity_clock is required'); END""",
+            "CREATE INDEX idx_photos_analysis_page ON photos("
+            "never_upload,lifecycle_status,-COALESCE(local_candidate_score,-1),COALESCE(captured_at,created_at),id) "
+            "WHERE local_features_status='complete'",
+        ),
+    ),
 )
 
 
@@ -3047,15 +3064,25 @@ def backup_database(database: Database, backup_dir: Path) -> Path | None:
         event="migration_backup_started",
         phase="backup",
     )
-    source = sqlite3.connect(database.path)
-    target = sqlite3.connect(destination)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".pre-migration-", suffix=".tmp", dir=backup_dir)
+    os.close(descriptor)
+    temporary = Path(temporary_name)
     try:
-        source.backup(target)
-        if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise MigrationError("升級前備份完整性檢查失敗")
+        with closing(sqlite3.connect(database.path)) as source, closing(sqlite3.connect(temporary)) as target:
+            source.backup(target)
+            if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise MigrationError("升級前備份完整性檢查失敗")
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        # Expose only verified data, without overwriting a previous recovery point.
+        os.link(temporary, destination)
     finally:
-        target.close()
-        source.close()
+        temporary.unlink(missing_ok=True)
+    directory_fd = os.open(backup_dir, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
     log_event(
         LOGGER,
         logging.INFO,
@@ -3619,45 +3646,50 @@ def _assert_no_unfinished_migration(database: Database) -> None:
         with database.transaction(operation="migration_recovery") as connection:
             if not _table_exists(connection, "migration_history"):
                 return
-            unfinished = connection.execute(
+            rows = connection.execute(
                 """
                 SELECT id,schema_version,migration_name,backup_path
                 FROM migration_history
                 WHERE migration_status='running'
-                ORDER BY id DESC LIMIT 1
+                ORDER BY id
                 """
-            ).fetchone()
-            if unfinished is None:
+            ).fetchall()
+            if not rows:
                 return
-            migration = next(
-                (
-                    candidate
-                    for candidate in MIGRATIONS
-                    if candidate.version == int(unfinished["schema_version"])
-                ),
-                None,
-            )
-            committed = connection.execute(
-                "SELECT name FROM schema_migrations WHERE version=?",
-                (unfinished["schema_version"],),
-            ).fetchone()
-            if (
-                migration is not None
-                and str(unfinished["migration_name"]) == migration.name
-                and committed is not None
-                and str(committed["name"]) == migration.name
-                and _migration_integrity_is_ok(connection)
-            ):
-                updated = connection.execute(
-                    """
-                    UPDATE migration_history
-                    SET migration_completed_at=?,migration_status='completed',error_message=NULL
-                    WHERE id=? AND migration_status='running'
-                    """,
-                    (_utc_now(), unfinished["id"]),
+            integrity_ok = _migration_integrity_is_ok(connection)
+            for unfinished in rows:
+                migration = next(
+                    (
+                        candidate
+                        for candidate in MIGRATIONS
+                        if candidate.version == int(unfinished["schema_version"])
+                    ),
+                    None,
                 )
-                if updated.rowcount == 1:
-                    return
+                committed = connection.execute(
+                    "SELECT name FROM schema_migrations WHERE version=?",
+                    (unfinished["schema_version"],),
+                ).fetchone()
+                if (
+                    migration is not None
+                    and str(unfinished["migration_name"]) == migration.name
+                    and committed is not None
+                    and str(committed["name"]) == migration.name
+                    and integrity_ok
+                ):
+                    updated = connection.execute(
+                        """
+                        UPDATE migration_history
+                        SET migration_completed_at=?,migration_status='completed',error_message=NULL
+                        WHERE id=? AND migration_status='running'
+                        """,
+                        (_utc_now(), unfinished["id"]),
+                    )
+                    if updated.rowcount == 1:
+                        continue
+                break
+            else:
+                return
     except MigrationError:
         raise
     except sqlite3.Error as exc:
@@ -3767,6 +3799,14 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
         legacy_seasonal = _draft_seasonal_migration(database)
         if legacy_seasonal:
             applied_versions = (applied_versions - {72}) | {74}
+        # Reject gaps and renamed migrations before applying any DDL. The two
+        # recognized draft layouts have their own explicit remapping below.
+        if applied_versions and not (legacy_natural_d or legacy_seasonal):
+            with database.session() as connection:
+                stored = dict(connection.execute("SELECT version,name FROM schema_migrations"))
+            expected = {m.version: m.name for m in MIGRATIONS if m.version <= max(applied_versions)}
+            if stored != expected:
+                raise MigrationError("MIGRATION-004 遷移歷史缺漏或名稱不符")
         has_pending_migrations = any(migration.version not in applied_versions for migration in MIGRATIONS)
         if not has_pending_migrations:
             log_event(
@@ -3883,6 +3923,7 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
                             ),
                         )
                         history_completed_in_transaction = True
+                    integrity_started = time.monotonic()
                     integrity = connection.execute("PRAGMA integrity_check").fetchone()
                     if integrity is None or str(integrity[0]) != "ok":
                         raise MigrationError(
@@ -3893,6 +3934,7 @@ def migrate(database: Database, backup_dir: Path | None = None) -> list[int]:
                         logging.DEBUG,
                         "Migration integrity check completed",
                         event="migration_integrity_check_completed",
+                        duration_ms=int((time.monotonic() - integrity_started) * 1000),
                         phase="integrity",
                         details={"schema_version": migration.version, "result": "ok"},
                     )

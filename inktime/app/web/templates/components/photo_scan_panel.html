@@ -22,6 +22,7 @@
       <label>照片資料夾（容器內路徑）<input name="root_path" value="{{ scan.root }}" required><small>NAS Docker 部署通常使用 /photos，對應 Compose 掛載的照片資料夾。</small></label>
       <label>掃描模式<select name="mode"><option value="incremental">增量（只處理新增或變更，建議）</option><option value="full">完整重算 Metadata 與本機特徵</option><option value="metadata-only">只補 Metadata</option><option value="local-features-only">只補本機特徵</option><option value="manual">手動增量</option></select></label>
       <label><input type="checkbox" name="build_thumbnails" checked> 為新增或變更照片建立 512px 本機縮圖</label>
+      <small>「只補 Metadata」預設略過建縮圖。需要更新的照片仍會核對完整檔案內容，避免沿用其他版本的分析結果。</small>
     </details>
     <button class="primary" {% if scan.active %}disabled{% endif %}>立即掃描照片</button>
   </form>

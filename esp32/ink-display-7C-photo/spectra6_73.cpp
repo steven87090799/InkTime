@@ -198,11 +198,20 @@ bool Spectra6_73::begin() {
   return true;
 }
 
-bool Spectra6_73::powerOff() {
+bool Spectra6_73::powerOff(uint32_t timeoutMs) {
   if (!sessionActive_) return true;
   sendCommand(0x02);
   sendData(0x00);
-  return transportOk_ && waitUntilReady();
+  if (!transportOk_) return false;
+  // Allow a delayed BUSY assertion. A short cycle may finish before the
+  // first sample, so a stable ready level remains acceptable for POWER_OFF.
+  const int busyLevel = board_.display.busyActiveLow ? LOW : HIGH;
+  const uint32_t started = millis();
+  while (millis() - started < 25U) {
+    if (gpio_get_level(static_cast<gpio_num_t>(board_.display.busy)) == busyLevel) break;
+    delay(1);
+  }
+  return waitUntilReady(timeoutMs);
 }
 
 bool Spectra6_73::displayFrame(const uint8_t* framebuffer, size_t length) {
@@ -252,8 +261,9 @@ void Spectra6_73::safeShutdown() {
   if (sessionActive_) {
     const int busyLevel = board_.display.busyActiveLow ? LOW : HIGH;
     if (gpio_get_level(static_cast<gpio_num_t>(board_.display.busy)) != busyLevel) {
-      sendCommand(0x02);
-      sendData(0x00);
+      const char* originalError = lastError_;
+      (void)powerOff(250U);
+      lastError_ = originalError;
     }
     gpio_set_level(static_cast<gpio_num_t>(board_.display.spi.cs), 1);
     gpio_set_level(static_cast<gpio_num_t>(board_.display.reset), 0);

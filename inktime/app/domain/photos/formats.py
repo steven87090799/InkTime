@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import errno
 from hashlib import sha256
 import logging
+from io import BytesIO
 import os
 from pathlib import Path
 import stat
@@ -38,6 +39,10 @@ SUPPORTED_IMAGE_EXTENSIONS = frozenset(
         ".bmp",
     }
 )
+_EXPECTED_FORMAT = {
+    ".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP",
+    ".heic": "HEIF", ".heif": "HEIF", ".tif": "TIFF", ".tiff": "TIFF", ".bmp": "BMP",
+}
 SUPPORTED_PIL_FORMATS = ("JPEG", "PNG", "WEBP", "HEIF", "TIFF", "BMP")
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
 UNSUPPORTED_RAW_EXTENSIONS = frozenset({
@@ -222,6 +227,14 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
                 formats = [fmt for fmt in SUPPORTED_PIL_FORMATS if fmt != "HEIF" or available]
                 with Image.open(stream, formats=formats) as opened:
                     validate_dimensions(*opened.size, max_pixels=max_pixels, max_edge=max_edge)
+                    expected = _EXPECTED_FORMAT.get(path.suffix.casefold())
+                    if (expected and opened.format and expected != opened.format
+                            and should_log_rate_limited("image:format_mismatch", interval_seconds=60)):
+                        log_event(
+                            LOGGER, logging.WARNING, "照片副檔名與內容不一致，採用實際解碼格式",
+                            event="image_format_mismatch",
+                            details={"expected": expected, "decoded": opened.format},
+                        )
                     if digest is not None:
                         opened.info["inktime_source_sha256"] = digest
                     yield opened
@@ -253,6 +266,26 @@ def safe_image_open(path: Path, *, max_pixels=MAX_SOURCE_PIXELS, max_edge=MAX_SO
         raise ImageSourceError("IMG-CORRUPT", "圖片無法解碼或內容已損壞") from exc
 
 
+def _check_decode_capacity(opened: Image.Image, root: Path = Path("/sys/fs/cgroup")) -> None:
+    """Guard large full-resolution decodes on memory-limited cgroup v2 hosts."""
+    pixels = opened.width * opened.height
+    if opened.format == "JPEG" or pixels < 8_000_000:
+        return
+    try:
+        limit = int((root / "memory.max").read_text(encoding="ascii"))
+        current = int((root / "memory.current").read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return  # Unbounded cgroup, another platform or no accessible telemetry.
+    try:
+        stats = dict(line.split() for line in (root / "memory.stat").read_text(encoding="ascii").splitlines())
+        reclaimable = max(0, int(stats.get("inactive_file", "0")))
+    except (OSError, ValueError):
+        reclaimable = 0  # Missing optional statistics must not disable the limit.
+    # Allow space for full decode, codec scratch data and bounded working RGB.
+    if limit - max(0, current - reclaimable) < pixels * 8 + 32 * 1024 * 1024:
+        raise ImageSourceError("IMG-DECODE-BUSY", "可用記憶體不足，稍後再解碼大型圖片", 503)
+
+
 def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_exif: bool = True) -> Image.Image:
     """Consume a source inside safe_image_open; return an independent small RGB.
 
@@ -264,6 +297,7 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
         max(1, min(int(requested[0]), MAX_WORKING_EDGE)),
         max(1, min(int(requested[1]), MAX_WORKING_EDGE)),
     )
+    _check_decode_capacity(opened)
     opened.draft("RGB", bounds)
     # Non-JPEG codecs still decode fully here, under the single shared slot.
     # Reduce BEFORE any full-size transpose, RGBA/RGB conversion, or copy.
@@ -281,6 +315,27 @@ def bounded_rgb(opened: Image.Image, max_side: int | tuple[int, int], *, apply_e
             result = oriented.convert("I").point(lambda value: value / 256).convert("RGB")
         else:
             result = oriented.convert("RGB")
+        icc = opened.info.get("icc_profile")
+        if isinstance(icc, bytes) and 0 < len(icc) <= 1024 * 1024 and oriented.mode in {"RGB", "RGBA"}:
+            try:
+                from PIL import ImageCms
+                converted = ImageCms.profileToProfile(
+                    oriented, ImageCms.ImageCmsProfile(BytesIO(icc)), ImageCms.createProfile("sRGB"),
+                    outputMode=oriented.mode,
+                )
+            except (ImportError, OSError, ValueError, TypeError):
+                pass  # Invalid metadata must not make a readable source disappear.
+            except ImageCms.PyCMSError:
+                pass
+            else:
+                if converted is not None:
+                    result.close()
+                    if converted.mode == "RGBA":
+                        with converted, converted.getchannel("A") as alpha:
+                            result = Image.new("RGB", converted.size, "white")
+                            result.paste(converted, mask=alpha)
+                    else:
+                        result = converted
         result.info.clear()  # no stale EXIF/XMP orientation or GPS in derivatives
         return result
     finally:

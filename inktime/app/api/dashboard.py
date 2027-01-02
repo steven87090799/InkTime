@@ -280,18 +280,18 @@ def dashboard():
                 "SELECT COUNT(*) FROM jobs WHERE status IN ('preparing','running','pausing','retrying')"
             ).fetchone()[0],
             "today_tokens": connection.execute(
-                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM api_usage WHERE started_at >= :day_start AND started_at < :day_end",
+                "SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM api_usage WHERE julianday(started_at) >= julianday(:day_start) AND julianday(started_at) < julianday(:day_end)",
                 periods,
             ).fetchone()[0],
             "month_cost": connection.execute(
-                "SELECT COALESCE(SUM(CASE WHEN cost_source<>'unknown' THEN COALESCE(actual_cost, estimated_cost) ELSE 0 END),0) FROM api_usage WHERE started_at >= :month_start AND started_at < :month_end",
+                "SELECT COALESCE(SUM(CASE WHEN cost_source<>'unknown' THEN COALESCE(actual_cost, estimated_cost) ELSE 0 END),0) FROM api_usage WHERE julianday(started_at) >= julianday(:month_start) AND julianday(started_at) < julianday(:month_end)",
                 periods,
             ).fetchone()[0],
             "month_unknown_count": connection.execute(
                 """
                 SELECT COUNT(*) FROM api_usage
                 WHERE cost_source='unknown'
-                  AND started_at >= :month_start AND started_at < :month_end
+                  AND julianday(started_at) >= julianday(:month_start) AND julianday(started_at) < julianday(:month_end)
                   AND (
                       COALESCE(input_tokens,0)>0 OR COALESCE(output_tokens,0)>0
                       OR COALESCE(cached_tokens,0)>0 OR COALESCE(reasoning_tokens,0)>0

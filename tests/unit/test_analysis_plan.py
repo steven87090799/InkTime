@@ -43,6 +43,17 @@ def test_analysis_plan_is_canonical_non_secret_and_input_specific():
     assert fingerprint(plan) != fingerprint(_plan(reasoning_effort="low"))
 
 
+def test_legacy_rules_without_digest_cannot_share_provider_result():
+    from inktime.app.domain.analysis.plan import effective_provider_contract
+    plan = {
+        "provider_route": [{"provider_id": "p", "config_revision": "v1", "model": "vision"}],
+        "scoring_rules": "first",
+    }
+    first = effective_provider_contract(plan, "p", "vision")
+    assert first is not None
+    assert first != effective_provider_contract(plan | {"scoring_rules": "second"}, "p", "vision")
+
+
 def test_reuse_ignores_local_scoring_metadata_but_keeps_model_contract():
     plan = _plan()
     local_changes = plan | {

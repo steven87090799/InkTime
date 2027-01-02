@@ -43,3 +43,14 @@ def test_timeout_cleans_resources_writes_redacted_summary_and_fails(tmp_path):
     assert "itd_" not in serialized
     assert "Authorization" not in serialized
     assert "simulation_photos" not in serialized
+
+
+def test_soak_frames_survive_release_reconciliation(app):
+    from scripts.runtime_soak import _seed_release
+
+    device_id, _ = app.extensions["inktime_device_repository"].create("soak-device")
+    app.extensions["inktime_resilience_repository"].ensure_queue(device_id, depth=14)
+    item = _seed_release(app, device_id, 1)
+    assert app.extensions["inktime_release_coordinator"].reconcile()["payload_missing"] == 0
+    manifest = app.extensions["inktime_release_publisher"].validate(item["release_id"])
+    assert manifest["files"][0]["size"] == 96_000

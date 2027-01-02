@@ -148,10 +148,15 @@ def test_request_level_idempotency_ledger_is_atomic_replayable_and_conflict_safe
             {"analysis_spec": {}, "batches": []},
         )
 
+    with pytest.raises(ValueError, match="IDEMPOTENCY_RESERVATION_LOST"):
+        repository.complete_idempotent_request(
+            empty_scope, "fingerprint-empty", {}, reservation_token=owner["reservation_token"]
+        )
     completed = repository.complete_idempotent_request(
         scope,
         "fingerprint-a",
         {"jobs": [{"id": "job-a"}], "queued": 1, "batch_by": "folder"},
+        reservation_token=first["reservation_token"],
     )
     assert completed["status"] == "completed"
     replay = repository.reserve_idempotent_request(scope, "fingerprint-a", {"batches": []})
@@ -236,6 +241,23 @@ def test_pause_rejects_pending_paused_and_terminal_jobs(app):
     BoundedJobWorker(repository, lambda item: {"ok": True}).run_job(job_id)
     with pytest.raises(ValueError, match="目前狀態無法暫停"):
         service.pause(job_id)
+
+
+def test_failed_thread_dispatch_returns_entire_unstarted_claim(app, monkeypatch):
+    service, repository, job_id = create_job(app, 3)
+    service.start(job_id)
+    calls = []
+    worker = BoundedJobWorker(repository, calls.append, concurrency=3)
+
+    def fail_submit(*args, **kwargs):
+        raise RuntimeError("no threads available")
+
+    monkeypatch.setattr("inktime.app.workers.job_worker.ThreadPoolExecutor.submit", fail_submit)
+    worker.run_job(job_id)
+    assert not calls
+    items = repository.list_items(job_id)
+    assert len(items) == 3
+    assert all(row["status"] == "pending" and row["attempts"] == 0 for row in items)
 
 
 def test_worker_never_submits_all_items_at_once(app):

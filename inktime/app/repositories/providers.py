@@ -189,10 +189,14 @@ class ProviderRepository:
 
     def pricing(self, provider_id: str, *, connection=None) -> dict[str, dict[str, float]]:
         with (nullcontext(connection) if connection is not None else self.database.session()) as connection:
-            provider = connection.execute("SELECT kind,options_json FROM providers WHERE id=?", (provider_id,)).fetchone()
-            rows = connection.execute(
-                "SELECT * FROM model_pricing WHERE provider_id=? AND enabled=1", (provider_id,)
-            ).fetchall()
+            return self.read_pricing(connection, provider_id)
+
+    @staticmethod
+    def read_pricing(connection, provider_id: str) -> dict[str, dict[str, float]]:
+        provider = connection.execute("SELECT kind,options_json FROM providers WHERE id=?", (provider_id,)).fetchone()
+        rows = connection.execute(
+            "SELECT * FROM model_pricing WHERE provider_id=? AND enabled=1", (provider_id,)
+        ).fetchall()
         prices = {
             row["model"]: {
                 "input_per_million": row["input_per_million"],
@@ -205,7 +209,7 @@ class ProviderRepository:
             }
             for row in rows
         }
-        if provider is not None and provider["kind"] == "openai" and self._options(dict(provider)).get("api_mode") == "responses":
+        if provider is not None and provider["kind"] == "openai" and ProviderRepository._options(dict(provider)).get("api_mode") == "responses":
             return {**official_openai_pricing(), **prices}
         return prices
 

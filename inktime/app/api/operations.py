@@ -470,7 +470,10 @@ def resolve_error(error_id: int):
 def backups_page():
     backups = []
     for path in current_app.extensions["inktime_backup_service"].list():
-        stat = path.stat()
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
         backups.append(
             {
                 "name": path.name,
@@ -628,7 +631,8 @@ def _active_thumbnail_hashes() -> set[str]:
         return {
             str(row[0]).casefold()
             for row in connection.execute(
-                "SELECT DISTINCT sha256 FROM photos WHERE sha256 IS NOT NULL"
+                "SELECT DISTINCT sha256 FROM photos WHERE sha256 IS NOT NULL "
+                "AND lifecycle_status NOT IN ('deleted','archived')"
             )
         }
 
@@ -734,7 +738,7 @@ def enqueue_scan():
         build_thumbnails = json_bool(
             payload,
             "build_thumbnails",
-            default=True,
+            default=mode != "metadata-only",
             error_prefix="SCAN-003",
         )
     except JsonScalarError as exc:
@@ -770,9 +774,7 @@ def enqueue_scan():
         )
     except ValueError as exc:
         abort(409, description=str(exc))
-    current = repository.get(job_id)
-    if current is not None and str(current["status"]) == "pending":
-        current_app.extensions["inktime_job_service"].start(job_id)
+    current_app.extensions["inktime_job_service"].start_if_pending(job_id)
     return {"id": job_id, "detail_url": f"/jobs/{job_id}"}, 202
 
 

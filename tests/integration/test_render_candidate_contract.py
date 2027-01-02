@@ -178,15 +178,14 @@ def test_non_automatic_modes_also_require_v6_safety(app, tmp_path):
         )
     candidates = app.extensions["inktime_render_candidate_repository"]
     with pytest.raises(ValueError, match="scanner-local"):
-        candidates.require_for_execution_mode(["analysed-old", "scanner-local"], "local_only")
+        candidates.require_for_presentation(["analysed-old", "scanner-local"])
     photos.save_analysis(
         "scanner-local", None, "test-model", "local", "test", valid_result(types=["其他"]), "{}",
         score_kind=SEMANTIC_SCORE_KIND, ranking_score=80, final_ranking_score=80,
     )
-    for mode in ("local_only", "local_with_manual_ai", "disabled"):
-        rows = candidates.require_for_execution_mode(["analysed-old", "scanner-local", "analysed-old"], mode)
-        assert [row["id"] for row in rows] == ["analysed-old", "scanner-local"]
-        assert [row["eligibility_source"] for row in rows] == ["analysis", "analysis"]
+    rows = candidates.require_for_presentation(["analysed-old", "scanner-local", "analysed-old"])
+    assert [row["id"] for row in rows] == ["analysed-old", "scanner-local"]
+    assert [row["eligibility_source"] for row in rows] == ["analysis", "analysis"]
     settings = app.extensions["inktime_settings_repository"]
     settings.update("render.layout", "photo_pair", changed_by="test", source_ip="test")
     release = app.extensions["inktime_render_service"].publish(["analysed-old", "scanner-local"], "test")
@@ -194,7 +193,7 @@ def test_non_automatic_modes_also_require_v6_safety(app, tmp_path):
     plan = manifest["render_options"]["render_plans"][0]
     assert plan["primary_eligibility_source"] == "analysis"
     assert plan["secondary_eligibility_source"] == "analysis"
-    assert len(candidates.require_for_execution_mode(["analysed-old", "scanner-local"], "automatic_ai")) == 2
+    assert len(candidates.require_for_presentation(["analysed-old", "scanner-local"])) == 2
 
 
 def test_automatic_local_selection_records_per_photo_eligibility_sources(app, tmp_path):
@@ -274,7 +273,7 @@ def test_candidate_error_names_the_actual_photo(app, tmp_path):
     candidates = app.extensions["inktime_render_candidate_repository"]
     for photo_id in ("does-not-exist", "disabled-library"):
         try:
-            candidates.require_for_execution_mode([photo_id], "local_only")
+            candidates.require_for_presentation([photo_id])
         except ValueError as exc:
             assert photo_id in str(exc)
         else:
@@ -343,12 +342,12 @@ def test_direct_publish_applies_target_device_skips_to_manual_and_automatic_sele
     service = app.extensions["inktime_render_service"]
     with pytest.raises(ValueError, match="暫時略過"):
         service.publish(["target-skip"], "test", device_ids=targets, quantity_override=1)
-    require = service.candidates.require_for_execution_mode
+    require = service.candidates.require_for_presentation
     def inspect_selection(photo_ids, *args, **kwargs):
         assert list(photo_ids) == ["target-keep"]
         require(photo_ids, *args, **kwargs)
         raise RuntimeError("selection verified before rendering")
-    monkeypatch.setattr(service.candidates, "require_for_execution_mode", inspect_selection)
+    monkeypatch.setattr(service.candidates, "require_for_presentation", inspect_selection)
     with pytest.raises(RuntimeError, match="selection verified"):
         service.publish([], "test", device_ids=targets, quantity_override=1)
 

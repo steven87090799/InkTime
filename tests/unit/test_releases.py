@@ -40,6 +40,7 @@ def test_atomic_release_manifest_and_rollback(tmp_path):
     release_dir = tmp_path / "releases" / first["release_id"]
     payload = (release_dir / "photo_1.bin").read_bytes()
     manifest = json.loads((release_dir / "manifest.json").read_text())
+    assert manifest["files"][0]["preview_sha256"] == sha256((release_dir / "preview_1.png").read_bytes()).hexdigest()
     assert manifest["pixel_format"] == "2bpp"
     assert manifest["files"][0]["size"] == 96_000
     assert manifest["files"][0]["sha256"] == sha256(payload).hexdigest()

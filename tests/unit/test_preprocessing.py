@@ -10,6 +10,21 @@ from inktime.app.domain.analysis.plan import AI_IMAGE_JPEG_QUALITY
 from inktime.app.domain.photos import PhotoPreprocessor, ThumbnailCache
 
 
+def test_private_and_binary_exif_values_are_not_copied_to_sqlite():
+    import json
+    from inktime.app.domain.photos.preprocessing import _safe_exif_json, exif_for_display
+
+    safe = json.loads(_safe_exif_json({
+        "BodySerialNumber": "id", "MakerNote": b"secret", "UserComment": "private",
+        "Model": b"binary", "Artist": "owner", "PrivateTag": "private",
+        "Orientation": 6, "DateTimeOriginal": "2025:03:02 10:20:30", "Software": "Screenshot",
+    }))
+    assert safe == {"Orientation": "6", "DateTimeOriginal": "2025:03:02 10:20:30", "Software": "Screenshot"}
+    legacy = json.dumps({**safe, "CameraSerialNumber": "old-id", "MakerNote": "private"})
+    assert json.loads(exif_for_display(legacy)) == safe
+    assert exif_for_display("[") == "{}"
+
+
 def test_local_features_and_content_addressed_thumbnails(tmp_path):
     source = tmp_path / "photo.jpg"
     Image.new("RGB", (1200, 800), (180, 90, 40)).save(source)
@@ -32,6 +47,10 @@ def test_local_features_and_content_addressed_thumbnails(tmp_path):
         assert max(thumbnail.size) == 512
         assert thumbnail.size == (512, 341)
     assert cache.size_bytes() > 0
+    estimate = cache.estimate_cleanup(max_bytes=1, retention_days=1, active_hashes={features.sha256})
+    assert estimate["active_preview_bytes"] == second.stat().st_size
+    assert estimate["active_preview_budget_percent"] == 100 * second.stat().st_size
+    assert estimate["active_previews_over_budget"] is True
     assert cache.clear() == 1
 
 
@@ -52,6 +71,9 @@ def test_thumbnail_generation_is_single_flight_atomic_and_validated(tmp_path):
         image.verify()
     assert not list(cache.root.glob("*.tmp"))
 
+    Image.new("RGB", (24, 24), "red").save(destination, "JPEG")
+    with Image.open(cache.get_or_create(source, digest, 512)) as restored:
+        assert restored.size == (512, 384)
     destination.write_bytes(b"corrupt")
     assert cache.get_or_create(source, digest, 512) == destination
     with Image.open(destination) as image:
@@ -109,3 +131,36 @@ def test_screenshot_filename_is_detected_without_exiftool(tmp_path):
     features = PhotoPreprocessor().analyze(source)
 
     assert features.screenshot_likelihood >= 0.8
+
+
+def test_scan_keeps_orientation_and_software_without_copying_author(tmp_path):
+    import json
+
+    path = tmp_path / "capture.jpg"
+    with Image.new("RGB", (120, 80), "white") as source:
+        exif = source.getexif()
+        exif[274] = 6
+        exif[305] = "Screenshot"
+        exif[315] = "private photographer"
+        source.save(path, exif=exif)
+    before = path.read_bytes()
+    result = PhotoPreprocessor().analyze(path, include_local_features=False)
+    saved = json.loads(result.exif_json)
+    assert saved["Orientation"] == "6" and saved["Software"] == "Screenshot"
+    assert "Artist" not in saved
+    assert path.read_bytes() == before
+
+
+def test_invalid_original_date_uses_only_fallback_offset_and_fraction():
+    from inktime.app.domain.photos.preprocessing import _capture_time
+
+    tags = {
+        "DateTimeOriginal": "2026:02:30 01:00:00", "OffsetTimeOriginal": "-06:00",
+        "SubsecTimeOriginal": "1", "DateTime": "2026:03:01 00:01:02",
+        "OffsetTime": "+08:00", "SubSecTime": "045",
+    }
+    assert _capture_time(tags) == ("2026-03-01T00:01:02.045000+08:00", "valid")
+    tags["DateTimeOriginal"] = "2026:02:28 23:59:00"
+    assert _capture_time(tags) == ("2026-02-28T23:59:00.100000-06:00", "valid")
+    assert _capture_time({"DateTimeOriginal": "invalid"}) == (None, "invalid")
+    assert _capture_time({}) == (None, "missing")

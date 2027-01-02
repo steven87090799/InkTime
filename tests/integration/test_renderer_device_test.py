@@ -59,9 +59,9 @@ def _hang_library_preview_child():
     time.sleep(5)
 
 
-def _library_photo(app, root: Path, photo_id: str = "preview-photo") -> str:
+def _library_photo(app, root: Path, photo_id: str = "preview-photo", *, size=(640, 480)) -> str:
     root.mkdir(exist_ok=True)
-    Image.new("RGB", (640, 480), "#5079a8").save(root / f"{photo_id}.jpg")
+    Image.new("RGB", size, "#5079a8").save(root / f"{photo_id}.jpg")
     photos = app.extensions["inktime_photo_repository"]
     library_id = photos.ensure_library("Preview 測試", root)
     with app.extensions["inktime_database"].session() as connection:
@@ -72,7 +72,7 @@ def _library_photo(app, root: Path, photo_id: str = "preview-photo") -> str:
                 lifecycle_status,crop_focus_x,crop_focus_y,e6_score,created_at,updated_at
             ) VALUES (?,?,?,?,?,?,'analyzed',1,'active',.5,.5,80,datetime('now'),datetime('now'))
             """,
-            (photo_id, library_id, f"{photo_id}.jpg", sha256((root / f"{photo_id}.jpg").read_bytes()).hexdigest(), 640, 480),
+            (photo_id, library_id, f"{photo_id}.jpg", sha256((root / f"{photo_id}.jpg").read_bytes()).hexdigest(), *size),
         )
     photos.save_analysis(
         photo_id,
@@ -357,6 +357,8 @@ def test_quantized_preview_preserves_resolved_auto_dither_in_background(client, 
 
     cached = client.get(f"/api/v1/rendering/preview/{photo_id}?quantized=1&profile=safe_4c")
     assert cached.status_code == 200
+    with Image.open(BytesIO(cached.data)) as preview:
+        assert preview.size == tuple(queued["fingerprint"]["render_settings"]["output_dimensions"])
     assert cached.headers["X-InkTime-Effective-Dither"] == "photo_smooth"
     assert cached.headers["X-InkTime-Dither-Override-Source"] == "auto_photo_smooth"
 
@@ -489,19 +491,24 @@ def test_library_preview_lease_loss_discards_prepared_cache_and_result(client, a
     assert list(workload.prepared_root.iterdir()) == []
 
 
-def test_library_preview_cache_hit_returns_png_without_render(client, app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("orientation,dimensions", [("portrait", (480, 800)), ("landscape", (800, 480))])
+def test_library_preview_cache_hit_returns_png_without_render(client, app, tmp_path, monkeypatch, orientation, dimensions):
     create_admin(app)
     login(client)
-    photo_id = _library_photo(app, tmp_path / "preview-cache", "cache-photo")
+    # Auto layout pairs opposite-orientation sources. Supply one matching
+    # source so both cases exercise the same single-photo cache contract.
+    source_size = (480, 640) if orientation == "portrait" else (640, 480)
+    photo_id = _library_photo(app, tmp_path / "preview-cache", "cache-photo", size=source_size)
     service = app.extensions["inktime_render_service"]
-    fingerprint = service.preview_fingerprint(photo_id)
-    app.extensions["inktime_render_cache"].put(fingerprint, Image.new("RGB", (480, 800), "white"))
+    fingerprint = service.preview_fingerprint(photo_id, orientation=orientation)
+    assert tuple(fingerprint["render_settings"]["output_dimensions"]) == dimensions
+    app.extensions["inktime_render_cache"].put(fingerprint, Image.new("RGB", dimensions, "white"))
     monkeypatch.setattr(
         service,
         "render_photo",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("cache hit must not render")),
     )
-    response = client.get(f"/api/v1/rendering/preview/{photo_id}")
+    response = client.get(f"/api/v1/rendering/preview/{photo_id}?orientation={orientation}")
     assert response.status_code == 200
     assert response.mimetype == "image/png"
     assert response.headers["X-InkTime-Renderer-Cache"] == "hit"
@@ -514,7 +521,7 @@ def test_library_preview_rejects_missing_source_even_with_cached_png(client, app
     photo_id = _library_photo(app, root)
     service = app.extensions["inktime_render_service"]
     key = service.preview_fingerprint(photo_id, layout="photo_info", metadata_only=True)
-    with Image.new("RGB", (480, 800), "white") as image:
+    with Image.new("RGB", tuple(key["render_settings"]["output_dimensions"]), "white") as image:
         app.extensions["inktime_render_cache"].put(key, image)
     (root / f"{photo_id}.jpg").unlink()
     response = client.get(f"/api/v1/rendering/preview/{photo_id}?layout=photo_info")
@@ -603,6 +610,10 @@ def test_preview_fingerprint_tracks_all_render_versions(app, tmp_path, monkeypat
     monkeypatch.setattr(service.weather, "snapshot_fingerprint", lambda: {"snapshot": "weather-b"})
     weather_after = key(layout="weather_sensor")
     assert weather_after != weather_before
+    monkeypatch.setattr(service, "_latest_indoor", lambda: {"temperature_c": 17})
+    indoor_before = key(layout="weather_sensor")
+    monkeypatch.setattr(service, "_latest_indoor", lambda: {"temperature_c": 22})
+    assert key(layout="weather_sensor") != indoor_before
 
     unrelated_before = key()
     settings.update("backup.retention", 15, changed_by="test", source_ip="local")
@@ -1035,3 +1046,31 @@ def test_oversized_preset_does_not_block_test_release(client, app, monkeypatch):
         DeviceTestReleaseStore(app.config["INKTIME_RELEASE_DIR"]).active(device_id, "gdep073e01_6c")
         is not None
     )
+
+
+def test_preview_rejects_unlisted_linked_or_changed_file(client, app):
+    from hashlib import sha256
+
+    create_admin(app)
+    login(client)
+    directory = Path(app.config["INKTIME_RELEASE_DIR"]) / "checked-preview"
+    directory.mkdir()
+    path = directory / "preview_1.png"
+    other = directory / "preview_2.png"
+    with Image.new("RGB", (480, 800), "white") as image:
+        image.save(other)
+    data = other.read_bytes()
+    manifest = {"release_id": directory.name, "files": [
+        {"preview": path.name, "preview_sha256": sha256(data).hexdigest()},
+    ]}
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    url = f"/rendering/releases/{directory.name}/"
+    assert client.get(url + other.name).status_code == 404
+    path.symlink_to(other)
+    assert client.get(url + path.name).status_code == 404
+    path.unlink()
+    path.write_bytes(data)
+    assert client.get(url + path.name).data == data
+    with Image.new("RGB", (480, 800), "black") as image:
+        image.save(path)
+    assert client.get(url + path.name + "?view=display").status_code == 404

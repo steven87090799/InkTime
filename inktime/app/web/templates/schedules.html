@@ -24,7 +24,7 @@
   </form>{% endif %}
 </section>
 {% endfor %}
-<section class="panel"><h2>快取容量：手動清理</h2><p>照片記錄仍在時，會保留 512px 基本縮圖（包含來源遺失的照片）。清理會移除其他過期、超額或無效快取；基本縮圖可能使總容量高於設定上限。原始照片與正式 Release 不受影響。</p>{% if g.user.role == 'administrator' %}<form id="cache-form" class="inline-form"><label>容量上限（bytes）<input name="max_bytes" type="number" min="0" value="5368709120"></label><label>保留天數<input name="retention_days" type="number" min="0" value="30"></label><button type="button" id="cache-estimate" class="secondary">預估可釋放容量</button><button>立即清理</button><span id="cache-status" role="status"></span></form>{% endif %}</section>
+<section class="panel"><h2>快取容量：手動清理</h2><p>只要還有未封存、未刪除的紀錄，就保留 512px 基本縮圖，包括來源遺失的照片。清理會移除其他過期、超額或無效快取；基本縮圖可能使總容量高於設定上限。原始照片與正式 Release 不受影響。</p>{% if g.user.role == 'administrator' %}<form id="cache-form" class="inline-form"><label>容量上限（bytes）<input name="max_bytes" type="number" min="0" value="5368709120"></label><label>保留天數<input name="retention_days" type="number" min="0" value="30"></label><button type="button" id="cache-estimate" class="secondary">預估可釋放容量</button><button>立即清理</button><span id="cache-status" role="status"></span></form>{% endif %}</section>
 {% endblock %}
 {% block scripts %}{% if g.user.role == 'administrator' %}<script nonce="{{ csp_nonce }}">
 const parseWeekdays=value=>value.trim()?value.split(',').map(v=>{if(!/^[0-6]$/.test(v.trim()))throw Error('星期請以逗號分隔 0 到 6，不可留空。');return Number(v.trim());}):[];
@@ -85,9 +85,9 @@ document.querySelectorAll('.schedule-task').forEach(panel=>{
   preview.onclick=async()=>{
     const requested=++revision;
     let device='';
-    window.inktimeSetStatus(status,'正在選擇預覽裝置…');
+    window.inktimeSetStatus(status,'正在依已儲存的排程選擇預覽裝置…');
     try{
-      const config=window.inktimeFormJson(form,{config:'json'}).config;
+      const config=JSON.parse(form.elements.namedItem('config').defaultValue);
       const ids=Array.isArray(config?.device_ids)?[...new Set(config.device_ids.map(id=>String(id).trim()).filter(Boolean))]:[];
       if(!ids.length)throw Error('排程設定沒有指定裝置，無法預覽。');
       const id=await choosePreviewDevice(ids);
@@ -105,5 +105,5 @@ document.querySelectorAll('.schedule-task').forEach(panel=>{
     }
   };
 });
-const cacheForm=document.getElementById('cache-form');if(cacheForm){const cacheBody=()=>window.inktimeFormJson(cacheForm,{max_bytes:'integer',retention_days:'integer'});const cacheStatus=document.getElementById('cache-status');document.getElementById('cache-estimate').onclick=async()=>{const r=await window.inktimeFetch('/api/v1/maintenance/cache/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cacheBody())}),d=await window.inktimeDecodeJson(r);window.inktimeSetStatus(cacheStatus,r.ok?`本輪檢查完整性 ${d.checked} 張，共 ${d.inventory} 個檔案。依容量與期限預估可釋放（實際分批並保護最後預覽） ${d.bytes} bytes／${d.files} 個檔案`:(d.message||'預估失敗'),r.ok?'success':'error');};cacheForm.onsubmit=async event=>{event.preventDefault();const confirmed=await window.inktimeConfirm('只會清理符合保留條件的縮圖快取；要繼續嗎？',{title:'確認清理縮圖快取'});if(!confirmed)return;const r=await window.inktimeFetch('/api/v1/maintenance/cache/cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cacheBody())}),d=await window.inktimeDecodeJson(r);window.inktimeSetStatus(cacheStatus,r.ok?`已釋放 ${d.bytes} bytes／${d.files} 個檔案`:(d.message||'清理失敗'),r.ok?'success':'error');};}
+const cacheForm=document.getElementById('cache-form');if(cacheForm){const cacheBody=()=>window.inktimeFormJson(cacheForm,{max_bytes:'integer',retention_days:'integer'});const cacheStatus=document.getElementById('cache-status');document.getElementById('cache-estimate').onclick=async()=>{const r=await window.inktimeFetch('/api/v1/maintenance/cache/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cacheBody())}),d=await window.inktimeDecodeJson(r);window.inktimeSetStatus(cacheStatus,r.ok?`本輪檢查完整性 ${d.checked} 張，共 ${d.inventory} 個檔案。保留的 512px 預覽共 ${d.active_preview_bytes} bytes，佔容量上限 ${d.active_preview_budget_percent ?? "—"}%。依容量與期限預估可釋放（實際分批並保護最後預覽） ${d.bytes} bytes／${d.files} 個檔案`:(d.message||'預估失敗'),r.ok?'success':'error');};cacheForm.onsubmit=async event=>{event.preventDefault();const confirmed=await window.inktimeConfirm('只會清理符合保留條件的縮圖快取；要繼續嗎？',{title:'確認清理縮圖快取'});if(!confirmed)return;const r=await window.inktimeFetch('/api/v1/maintenance/cache/cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cacheBody())}),d=await window.inktimeDecodeJson(r);window.inktimeSetStatus(cacheStatus,r.ok?`已釋放 ${d.bytes} bytes／${d.files} 個檔案`:(d.message||'清理失敗'),r.ok?'success':'error');};}
 </script>{% endif %}{% endblock %}

@@ -43,6 +43,9 @@ def _process_item(processor: Processor, item: dict, sender) -> None:
     """Child entrypoint: compute only and return data to the parent over a pipe."""
 
     try:
+        # A child spawned just before Process.start() fails must not execute.
+        if not sender.poll(30) or sender.recv_bytes(1) != b"1":
+            return
         result = processor(item)
         cost = float(result.pop("_actual_cost", 0) or 0)
         sender.send(("ok", str(item["id"]), result, cost))
@@ -253,6 +256,12 @@ class BoundedJobWorker:
         task.receiver.close()
         self.child_active = max(0, self.child_active - 1)
 
+    def _defer_unstarted(self, rows) -> None:
+        for row in rows:
+            self.repository.defer_item(
+                str(row["id"]), self.worker_id, retry_after_seconds=30, error_code="JOB-003",
+            )
+
     def _run_process_job(self, job_id: str) -> None:
         """Run explicitly safe/picklable computation behind killable processes.
 
@@ -279,19 +288,36 @@ class BoundedJobWorker:
                     break
                 if not self.stop_event.is_set() and job["status"] in {"running", "retrying"}:
                     claimed = self.repository.claim(job_id, self.worker_id, self.concurrency - len(tasks))
-                    for row in claimed:
+                    for position, row in enumerate(claimed):
                         item = dict(row)
-                        receiver, sender = context.Pipe(duplex=False)
-                        process = context.Process(
-                            target=_process_item,
-                            args=(self.processor, item, sender),
-                            name="inktime-bounded-child",
-                        )
-                        process.start()
-                        sender.close()
+                        receiver = sender = None
+                        try:
+                            receiver, sender = context.Pipe(duplex=True)
+                            process = context.Process(
+                                target=_process_item,
+                                args=(self.processor, item, sender),
+                                name="inktime-bounded-child",
+                            )
+                            process.start()
+                        except Exception:
+                            if receiver is not None:
+                                receiver.close()
+                            self._defer_unstarted(claimed[position:])
+                            LOGGER.exception("背景程序未啟動，未送出項目已歸還")
+                            break
+                        finally:
+                            if sender is not None:
+                                sender.close()
                         item_id = str(item["id"])
                         tasks[item_id] = _ChildTask(item_id, process, receiver, time.monotonic())
                         self.child_active += 1
+                        try:
+                            receiver.send_bytes(b"1")
+                        except OSError:
+                            # Delivery may be ambiguous. Leave this child under
+                            # normal supervision and release only untouched work.
+                            self._defer_unstarted(claimed[position + 1:])
+                            break
                         self.child_active_max = max(self.child_active_max, self.child_active)
                     self.max_observed_futures = max(self.max_observed_futures, len(tasks))
 
@@ -383,7 +409,10 @@ class BoundedJobWorker:
         executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="inktime")
         forced_shutdown = False
 
-        def process_timed(item):
+        def process_timed(item, accepted):
+            # submit() can queue work before failing to start a new thread.
+            if not accepted.result():
+                return None
             try:
                 return self._process(item)
             finally:
@@ -457,9 +486,17 @@ class BoundedJobWorker:
                         capacity = min(capacity, self.max_items_per_run - claimed_count)
                     claimed = self.repository.claim(job_id, self.worker_id, capacity)
                     claimed_count += len(claimed)
-                    for item in claimed:
+                    for position, item in enumerate(claimed):
                         started = time.monotonic()
-                        future = executor.submit(process_timed, item)
+                        accepted: Future[bool] = Future()
+                        try:
+                            future = executor.submit(process_timed, item, accepted)
+                        except Exception:
+                            accepted.set_result(False)
+                            self._defer_unstarted(claimed[position:])
+                            LOGGER.exception("背景執行緒未啟動，未送出項目已歸還")
+                            break
+                        accepted.set_result(True)
                         futures[future] = (str(item["id"]), started)
                     self.max_observed_futures = max(self.max_observed_futures, len(futures))
 

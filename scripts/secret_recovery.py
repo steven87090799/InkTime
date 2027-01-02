@@ -7,6 +7,10 @@ import getpass
 import json
 import os
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from inktime.app.db import Database
 from inktime.app.services.secret_recovery import RecoveryBundleService
 

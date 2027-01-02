@@ -6,7 +6,8 @@
 ## 角色
 
 - administrator：設定、工作控制、Provider、裝置、發布、備份與錯誤處理。
-- viewer：只讀照片、成本、工作、診斷與匯出。
+- viewer：可查看照片、成本、工作、診斷與匯出，也可查看唯讀營運資訊，包括 Provider 名稱、模型、端點、裝置狀態與備份清單。適用於可以查看此安裝營運狀態的可信成員。
+- 設定值涉及密鑰、Webhook 或私密座標時，唯讀介面會遮蔽對應值。比較目前值的設定預覽和實際修改均由 administrator 使用。
 
 ## 設定欄位
 
@@ -16,7 +17,7 @@
 | `analysis.execution_mode` | local_only | disabled／local_only／local_with_manual_ai／automatic_ai | 只有明確開啟 AI 才呼叫 Provider | 否 |
 | `analysis.strategy` | single | `local`／`single` | `single` 每張照片最多一次圖片模型請求 | 否 |
 | `analysis.stage_two_threshold` | 65 | 舊版讀取相容欄位 | 新工作不再使用，不會觸發第二次圖片請求 | 否 |
-| 本機預篩選 | 啟用 | 截圖／明顯低品質可分別停用 | 排除項目 0 Token；不刪原檔 | 否 |
+| 本機預篩選 | 啟用 | 可調整疑似截圖與低品質規則 | 截圖可送模型分析並計費，原檔保留 | 否 |
 | `analysis.prefilter_sensitivity` | conservative | conservative／balanced／aggressive | 越積極越省 Token，也越可能誤排除 | 否 |
 | `analysis.scoring_rules` | 內建完整規則 | 100–12000 字元 | 影響新分析結果 | 否 |
 | 綜合排序公式 | 67／33／0 | 固定為回憶／視覺／本機品質 | 公式不可由舊版權重介面改寫 | 否 |
@@ -101,6 +102,10 @@
 
 這項安裝檢查不取代正式渲染檢查。每段短文案仍會逐字比對目前字型的 cmap；缺少任一非空白字元就回報 `IMG-002` 並停止該次發布，不會載入 Pillow 預設字型。兩套內建字型的來源、固定 SHA-256 與授權全文位於 `inktime/app/domain/rendering/font_assets/`。
 
+舊版設定 `floyd_steinberg` 與 `serpentine_floyd_steinberg` 使用相同的逐行交替掃描，保留兩個名稱供既有設定讀取。
+
+城市資料來源追蹤（#328）採用初始提交 `c53e283` 的 `data/world_cities_zh.csv`，欄位包括 `geonameid`。目前缺原始下載位置、版本與授權文件，不能單靠欄位名確認授權。保留原始地名供查核。臺灣套用在地地名表，臺港澳以外優先使用英文地名以避免直接顯示簡體字。
+
 照片含 GPS 時，正式渲染預設會在短文案下方加入「地點｜最近城市」。城市由 `data/world_cities_zh.csv` 離線比對，精確經緯度不會印在畫面；超過 `render.location_max_distance_km` 找不到可信城市時就不顯示。可用 `render.show_location` 完全停用。
 
 ## 智慧裁切、E6 適合度與相框版型
@@ -117,7 +122,7 @@ E6 適合度完全在本機計算，量測正式六色色盤量化後的對比�
 
 ## 本機預篩選與 ExifTool 邊界
 
-照片掃描只建立 JPG、PNG、WebP、HEIC／HEIF、TIFF、BMP 等靜態照片；MOV、MP4、M4V、MKV、WebM 與 GIF 動畫會計入 `excluded_videos` 後停止，不會建立模型工作。雲端分析前再依本機檔名、尺寸、格式、相機 EXIF、模糊、對比、曝光與解析度判斷：截圖達門檻即可排除；一般照片必須同時出現至少兩項明顯缺陷才排除。人工標記為最愛的照片永遠略過此預篩選。
+照片掃描只建立 JPG、PNG、WebP、HEIC／HEIF、TIFF、BMP 等靜態照片；MOV、MP4、M4V、MKV、WebM 與 GIF 動畫會計入 `excluded_videos` 後停止，不會建立模型工作。雲端分析前再依本機檔名、尺寸、格式、相機 EXIF、模糊、對比、曝光與解析度判斷：截圖和疑似成人內容仍送模型分析，截圖會合併本機與模型證據排除顯示；一般照片必須同時出現至少兩項明顯缺陷才排除。人工標記為最愛的照片永遠略過此預篩選。
 
 ExifTool 能提供 MIME、相機、軟體、拍攝時間與 GPS 等中繼資料，但不能可靠判斷構圖、人物表情或「好不好看」。目前正式流程直接用 Pillow 讀取 EXIF／GPS，不要求容器安裝 ExifTool；畫質則以本機縮圖特徵判斷。這可避免每張照片額外啟動外部程序，也不會把照片或座標傳到第三方服務。
 

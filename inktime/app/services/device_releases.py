@@ -274,11 +274,15 @@ class DeviceReleaseService:
                     return None
         return versions or None
 
-    def history_source_current(self, identifier: str, digest: str) -> bool:
+    def history_source_current(self, identifier: str, digest: str, *, presentation: str | None = None) -> bool:
         from inktime.app.repositories.settings import SettingsRepository
         from inktime.app.domain.photos.formats import assert_source_content
 
-        local = SettingsRepository(self.database).get("render.content_mode") == "photo_only"
+        if presentation is None:
+            presentation = SettingsRepository(self.database).get("render.content_mode", "photo_caption")
+        if presentation not in ("photo_only", "photo_caption"):
+            return False
+        local = presentation == "photo_only"
         row = RenderCandidateRepository(self.database).get_many([identifier], local=local).get(identifier)
         if not row or row.get("sha256") != digest or len(str(digest or "")) != 64:
             return False
@@ -325,8 +329,8 @@ class DeviceReleaseService:
         if not versions.keys() <= rotations.keys():
             return False
         try:
-            rows = RenderCandidateRepository(self.database).require_for_execution_mode(
-                versions, "automatic_ai", content_mode=presentation,
+            rows = RenderCandidateRepository(self.database).require_for_presentation(
+                versions, content_mode=presentation,
             )
             for row in rows:
                 effective = resolve_effective_orientation(
@@ -342,6 +346,14 @@ class DeviceReleaseService:
         except (ValueError, TypeError, KeyError):
             return False
         return len(rows) == len(versions)
+
+    def _test_upload_content_is_current(self, options: object) -> bool:
+        if not isinstance(options, dict) or "history_photo_id" not in options or options["history_photo_id"] is None:
+            return True  # An explicitly uploaded test image has no library source.
+        photo_id = options["history_photo_id"]
+        return isinstance(photo_id, str) and bool(photo_id) and self.history_source_current(
+            photo_id, str(options.get("source_sha256") or ""), presentation=options.get("content_mode"),
+        )
 
     def _source(
         self,
@@ -404,8 +416,8 @@ class DeviceReleaseService:
             payload_state = connection.execute(
                 "SELECT reconciliation_status FROM releases WHERE id=?", (release_id,)
             ).fetchone()
-        if payload_state is not None and str(payload_state["reconciliation_status"]) == "payload_pruned":
-            return DeviceReleaseAuthorization(False, None, "payload_pruned", release_id)
+        if payload_state is not None and payload_state["reconciliation_status"] in ("payload_pruned", "payload_missing"):
+            return DeviceReleaseAuthorization(False, None, str(payload_state["reconciliation_status"]), release_id)
         source, assignment = self._source(
             device_id=device_id,
             profile_key=profile_key,
@@ -424,10 +436,11 @@ class DeviceReleaseService:
         options = manifest.get("render_options")
         plans = options.get("render_plans") if isinstance(options, dict) else None
         explicit_test_upload = source == "test_assignment" and not plans
-        if explicit_test_upload and isinstance(options, dict) and options.get("history_photo_id"):
-            if not self.history_source_current(options["history_photo_id"], str(options.get("source_sha256") or "")):
-                return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
-        if not explicit_test_upload and not self._formal_content_is_current(manifest):
+        content_current = (
+            self._test_upload_content_is_current(options) if explicit_test_upload
+            else self._formal_content_is_current(manifest)
+        )
+        if not content_current:
             return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
         return DeviceReleaseAuthorization(
             allowed=True,
@@ -476,8 +489,8 @@ class DeviceReleaseService:
             return DeviceReleaseAuthorization(False, None, "profile_mismatch", release_id)
         if release is not None and str(release["status"]) not in _DOWNLOADABLE_RELEASE_STATES:
             return DeviceReleaseAuthorization(False, None, "release_not_downloadable", release_id)
-        if release is not None and str(release["reconciliation_status"]) == "payload_pruned":
-            return DeviceReleaseAuthorization(False, None, "payload_pruned", release_id)
+        if release is not None and release["reconciliation_status"] in ("payload_pruned", "payload_missing"):
+            return DeviceReleaseAuthorization(False, None, str(release["reconciliation_status"]), release_id)
         try:
             release_dir, release_dir_identity, manifest = self._load_manifest(release_id)
         except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
@@ -1118,7 +1131,11 @@ class DeviceReleaseService:
         explicit_test_upload = authorization.source in {
             "test_assignment", "stock_direct_test", "stock_direct_test_expired",
         } and not plans
-        if not explicit_test_upload and not self._formal_content_is_current(manifest):
+        content_current = (
+            self._test_upload_content_is_current(options) if explicit_test_upload
+            else self._formal_content_is_current(manifest)
+        )
+        if not content_current:
             raise ValueError("Release 照片已排除、變更或等待人工判斷")
         entry = self.payload_entry_for_authorization(
             authorization, filename=filename, allow_multiple=allow_multiple

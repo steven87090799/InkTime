@@ -52,10 +52,16 @@ def test_docs_only_is_bounded_and_has_a_non_empty_tier_zero_plan():
     assert plan["skipped_gates"]
 
 
+def test_shared_helpers_and_benchmarks_select_full_suite():
+    for path in ("tests/conftest.py", "tests/integration/fixtures/example.json", "tests/performance/example.py"):
+        assert build_test_plan([path], draft_context())["ci_mode"] == FULL_MODE
+
+
 def test_ordinary_python_change_routes_its_owner_without_python_full_suite():
     plan = build_test_plan(["inktime/app/api/photos.py"], draft_context())
 
     assert "python" in plan["changed_domains"]
+    assert {"scanner_photos_owner", "web_api_owner"} <= set(plan["selected_test_suites"])
     assert "python_application_owner" in plan["selected_test_suites"]
     assert "python_application_owner" in plan["selected_owner_suites"]
     assert {"ruff", "mypy"} <= set(plan["selected_test_suites"])

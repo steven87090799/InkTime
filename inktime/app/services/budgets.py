@@ -3,7 +3,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import math
 import time
-from uuid import uuid4
+import json
+from pathlib import Path
+from urllib.parse import urlsplit
+from ipaddress import ip_address
 
 from inktime.app.db import Database
 from inktime.app.providers.base import compatible_rejection_confirmed
@@ -13,7 +16,7 @@ import hashlib
 from inktime.app.repositories.usage import UsageRepository
 from inktime.app.repositories.settings import SettingsRepository
 from inktime.app.services.usage_periods import usage_periods
-from inktime.app.services.openai_budget import OpenAIBudget, OpenAIBudgetExceeded
+from inktime.app.services.openai_budget import OpenAIBudget
 
 
 class BudgetExceeded(RuntimeError):
@@ -238,9 +241,9 @@ class BudgetService:
                     raise BudgetExceeded("未決請求的預留金額不可改寫")
                 return
             limits = self.settings.get_many(
-                ["budget.daily_stop", "budget.monthly_stop", "budget.photo_max", "budget.max_tokens"],
+                ["budget.daily_stop", "budget.monthly_stop", "budget.photo_max", "budget.max_tokens", "budget.unknown_request_reserve"],
                 defaults={"budget.daily_stop": 10, "budget.monthly_stop": 100, "budget.photo_max": .25,
-                          "budget.max_tokens": 8000}, fresh=True,
+                          "budget.max_tokens": 8000, "budget.unknown_request_reserve": .25}, fresh=True,
             )
             if photo_id and job_id:
                 job = connection.execute(
@@ -313,16 +316,20 @@ class BudgetService:
             model, Usage(input_tokens=max(8000, int(self.settings.get("budget.max_tokens", 8000))),
                          output_tokens=output_tokens),
         )
-        if ((estimate is None or not math.isfinite(estimate) or estimate <= 0)
-                and getattr(provider, "kind", None) == "openai" and self.openai.enabled()
-                and self.settings.get("analysis.openai_backfill_policy", "oldest") != "oldest"):
-            raise OpenAIBudgetExceeded("review", "請先確認此 OpenAI 模型的價格，才能使用每月額度")
         if estimate is not None and math.isfinite(estimate) and estimate > 0:
             return float(estimate)
         kind = getattr(provider, "kind", None)
         options = getattr(provider, "options", {}) or {}
         caps = options.get("max_price", {})
-        if kind == "ollama" or (kind == "openrouter" and options.get("free_only")
+        if kind == "ollama":
+            try:
+                host = urlsplit(str(getattr(provider, "base_url", ""))).hostname or ""
+                if host == "localhost" or ip_address(host).is_loopback:
+                    return 0.0
+            except ValueError:
+                pass
+            return floor
+        if (kind == "openrouter" and options.get("free_only")
                                  and all(caps.get(key) == 0 for key in ("prompt", "completion", "request", "image"))):
             return 0.0
         return floor
@@ -334,34 +341,51 @@ class BudgetService:
         function = getattr(provider, method)
         if not callable(function):
             raise ValueError("diagnostic provider method must be callable")
-        request_key = "diagnostic:" + str(uuid4())
-        content_key = hashlib.sha256(request_key.encode()).hexdigest()
+        # Retry identity survives new temporary paths and new attempt objects.
+        # Only digests reach the ledger. Completed runs can be deliberately repeated.
+        inputs = {k: v for k, v in kwargs.items() if k not in {
+            "vision_attempt", "provider_request_context_id", "image_path"
+        }}
+        if kwargs.get("image_path") is not None:
+            with Path(kwargs["image_path"]).open("rb") as stream:
+                inputs["image_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        signature = json.dumps([getattr(provider, "provider_id", None), provider.name,
+                                getattr(provider, "base_url", ""), method, inputs], sort_keys=True)
+        content_key = hashlib.sha256(("diagnostic:" + signature).encode()).hexdigest()
+        request_key = "diagnostic:" + content_key
         model = str(kwargs["model"])
         operations = BillableOperationRepository(self.database)
         with self.database.operation_lock(paid_operation_lock_name(content_key)):
-            operation_id, _ = operations.begin(content_key, request_key,
+            operation_id, response = operations.begin(content_key, request_key,
                 context={"provider": provider.name, "model": model, "purpose": "diagnostic_" + method})
             reservation_id = "vision:" + operation_id
-            try:
-                self.reserve(reservation_id, self.estimate_reserve(
-                    provider, model, output_tokens=int(kwargs.get("max_tokens") or 2048)),
-                    provider_id=getattr(provider, "provider_id", None))
-            except Exception:
-                operations.finish(operation_id, not_sent=True)
-                raise
-            started_at = datetime.now(timezone.utc).isoformat()
-            started = time.monotonic()
-            try:
-                response = function(**kwargs)
-            except Exception as error:
-                if request_definitely_not_sent(error) or (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
-                    self.release(reservation_id)
-                    if (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
-                        operations.finish_rejected(operation_id, error)
-                    else:
-                        operations.finish(operation_id, not_sent=True)
-                raise
-            operations.save_response(operation_id, response)
+            if response is None:
+                try:
+                    self.reserve(reservation_id, self.estimate_reserve(
+                        provider, model, output_tokens=int(kwargs.get("max_tokens") or 2048)),
+                        provider_id=getattr(provider, "provider_id", None))
+                except Exception:
+                    operations.finish(operation_id, not_sent=True)
+                    raise
+                started_at = datetime.now(timezone.utc).isoformat()
+                started = time.monotonic()
+                try:
+                    response = function(**kwargs)
+                except Exception as error:
+                    if request_definitely_not_sent(error) or (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
+                        self.release(reservation_id)
+                        if (openai_request_rejected(provider, error) or compatible_rejection_confirmed(provider, error)):
+                            operations.finish_rejected(operation_id, error)
+                        else:
+                            operations.finish(operation_id, not_sent=True)
+                    raise
+                operations.save_response(operation_id, response)
+            else:
+                started = time.monotonic()
+                with self.database.session() as connection:
+                    started_at = connection.execute(
+                        "SELECT created_at FROM billable_operations WHERE id=?", (operation_id,)
+                    ).fetchone()[0]
             usage = response.usage
             estimated = provider.estimate_cost(str(response.served_model or model), usage) if usage.tokens_reported else None
             actual = usage.provider_reported_cost
@@ -376,9 +400,14 @@ class BudgetService:
                 cache_write_tokens=usage.cache_write_tokens, operation_id=operation_id,
                 cost_source="provider_reported" if actual is not None else "estimated" if estimated is not None else "unknown",
             )
-            operations.finish(operation_id)
-            if actual is not None or estimated is not None:
-                self.release(reservation_id)
+            # Usage is idempotent by operation_id. Keep the saved response
+            # recoverable until the reservation and completion commit together.
+            with self.database.transaction() as connection:
+                operations.finish(operation_id, connection=connection)
+                if actual is not None or estimated is not None:
+                    connection.execute(
+                        "UPDATE budget_reservations SET state='released' WHERE id=?", (reservation_id,)
+                    )
             return response
 
     def assert_request_allowed(self, job_id: str | None, photo_id: str | None) -> None:

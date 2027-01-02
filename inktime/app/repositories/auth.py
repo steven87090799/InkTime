@@ -144,7 +144,12 @@ class AuthRepository:
                 """,
                 (normalized, username.strip()),
             ).fetchone()
-        if row is None or not row["enabled"] or not verify_password(row["password_hash"], password):
+            # Use the installation's actual hash parameters for unknown users too.
+            reference = row if row is not None else connection.execute(
+                "SELECT password_hash FROM users LIMIT 1"
+            ).fetchone()
+        verified = reference is not None and verify_password(reference["password_hash"], password)
+        if row is None or not row["enabled"] or not verified:
             return None
         return row
 

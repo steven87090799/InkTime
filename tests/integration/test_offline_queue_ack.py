@@ -79,6 +79,10 @@ def test_queue_ack_batch_is_bounded_independent_and_idempotent(client, app):
         headers={"Authorization": f"Bearer {token}"},
     ).get_json()
     version = manifest["queue_version"]
+    for invalid_release in (foreign_release["release_id"], None, 123):
+        rejected = _ack(client, token, item["id"], version, "MANIFEST_RECEIVED",
+                        "batch-0", release_id=invalid_release)
+        assert rejected.status_code == 400
     events = [
         {
             "queue_item_id": item["id"],
@@ -694,7 +698,10 @@ def test_display_completed_pointer_uses_event_time_and_replay_keeps_one_history(
         "idempotency_key": "display-late-a",
     }
     queue.queue_ack(device_id=device_id, payload=late_payload)
-    queue.queue_ack(device_id=device_id, payload=late_payload)
+    with pytest.raises(ValueError, match="顯示結果"):
+        queue.queue_ack(device_id=device_id, payload={**late_payload, "display_skipped": True,
+                                                       "skip_reason": "same_sha256"})
+    assert queue.queue_ack(device_id=device_id, payload=late_payload)["idempotent"]
 
     at("2026-08-03T16:00:00+00:00")
     with pytest.raises(ValueError, match="相同 displayed_at"):

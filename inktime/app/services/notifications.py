@@ -419,38 +419,40 @@ class DeviceNotificationService:
                     (notification_id, owner),
                 )
             return {"notification_id": notification_id, "status": "disabled", "delivered": False}
-        read_timeout = float(self.settings.get("notification.webhook_timeout_seconds", 10))
-        connect_timeout = min(3.0, max(1.0, read_timeout))
-        token = self.secrets.get(WEBHOOK_SECRET_KEY) or ""
-        event_id = str(row["webhook_idempotency_key"])
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "InkTime/2",
-            "Idempotency-Key": event_id,
-            "X-InkTime-Event-ID": event_id,
-        }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        payload = {
-            "schema_version": 1,
-            "event_id": event_id,
-            "notification_id": int(row["id"]),
-            "kind": str(row["kind"]),
-            "level": str(row["level"]),
-            "title": str(row["title"]),
-            "message": str(row["message"]),
-            "device": (
-                {"id": str(row["device_id"]), "name": str(row["device_name"])} if row["device_id"] else None
-            ),
-            "details": json.loads(str(row["details_json"])),
-            "created_at": str(row["created_at"]),
-        }
         self._metrics["attempt"] += 1
         response = None
         error = ""
         retryable = True
         delivered = False
         try:
+            read_timeout = float(self.settings.get("notification.webhook_timeout_seconds", 10))
+            if not 0 < read_timeout < 300:
+                raise ValueError("invalid webhook timeout")
+            connect_timeout = min(3.0, max(1.0, read_timeout))
+            token = self.secrets.get(WEBHOOK_SECRET_KEY) or ""
+            event_id = str(row["webhook_idempotency_key"])
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "InkTime/2",
+                "Idempotency-Key": event_id,
+                "X-InkTime-Event-ID": event_id,
+            }
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            payload = {
+                "schema_version": 1,
+                "event_id": event_id,
+                "notification_id": int(row["id"]),
+                "kind": str(row["kind"]),
+                "level": str(row["level"]),
+                "title": str(row["title"]),
+                "message": str(row["message"]),
+                "device": (
+                    {"id": str(row["device_id"]), "name": str(row["device_name"])} if row["device_id"] else None
+                ),
+                "details": json.loads(str(row["details_json"])),
+                "created_at": str(row["created_at"]),
+            }
             response = self.session.post(
                 url,
                 json=payload,
@@ -471,6 +473,10 @@ class DeviceNotificationService:
             http.client.HTTPException,
         ) as exc:
             error = type(exc).__name__
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            # A malformed stored notification cannot be repaired by delivery retries.
+            error = type(exc).__name__
+            retryable = False
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         current_text = current.isoformat()
         attempts = int(row["webhook_attempts"]) + 1

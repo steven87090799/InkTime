@@ -1248,7 +1248,8 @@ class OfflineScheduleRepository:
                 ).astimezone(timezone.utc)
                 releases = {str(row["id"]): row for row in connection.execute(
                     "SELECT id,manifest_json FROM releases WHERE id IN (SELECT value FROM json_each(?)) "
-                    "AND status='published' AND reconciliation_status!='payload_pruned' AND render_profile=?",
+                    "AND (status='published' OR (status='superseded' AND reconciliation_status='ok')) "
+                    "AND reconciliation_status NOT IN ('payload_pruned','payload_missing') AND render_profile=?",
                     (json.dumps(normalized_release_ids), str(device["panel_profile"])),
                 )}
                 queued_releases = {str(row[0]) for row in connection.execute(
@@ -1462,8 +1463,8 @@ class OfflineScheduleRepository:
                 release = connection.execute(
                     """
                     SELECT id,manifest_json FROM releases
-                    WHERE id=? AND status='published'
-                      AND reconciliation_status!='payload_pruned'
+                    WHERE id=? AND (status='published' OR (status='superseded' AND reconciliation_status='ok'))
+                      AND reconciliation_status NOT IN ('payload_pruned','payload_missing')
                       AND render_profile=?
                     """,
                     (normalized_release_id, str(schedule["panel_profile"])),

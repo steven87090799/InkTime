@@ -358,10 +358,13 @@ def effective_provider_contract(plan: Mapping[str, Any], provider_id: str, model
     actual_model = str(selected.get("model") or plan.get("model") or plan.get("high_model") or "")
     if actual_model != model:
         return None
+    rules_digest = plan.get("scoring_rules_sha256")
+    if not rules_digest and plan.get("scoring_rules"):
+        rules_digest = hashlib.sha256(str(plan["scoring_rules"]).encode("utf-8")).hexdigest()
     return fingerprint({
         "provider_id": provider_id, "revision": selected["config_revision"], "model": model,
         "prompt_version": plan.get("prompt_version"), "schema_version": plan.get("schema_version"),
-        "schema_kind": plan.get("schema_kind"), "scoring_rules_sha256": plan.get("scoring_rules_sha256"),
+        "schema_kind": plan.get("schema_kind"), "scoring_rules_sha256": rules_digest,
         "caption_controls": plan.get("caption_controls") or {},
         "reasoning_effort": plan.get("reasoning_effort"),
         "vision_input": plan.get("vision_input") or plan.get("high_vision_input") or {},

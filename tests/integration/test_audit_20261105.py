@@ -20,6 +20,9 @@ from tests.unit.test_scoring import LabProvider
 def test_native_benchmark_uses_registered_account_and_refuses_exhausted_budget(app, monkeypatch, account):
     setup_dual(app, **{"openai_budget.cycle_limit": 1})
     record_cost(app, 1)
+    app.extensions["inktime_settings_repository"].update(
+        "analysis.execution_mode", "local_with_manual_ai", changed_by="test", source_ip="local"
+    )
     budgets = app.extensions["inktime_budget_service"]
     service = ModelBenchmarkService(budgets=budgets, provider_id=account)
     axis = service.build_axes(provider="openai", models=["gpt-6-luna"], image_sides=[512],
@@ -38,6 +41,9 @@ def test_native_benchmark_uses_registered_account_and_refuses_exhausted_budget(a
 
 def test_native_diagnostic_receipt_and_reservation_use_same_account(app, monkeypatch):
     setup_dual(app)
+    app.extensions["inktime_settings_repository"].update(
+        "analysis.execution_mode", "local_with_manual_ai", changed_by="test", source_ip="local"
+    )
     budgets = app.extensions["inktime_budget_service"]
     service = ModelBenchmarkService(budgets=budgets, provider_id="direct-test")
     axis = service.build_axes(provider="openai", models=["gpt-6-luna"], image_sides=[512],

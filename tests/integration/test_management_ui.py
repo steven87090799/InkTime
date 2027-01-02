@@ -1470,7 +1470,7 @@ def test_photo_cards_never_present_excluded_screenshot_or_severe_blur_as_high_sc
     assert "本機品質分" in detail
     assert "模糊 44.54／對比 11.80" in detail
     assert "模糊 &lt; 60 且對比 &lt; 15" in detail
-    assert "明確截圖即使是最愛、手動要求或停用預篩仍受限制" in detail
+    assert "截圖可送模型分析，會同時參考本機與模型結果決定是否顯示" in detail
     assert "疑似缺陷保留供參考，不降低 AI 選片分" in detail
 
 

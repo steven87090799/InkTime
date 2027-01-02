@@ -15,6 +15,7 @@ from pathlib import Path
 import random
 import re
 import time
+import unicodedata
 from typing import Any, cast
 
 from inktime.app.core.json_values import json_bool, json_int
@@ -104,14 +105,27 @@ PORTRAIT_ONLY_LAYOUTS = {"calendar", "weather_sensor"}
 LOGGER = logging.getLogger("render")
 
 
+def _caption_units(text: str) -> list[str]:
+    units: list[str] = []
+    for char in text:
+        if units and (unicodedata.category(char).startswith("M") or char == "\u200d"
+                      or units[-1].endswith("\u200d") or 0x1F3FB <= ord(char) <= 0x1F3FF):
+            units[-1] += char
+        else:
+            units.append(char)
+    return units
+
+
 def _fit_caption_line(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int) -> str:
     if draw.textlength(text, font=font) <= width:
         return text
     suffix = "..."
-    fitted = text
-    while fitted and draw.textlength(fitted + suffix, font=font) > width:
-        fitted = fitted[:-1]
-    return fitted.rstrip() + suffix
+    if draw.textlength(suffix, font=font) > width:
+        return ""
+    units = _caption_units(text)
+    while units and draw.textlength("".join(units) + suffix, font=font) > width:
+        units.pop()
+    return "".join(units).rstrip() + suffix
 
 
 def _required_rect(rect: Rect | None, slot: str) -> Rect:
@@ -165,8 +179,11 @@ def draw_caption_footer(
         remaining = text.strip()
         while remaining and len(lines) < capacity:
             line = ""
-            for char in remaining:
+            for char in _caption_units(remaining):
                 if draw.textlength(line + char, font=font) > width:
+                    word = re.search(r"[a-zA-Z0-9]+$", line)
+                    if word and word.start() and char.isascii() and char.isalnum():
+                        line = line[:word.start()]
                     break
                 line += char
             if not line:
@@ -366,8 +383,8 @@ class RenderService:
             raise KeyError(secondary_id)
         if (layout_key == "adaptive_memory" or auto_photo_requested) and secondary is not None:
             production_secondary = (
-                self.candidates.require_for_execution_mode(
-                    [str(secondary["id"])], execution_mode(self.settings),
+                self.candidates.require_for_presentation(
+                    [str(secondary["id"])],
                     content_mode=content_mode(self.settings),
                 )[0]
                 if auto_photo_requested
@@ -847,7 +864,8 @@ class RenderService:
                 "show_capture_date": bool(self.settings.get("render.show_capture_date", True)),
                 "timezone": str(self.settings.get("general.timezone", "Asia/Taipei")),
                 "weather_enabled": bool(self.settings.get("render.weather_enabled", False)),
-                "output_dimensions": [480, 800],
+                # The web preview is rotated after quantization. Panel bytes stay portrait.
+                "output_dimensions": [800, 480] if effective_frame == "landscape" else [480, 800],
             },
             "font_version": {
                 "resolved_identifier": hashlib.sha256(str(font_path).encode("utf-8")).hexdigest(),
@@ -856,6 +874,7 @@ class RenderService:
                 "sha256": self.fonts.digest(font_path),
             },
             "weather_snapshot": weather_snapshot,
+            "indoor_snapshot": self._latest_indoor() if layout_key == "weather_sensor" else None,
             "location_snapshot": hashlib.sha256(location_text.encode("utf-8")).hexdigest(),
             "renderer_version": RENDERER_VERSION,
         }
@@ -951,6 +970,8 @@ class RenderService:
             if photo["crop_focus_y"] is not None
             else 0.5
         )
+        focus_x = focus_x if 0.0 <= focus_x <= 1.0 else 0.5
+        focus_y = focus_y if 0.0 <= focus_y <= 1.0 else 0.5
         # Automatic features use the EXIF-normalized scan. Manual controls
         # already refer to the final, visually rotated image.
         box = None if manual else self._subject_box(photo)
@@ -2520,9 +2541,8 @@ class RenderService:
             selected = list(dict.fromkeys(str(row["id"]) for row in proposed))
             selection_run_ids.extend(str(row["selection_run_id"]) for row in proposed if row.get("selection_run_id"))
         # 明確指定與自動選片都必須在發布前重新驗證；不得使用過期候選或遺失來源契約。
-        required = self.candidates.require_for_execution_mode(
+        required = self.candidates.require_for_presentation(
             selected,
-            execution_mode(self.settings),
             content_mode=content_mode(self.settings),
         )
         selected = [str(row["id"]) for row in required]
@@ -2536,8 +2556,8 @@ class RenderService:
         if skipped:
             raise ValueError("RENDER-001 發布照片包含目標裝置暫時略過的照片，請重新選圖")
         def final_sources(compositions):
-            rows = self.candidates.require_for_execution_mode(
-                self._render_plan_photo_ids(compositions), execution_mode(self.settings),
+            rows = self.candidates.require_for_presentation(
+                self._render_plan_photo_ids(compositions),
                 content_mode=content_mode(self.settings),
             )
             return {str(row["id"]): str(row["eligibility_source"]) for row in rows}
@@ -2551,99 +2571,108 @@ class RenderService:
             manifests = []
             assignments: dict[str, str] = {}
             release_photo_ids: list[str] = []
-            for device_id in unique_device_ids:
-                device = effective_devices[device_id]
-                effective_layout = str(device.get("layout_mode") or layout_key)
-                profile_key = str(device["panel_profile"])
-                if profile_key not in DISPLAY_PROFILES:
-                    raise ValueError("RENDER-003 發布包含不支援的顯示 Profile")
-                device_orientation_metadata: list[dict[str, Any]] = []
-                if effective_layout == "auto_photo":
-                    composition_plans = self._auto_photo_plans(
-                        selected, quantity, device_config=device, profile=profile_key,
-                        selection_run_ids=selection_run_ids,
-                    )
-                elif effective_layout in {"photo_pair", "photo_pair_caption"}:
-                    composition_plans = [
-                        self.resolve_render_plan(
-                            selected[index],
-                            layout=effective_layout,
-                            secondary_photo_id=selected[index + 1] if index + 1 < len(selected) else None,
-                            device_config=device,
-                            profile=profile_key,
+            try:
+                for device_id in unique_device_ids:
+                    device = effective_devices[device_id]
+                    effective_layout = str(device.get("layout_mode") or layout_key)
+                    profile_key = str(device["panel_profile"])
+                    if profile_key not in DISPLAY_PROFILES:
+                        raise ValueError("RENDER-003 發布包含不支援的顯示 Profile")
+                    device_orientation_metadata: list[dict[str, Any]] = []
+                    if effective_layout == "auto_photo":
+                        composition_plans = self._auto_photo_plans(
+                            selected, quantity, device_config=device, profile=profile_key,
+                            selection_run_ids=selection_run_ids,
                         )
-                        for index in range(0, min(len(selected), quantity * 2), 2)
+                    elif effective_layout in {"photo_pair", "photo_pair_caption"}:
+                        composition_plans = [
+                            self.resolve_render_plan(
+                                selected[index],
+                                layout=effective_layout,
+                                secondary_photo_id=selected[index + 1] if index + 1 < len(selected) else None,
+                                device_config=device,
+                                profile=profile_key,
+                            )
+                            for index in range(0, min(len(selected), quantity * 2), 2)
+                        ]
+                    else:
+                        composition_plans = [
+                            self.resolve_render_plan(photo_id, layout=effective_layout, device_config=device,
+                                                     profile=profile_key, selection_target_date=selection_target, display_date=display_date)
+                            for photo_id in selected[:quantity]
+                        ]
+                    eligibility_sources = final_sources(composition_plans)
+                    for plan in composition_plans:
+                        plan["primary_eligibility_source"] = eligibility_sources.get(
+                            str(plan["primary_photo_id"])
+                        )
+                        plan["secondary_eligibility_source"] = (
+                            eligibility_sources.get(str(plan["secondary_photo_id"]))
+                            if plan.get("secondary_photo_id")
+                            else None
+                        )
+                    release_photo_ids.extend(self._render_plan_photo_ids(composition_plans))
+                    dither_plan = self.resolve_effective_dither(
+                        self._render_plan_rows(composition_plans), device_config=device
+                    )
+                    color_distance = str(self.settings.get("render.color_distance", "oklab"))
+                    dither_strength = float(self.settings.get("render.dither_strength", 1.0))
+                    manifest_plans = self._manifest_render_plans(
+                        composition_plans,
+                        profile_key=profile_key,
+                        dither_plan=dither_plan,
+                        color_distance=color_distance,
+                        dither_strength=dither_strength,
+                    )
+                    images = [
+                        (
+                            "+".join(
+                                photo_id
+                                for photo_id in (plan["primary_photo_id"], plan["secondary_photo_id"])
+                                if photo_id
+                            ),
+                            self._render_plan_image(
+                                plan,
+                                device_config=device,
+                                orientation_metadata=device_orientation_metadata,
+                            ),
+                        )
+                        for plan in composition_plans
                     ]
-                else:
-                    composition_plans = [
-                        self.resolve_render_plan(photo_id, layout=effective_layout, device_config=device,
-                                                 profile=profile_key, selection_target_date=selection_target, display_date=display_date)
-                        for photo_id in selected[:quantity]
-                    ]
-                eligibility_sources = final_sources(composition_plans)
-                for plan in composition_plans:
-                    plan["primary_eligibility_source"] = eligibility_sources.get(
-                        str(plan["primary_photo_id"])
+                    manifest = self.publisher.publish(
+                        images,
+                        profile_key=profile_key,
+                        dither=str(dither_plan["effective_dither"]),
+                        color_distance=color_distance,
+                        dither_strength=dither_strength,
+                        orientation=self._check_composition(composition_plans, [device_id]),
+                        activate=False,
+                        metadata={
+                            "device_id": device_id,
+                            "layout_mode": device.get("layout_mode") or layout_key,
+                            "aggregation_scope": "release",
+                            "content_mode": content_mode(self.settings),
+                            "render_plans": manifest_plans,
+                            "quantization_plan": self._quantization_metadata(
+                                profile_key,
+                                dither_plan,
+                                color_distance=color_distance,
+                                dither_strength=dither_strength,
+                            ),
+                            "photo_orientations": device_orientation_metadata,
+                            **dither_plan,
+                        },
                     )
-                    plan["secondary_eligibility_source"] = (
-                        eligibility_sources.get(str(plan["secondary_photo_id"]))
-                        if plan.get("secondary_photo_id")
-                        else None
-                    )
-                release_photo_ids.extend(self._render_plan_photo_ids(composition_plans))
-                dither_plan = self.resolve_effective_dither(
-                    self._render_plan_rows(composition_plans), device_config=device
-                )
-                color_distance = str(self.settings.get("render.color_distance", "oklab"))
-                dither_strength = float(self.settings.get("render.dither_strength", 1.0))
-                manifest_plans = self._manifest_render_plans(
-                    composition_plans,
-                    profile_key=profile_key,
-                    dither_plan=dither_plan,
-                    color_distance=color_distance,
-                    dither_strength=dither_strength,
-                )
-                images = [
-                    (
-                        "+".join(
-                            photo_id
-                            for photo_id in (plan["primary_photo_id"], plan["secondary_photo_id"])
-                            if photo_id
-                        ),
-                        self._render_plan_image(
-                            plan,
-                            device_config=device,
-                            orientation_metadata=device_orientation_metadata,
-                        ),
-                    )
-                    for plan in composition_plans
-                ]
-                manifest = self.publisher.publish(
-                    images,
-                    profile_key=profile_key,
-                    dither=str(dither_plan["effective_dither"]),
-                    color_distance=color_distance,
-                    dither_strength=dither_strength,
-                    orientation=self._check_composition(composition_plans, [device_id]),
-                    activate=False,
-                    metadata={
-                        "device_id": device_id,
-                        "layout_mode": device.get("layout_mode") or layout_key,
-                        "aggregation_scope": "release",
-                        "content_mode": content_mode(self.settings),
-                        "render_plans": manifest_plans,
-                        "quantization_plan": self._quantization_metadata(
-                            profile_key,
-                            dither_plan,
-                            color_distance=color_distance,
-                            dither_strength=dither_strength,
-                        ),
-                        "photo_orientations": device_orientation_metadata,
-                        **dither_plan,
-                    },
-                )
-                manifests.append(manifest)
-                assignments[device_id] = str(manifest["release_id"])
+                    manifests.append(manifest)
+                    assignments[device_id] = str(manifest["release_id"])
+            except Exception:
+                if _virtual_preview is None:
+                    for staged in manifests:
+                        try:
+                            self.publisher.mark_orphan(str(staged["release_id"]), "group_stage_failed")
+                        except OSError:
+                            pass  # Preserve the original staging failure.
+                raise
             published = self.release_coordinator.publish(
                 manifests,
                 created_by=created_by,
@@ -2712,36 +2741,45 @@ class RenderService:
         release_orientation = self._check_composition(plans, selection_devices)
         manifests = []
         stage = _virtual_preview.stage if _virtual_preview is not None else self._stage_formal_release
-        for profile_key in selected_profiles:
-            manifest_plans = self._manifest_render_plans(
-                plans,
-                profile_key=profile_key,
-                dither_plan=dither_plan,
-                color_distance=color_distance,
-                dither_strength=dither_strength,
-            )
-            manifest = stage(
-                images,
-                profile_key=profile_key,
-                dither=dither,
-                color_distance=color_distance,
-                dither_strength=dither_strength,
-                orientation=release_orientation,
-                metadata={
-                    "aggregation_scope": "release",
-                    "content_mode": content_mode(self.settings),
-                    "render_plans": manifest_plans,
-                    "quantization_plan": self._quantization_metadata(
-                        profile_key,
-                        dither_plan,
-                        color_distance=color_distance,
-                        dither_strength=dither_strength,
-                    ),
-                    "photo_orientations": release_orientation_metadata,
-                    **dither_plan,
-                },
-            )
-            manifests.append(manifest)
+        try:
+            for profile_key in selected_profiles:
+                manifest_plans = self._manifest_render_plans(
+                    plans,
+                    profile_key=profile_key,
+                    dither_plan=dither_plan,
+                    color_distance=color_distance,
+                    dither_strength=dither_strength,
+                )
+                manifest = stage(
+                    images,
+                    profile_key=profile_key,
+                    dither=dither,
+                    color_distance=color_distance,
+                    dither_strength=dither_strength,
+                    orientation=release_orientation,
+                    metadata={
+                        "aggregation_scope": "release",
+                        "content_mode": content_mode(self.settings),
+                        "render_plans": manifest_plans,
+                        "quantization_plan": self._quantization_metadata(
+                            profile_key,
+                            dither_plan,
+                            color_distance=color_distance,
+                            dither_strength=dither_strength,
+                        ),
+                        "photo_orientations": release_orientation_metadata,
+                        **dither_plan,
+                    },
+                )
+                manifests.append(manifest)
+        except Exception:
+            if _virtual_preview is None:
+                for staged in manifests:
+                    try:
+                        self.publisher.mark_orphan(str(staged["release_id"]), "group_stage_failed")
+                    except OSError:
+                        pass  # Preserve the original staging failure.
+            raise
         if _virtual_preview is not None:
             return manifests[0] if len(manifests) == 1 else {"releases": manifests}
         published = self.release_coordinator.publish(

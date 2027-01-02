@@ -1138,7 +1138,7 @@ class RenderWorkloadService:
             if settings.get("operation") == "history_test_release":
                 from inktime.app.services.device_releases import DeviceReleaseService
                 if not DeviceReleaseService(self.jobs.database, self.release_dir).history_source_current(
-                    settings["source_photo_id"], settings["photo_sha"]
+                    settings["source_photo_id"], settings["photo_sha"], presentation=settings.get("content_mode")
                 ):
                     raise ValueError("HISTORY-002 相片版本或資格已變更，請重新預覽")
             current = self.devices.get(device_id)
@@ -1261,6 +1261,7 @@ class RenderWorkloadService:
                             "pipeline": prepared_result["pipeline"],
                             "source_size": prepared_result["source_size"],
                             "source_sha256": str(settings.get("photo_sha", "")),
+                            **({"content_mode": settings["content_mode"]} if settings.get("content_mode") else {}),
                             "history_photo_id": settings.get("source_photo_id") if settings.get("operation") == "history_test_release" else None,
                             "caption": prepared_result.get("caption", ""),
                             "font_reference": prepared_result.get("font_reference", ""),

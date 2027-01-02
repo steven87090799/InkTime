@@ -391,7 +391,12 @@ bool DeviceConfigStore::load(
       return false;
     }
     String pointer_error;
-    if (!writePointer(store, slot, generation, pointer_error)) {
+    char current_slot = 0;
+    uint64_t current_generation = 0;
+    bool present = false;
+    const bool matches = readPointer(store, current_slot, current_generation, present, pointer_error)
+      && present && current_slot == slot && current_generation == generation;
+    if (!matches && !writePointer(store, slot, generation, pointer_error)) {
       store.end();
       setError(recovery_error, "PAIRING-NVS-005");
       return false;
@@ -433,8 +438,13 @@ bool DeviceConfigStore::load(
     // A journal is authoritative.  Never fall through to generic A/B
     // selection while an interrupted transaction still names its outcome.
     const bool candidate_wins = journal.phase == configstore::JournalPhase::ConfigCommitted;
+    // FFat may have switched just before the SchedulePromoted write.
+    // Only the mounted schedule can distinguish these two Prepared cases.
     const bool schedule_promotion_pending =
-      journal.phase == configstore::JournalPhase::SchedulePromoted;
+      journal.phase == configstore::JournalPhase::SchedulePromoted
+      || (journal.phase == configstore::JournalPhase::Prepared
+          && !journal.target_schedule_id.empty()
+          && journal.target_schedule_id != configstore::kGenericCommitTargetScheduleId);
     const char recovery_slot = candidate_wins
       ? journal.prepared_slot : journal.previous_active_slot;
     const uint64_t recovery_generation = candidate_wins
@@ -473,7 +483,7 @@ bool DeviceConfigStore::load(
     payload = recovered;
     // SchedulePromoted intentionally remains for the cross-domain recovery
     // path: the schedule side must be observed before the candidate config is
-    // promoted.  Prepared, Aborted, and ConfigCommitted are complete locally.
+    // promoted. Only generic Prepared records can be discarded here.
     if (!schedule_promotion_pending) {
       String clear_error;
       if (!clearJournal(clear_error)) {
@@ -727,7 +737,14 @@ bool DeviceConfigStore::commitPreparedSlot(
     return active_ok;
   };
 
+  const bool scheduleAlreadyPromoted = journal.phase == configstore::JournalPhase::SchedulePromoted;
   const auto abortCommit = [&](const char* primary_error) -> bool {
+    if (scheduleAlreadyPromoted) {
+      // FFat cannot be rolled back by changing the NVS pointer. Leave the
+      // durable promotion or commit record for cross-store recovery.
+      setError(error, primary_error);
+      return false;
+    }
     configstore::RecoveryJournal aborted = journal;
     aborted.phase = configstore::JournalPhase::Aborted;
     String abort_error;

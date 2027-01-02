@@ -374,10 +374,10 @@ class ObservabilityService:
     def _check_schedules(self, now: datetime) -> None:
         with self.database.session() as c:
             tasks = c.execute(
-                "SELECT key,kind,next_run,last_success,last_failure,error_status,timeout_seconds,enabled FROM scheduled_tasks WHERE enabled=1 AND next_run IS NOT NULL ORDER BY next_run LIMIT 50"
+                "SELECT key,kind,next_run,last_success,last_failure,error_status,timeout_seconds,enabled FROM scheduled_tasks ORDER BY next_run LIMIT 50"
             ).fetchall()
         for task in tasks:
-            due = self._parse(task["next_run"])
+            due = self._parse(task["next_run"]) if task["enabled"] and task["next_run"] else None
             if not due or now <= due + timedelta(seconds=max(300, int(task["timeout_seconds"]))):
                 for code in (
                     "SCHEDULE-PREPARE-OVERDUE",

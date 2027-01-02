@@ -415,6 +415,13 @@ PY
   recovery_point=$recovery_dir
 fi
 
+echo "Recreating InkTime services; data and recovery point remain on the host if health checks fail..."
+if ! compose up -d --no-build --pull never --remove-orphans --wait --wait-timeout "${INKTIME_UPDATE_TIMEOUT_SECONDS:-180}"; then
+  echo "NAS-UPDATE-HEALTH-001 deployment did not become healthy; data=${data_path} recovery=${recovery_point} target=${target_image_ref}" >&2
+  echo "Inspect 'docker compose --env-file <env> -f docker-compose.nas.yml logs'; preserve /data and recovery metadata, and do not downgrade across an unverified schema." >&2
+  exit 1
+fi
+
 if [ "$write_marker" -eq 1 ]; then
   umask 077
   marker_tmp=$(mktemp "${data_path}/.inktime-deployment-root.new.XXXXXXXX")
@@ -426,13 +433,6 @@ if [ "$write_marker" -eq 1 ]; then
   } > "$marker_tmp"
   chmod 600 "$marker_tmp"
   mv -f "$marker_tmp" "$marker"
-fi
-
-echo "Recreating InkTime services; data and recovery point remain on the host if health checks fail..."
-if ! compose up -d --no-build --pull never --remove-orphans --wait --wait-timeout "${INKTIME_UPDATE_TIMEOUT_SECONDS:-180}"; then
-  echo "NAS-UPDATE-HEALTH-001 deployment did not become healthy; data=${data_path} recovery=${recovery_point} target=${target_image_ref}" >&2
-  echo "Inspect 'docker compose --env-file <env> -f docker-compose.nas.yml logs'; preserve /data and recovery metadata, and do not downgrade across an unverified schema." >&2
-  exit 1
 fi
 
 compose ps

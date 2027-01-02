@@ -246,7 +246,7 @@ def test_force_ai_cannot_send_manually_excluded_photo(app, tmp_path):
         assert connection.execute("SELECT COUNT(*) FROM billable_operations").fetchone()[0] == 0
 
 
-def test_confirmed_screenshot_cannot_cross_force_ai_send_boundary(app, tmp_path):
+def test_confirmed_screenshot_uses_one_model_call_and_stays_off_display(app, tmp_path):
     actor = create_admin(app)
     photo_id = _scan(app, tmp_path, screenshot=True)[0]
     _setting(app, "analysis.execution_mode", "local_with_manual_ai")
@@ -262,8 +262,9 @@ def test_confirmed_screenshot_cannot_cross_force_ai_send_boundary(app, tmp_path)
         force_recompute=True,
     )
 
-    assert result["stage"] == "prefilter"
-    assert provider.analyze_calls == 0
+    assert result["stage"] == "single"
+    assert provider.analyze_calls == 1
+    assert not app.extensions["inktime_photo_repository"].get_with_path(photo_id)["eligible"]
 
 
 def test_manual_ai_api_requires_explicit_restore_and_reuses_prior_results(client, app, tmp_path):
@@ -286,7 +287,7 @@ def test_manual_ai_api_requires_explicit_restore_and_reuses_prior_results(client
     assert [item["photo_id"] for item in app.extensions["inktime_job_repository"].list_items(job["id"])] == [excluded_id]
 
 
-def test_confirmed_screenshot_ai_api_is_controlled_and_creates_no_job(client, app, tmp_path):
+def test_confirmed_screenshot_ai_api_creates_one_job(client, app, tmp_path):
     create_admin(app)
     login(client)
     _enable_fake_usable_provider(app)
@@ -299,14 +300,9 @@ def test_confirmed_screenshot_ai_api_is_controlled_and_creates_no_job(client, ap
         f"/api/v1/photos/{photo_id}/ai", headers={"X-CSRF-Token": csrf(client)}
     )
 
-    assert response.status_code == 409
-    assert {key: response.json[key] for key in ("error_code", "message")} == {
-        "error_code": "VLM-008",
-        "message": "已確認為截圖；為保護隱私與額度，禁止送入 AI 模型",
-    }
-    assert response.json["user_error"]["title"] == "這張照片不允許傳送給模型"
+    assert response.status_code == 201
     with app.extensions["inktime_database"].session() as connection:
-        assert int(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]) == before_jobs
+        assert int(connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]) == before_jobs + 1
 
 
 def test_manual_ai_idempotency_key_is_namespaced_per_endpoint(client, app, tmp_path):

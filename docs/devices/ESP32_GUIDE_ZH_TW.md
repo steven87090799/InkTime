@@ -95,11 +95,13 @@ arduino-cli compile \
   --build-property "compiler.cpp.extra_flags=-DINKTIME_PANEL_GDEP073E01=1" \
   esp32/ink-display-7C-photo
 
-# 包含 PhotoPainter 的可信任 LAN build，未指定時只允許 HTTPS
+# Waveshare PhotoPainter（可信任 LAN，預設只允許 HTTPS）
+cp esp32/ink-display-7C-photo/inktime_photopainter_3M_16MB.csv \
+  esp32/ink-display-7C-photo/partitions.csv
 arduino-cli compile \
-  --fqbn 'esp32:esp32:esp32s3:FlashSize=4M' \
-  --build-property 'upload.maximum_size=1441792' \
-  --build-property "compiler.cpp.extra_flags=-DINKTIME_ALLOW_INSECURE_DEVICE_HTTP=1" \
+  --fqbn 'esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc' \
+  --build-property 'upload.maximum_size=3145728' \
+  --build-property 'compiler.cpp.extra_flags=-DINKTIME_ALLOW_INSECURE_DEVICE_HTTP=1 -DDEVICE_PROFILE=DEVICE_PROFILE_WAVESHARE_PHOTOPAINTER' \
   esp32/ink-display-7C-photo
 
 rm -f esp32/ink-display-7C-photo/partitions.csv

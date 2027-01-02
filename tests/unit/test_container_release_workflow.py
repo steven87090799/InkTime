@@ -32,6 +32,7 @@ def test_release_workflow_is_tag_only_and_uses_least_required_permissions():
     assert workflow["permissions"] == {
         "contents": "read",
         "checks": "read",
+        "actions": "read",
         "packages": "write",
         "attestations": "write",
         "id-token": "write",
@@ -87,6 +88,12 @@ def test_release_workflow_pins_actions_and_preserves_release_identity():
         "run"
     ]
     assert "completed:success" in exact_head_gate["run"]
+    assert 'gh run download "$run_id"' in exact_head_gate["run"]
+    assert "inktime-ci-provenance-$run_id" in exact_head_gate["run"]
+    assert ".source_head_sha == $sha and .tested_sha == $sha" in exact_head_gate["run"]
+    assert 'select(. == "full" or . == "impact")' in exact_head_gate["run"]
+    assert publish["outputs"]["ci_mode"] == "${{ steps.ci_evidence.outputs.ci_mode }}"
+    assert publish["outputs"]["ci_run_id"] == "${{ steps.ci_evidence.outputs.ci_run_id }}"
     assert steps.index(exact_head_gate) < steps.index(
         next(step for step in steps if step.get("name") == "Set up QEMU")
     )

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 from typing import Any, Iterable, List
 
+from inktime.app.repositories.analysis_eligibility import AI_ELIGIBLE_SQL
 from inktime.app.db import Database
 from .batch_result_staging import BatchResultStore
 
@@ -614,7 +615,7 @@ class AnalysisBatchRepository:
         now = utc_now()
         with self.database.transaction() as connection:
             cursor = connection.execute(
-                """
+                f"""
                 UPDATE analysis_batches
                 SET status='uploading',upload_attempt_id=?,side_effect_owner=?,side_effect_lease_until=?,
                     side_effect_version=side_effect_version+1,phase_started_at=?,updated_at=?,
@@ -623,8 +624,9 @@ class AnalysisBatchRepository:
                   AND (side_effect_lease_until IS NULL OR side_effect_lease_until<=?)
                   AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
                       LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
-                      AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256))
-                """,
+                      AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256
+                          OR p.lifecycle_status IS NOT 'active' OR NOT {AI_ELIGIBLE_SQL}))
+                """,  # noqa: S608 -- fixed eligibility predicate
                 (attempt_id, owner, lease_until, now, now, batch_id, now),
             )
         return bool(cursor.rowcount)
@@ -649,6 +651,21 @@ class AnalysisBatchRepository:
                 (input_file_id, input_file_bytes, now, now, batch_id, attempt_id, owner),
             )
         return bool(cursor.rowcount)
+
+    def retain_upload_for_cleanup(self, batch_id, attempt_id, owner, file_id, size) -> bool:
+        """A Files receipt exists but no Batch POST has been attempted."""
+        now = utc_now()
+        with self.database.transaction() as connection:
+            return bool(connection.execute(
+                """UPDATE analysis_batches SET input_file_id=?,input_file_bytes=?,
+                       status='cleanup_pending',remote_status='failed',cleanup_final_action='fail',
+                       cleanup_status='pending',last_error_code='BATCH-UPLOAD-PERSIST',
+                       phase_started_at=?,updated_at=?,side_effect_owner=NULL,side_effect_lease_until=NULL,
+                       side_effect_version=side_effect_version+1
+                   WHERE id=? AND status='uploading' AND upload_attempt_id=? AND side_effect_owner=?
+                     AND input_file_id IS NULL AND remote_batch_id IS NULL""",
+                (file_id, size, now, now, batch_id, attempt_id, owner),
+            ).rowcount)
 
     def mark_upload_unknown(
         self, batch_id: str, attempt_id: str, owner: str, error_code: str, error_message: str
@@ -679,7 +696,7 @@ class AnalysisBatchRepository:
         now = utc_now()
         with self.database.transaction() as connection:
             cursor = connection.execute(
-                """
+                f"""
                 UPDATE analysis_batches
                 SET status='submitting',submission_attempt_id=?,side_effect_owner=?,side_effect_lease_until=?,
                     side_effect_version=side_effect_version+1,phase_started_at=?,submitted_at=COALESCE(submitted_at,?),
@@ -689,8 +706,9 @@ class AnalysisBatchRepository:
                   AND (side_effect_lease_until IS NULL OR side_effect_lease_until<=?)
                   AND NOT EXISTS (SELECT 1 FROM analysis_batch_items i LEFT JOIN photos p ON p.id=i.photo_id
                       LEFT JOIN libraries l ON l.id=p.library_id WHERE i.batch_id=analysis_batches.id
-                      AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256))
-                """,
+                      AND i.status='pending' AND (l.enabled IS NOT 1 OR p.sha256 IS NOT i.content_sha256
+                          OR p.lifecycle_status IS NOT 'active' OR NOT {AI_ELIGIBLE_SQL}))
+                """,  # noqa: S608 -- fixed eligibility predicate
                 (attempt_id, owner, lease_until, now, now, now, batch_id, now),
             )
         return bool(cursor.rowcount)

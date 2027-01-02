@@ -30,7 +30,7 @@ class Spectra6_73 {
   void sendCommand(uint8_t command);
   void sendData(uint8_t data);
   void sendData(const uint8_t* data, size_t length);
-  bool powerOff();
+  bool powerOff(uint32_t timeoutMs = 60000);
 
   const BoardConfig& board_;
   bool transportOk_ = false;

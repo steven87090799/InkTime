@@ -39,7 +39,7 @@ def compatible_rejection_confirmed(provider, error: Exception) -> bool:
     if getattr(error, "ambiguous", False):
         return False
     info = getattr(error, "response_info", {}) or {}
-    return bool(info.get("pre_execution_refusal") is True and getattr(error, "http_status", 0) in {400, 401, 429})
+    return bool(info.get("pre_execution_refusal") is True and getattr(error, "http_status", 0) in {400, 401, 402, 403, 404, 413, 422, 429})
 
 
 def provider_process_timeout(provider) -> float:

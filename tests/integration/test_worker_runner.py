@@ -326,7 +326,8 @@ def test_cloud_job_with_an_empty_frozen_route_fails_without_discovering_provider
     assert "尚未設定可用 Provider" in error["message"]
 
 
-def test_runner_uses_the_frozen_job_plan_after_settings_change(app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("disable_ai", [False, True])
+def test_runner_uses_the_frozen_job_plan_after_settings_change(app, tmp_path, monkeypatch, disable_ai):
     root = tmp_path / "photos"
     root.mkdir()
     Image.effect_noise((900, 600), 100).convert("RGB").save(root / "a.jpg")
@@ -368,14 +369,18 @@ def test_runner_uses_the_frozen_job_plan_after_settings_change(app, tmp_path, mo
         analysis_fingerprint=fingerprint(plan),
         analysis_spec=plan,
     )
-    settings.update("analysis.ai_mode", "off", changed_by="test", source_ip="127.0.0.1")
+    if disable_ai:
+        settings.update("analysis.ai_mode", "off", changed_by="test", source_ip="127.0.0.1")
     settings.update("model.analysis_model", "changed-after-queue", changed_by="test", source_ip="127.0.0.1")
     job_service.start(job_id)
 
     assert WorkerRunner(app).run_once() == 1
     assert app.extensions["inktime_job_repository"].get(job_id)["status"] == "completed"
     assert routed == [(route, plan["scoring_rules"])]
-    assert provider.calls and provider.calls[0]["model"] == plan["model"]
+    if disable_ai:
+        assert not provider.calls
+    else:
+        assert provider.calls and provider.calls[0]["model"] == plan["model"]
     with app.extensions["inktime_database"].session() as connection:
         row = connection.execute(
             "SELECT analysis_fingerprint,analysis_spec_json FROM photo_analysis WHERE photo_id=? ORDER BY id DESC LIMIT 1",
@@ -464,7 +469,7 @@ def test_release_requested_by_ui_runs_as_background_job(client, app, monkeypatch
     login(client)
     response = client.post(
         "/api/v1/releases",
-        json={"photo_ids": []},
+        json={},
         headers={"X-CSRF-Token": csrf(client)},
     )
     assert response.status_code == 202
@@ -554,3 +559,68 @@ def test_virtual_display_inbox_scans_and_previews_without_provider_or_formal_rel
         assert "掃描完成，但這次沒有產生虛擬畫面" in client.get(response.json["detail_url"]).text
     assert item["attempts"] == 1
     assert WorkerRunner(app).run_once() == 0
+
+
+def test_worker_isolates_setup_failure_and_throttles_only_that_job(app, monkeypatch):
+    import inktime.app.workers.runner as module
+
+    repository = app.extensions["inktime_job_repository"]
+    ids = []
+    for label in ("bad", "good"):
+        job_id = repository.create_maintenance(
+            kind="cleanup", name=label, settings={"label": label}, created_by="tester"
+        )
+        app.extensions["inktime_job_service"].start(job_id)
+        ids.append(job_id)
+    original = module.validate_worker_settings
+    attempts = []
+
+    def validate(settings):
+        if settings.get("label") == "bad":
+            attempts.append(1)
+            raise RuntimeError("transient setup failure")
+        return original(settings)
+
+    monkeypatch.setattr(module, "validate_worker_settings", validate)
+    runner = WorkerRunner(app)
+    assert runner.run_once() == 1
+    assert repository.get(ids[1])["status"] == "completed"
+    assert runner.current is None
+    assert runner.run_once() == 0
+    assert len(attempts) == 1
+    with pytest.raises(RuntimeError, match="transient setup"):
+        runner.run_once(only_job_id=ids[0])
+    monkeypatch.setattr(module, "validate_worker_settings", original)
+    assert runner.run_once(only_job_id=ids[0]) == 1
+
+
+@pytest.mark.parametrize("status", ["paused", "budget_exceeded"])
+def test_preview_capacity_includes_resumable_jobs(app, status):
+    from inktime.app.repositories.jobs import PreviewCapacityError
+
+    jobs = app.extensions["inktime_job_repository"]
+    options = dict(kind="render_preview", name="preview", settings={}, created_by="tester",
+                   priority=6, per_user_limit=1, system_limit=1)
+    first = jobs.create_maintenance_with_capacity(**options)
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE jobs SET status=? WHERE id=?", (status, first))
+    assert jobs.active_count("render_preview", created_by="tester") == 1
+    with pytest.raises(PreviewCapacityError, match="user"):
+        jobs.create_maintenance_with_capacity(**options)
+    with pytest.raises(PreviewCapacityError, match="system"):
+        jobs.create_maintenance_with_capacity(**{**options, "created_by": "other"})
+
+
+def test_analysis_snapshot_mismatch_rolls_back_job_and_items(app, tmp_path):
+    photo_ids = _prepare_photos(app, tmp_path, count=2)
+    jobs = app.extensions["inktime_job_repository"]
+    with app.extensions["inktime_database"].session() as connection:
+        expected = dict(connection.execute("SELECT id,sha256 FROM photos"))
+        before = connection.execute("SELECT COUNT(*) FROM job_items").fetchone()[0]
+    expected[photo_ids[-1]] = "0" * 64
+    with pytest.raises(ValueError, match="IMG-CHANGED"):
+        jobs.create(name="changed snapshot", strategy="single", settings={}, created_by="tester",
+                    photo_ids=photo_ids, expected_hashes=expected)
+    with app.extensions["inktime_database"].session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM job_items").fetchone()[0] == before
+        assert connection.execute("SELECT 1 FROM jobs WHERE name='changed snapshot'").fetchone() is None

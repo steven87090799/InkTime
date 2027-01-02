@@ -397,7 +397,10 @@
   };
   if (canEdit) document.getElementById('preview-settings').addEventListener('click', () => preview().catch(error => validation(error.message)));
   form.addEventListener('submit', event => { event.preventDefault(); preview(true).catch(error => validation(error.message)); });
-  if (canEdit) document.getElementById('preview-save').addEventListener('click', () => save(true).catch(error => validation(error.message)));
+  if (canEdit) document.getElementById('preview-save').addEventListener('click', () => save(true).catch(error => {
+    document.getElementById('settings-preview-dialog').close();
+    validation(error.message || '請確認目前設定，再重新預覽。');
+  }));
   addEventListener('beforeunload', event => { if (dirty.size) { event.preventDefault(); event.returnValue = ''; } });
 
   let selectedSnapshot = null, rollbackId = null, snapshotSequence = 0;

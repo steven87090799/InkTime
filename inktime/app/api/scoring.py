@@ -228,6 +228,10 @@ def restore_profile(version_id: str):
 @bp.post("/api/v1/scoring/test")
 @administrator_required
 def test_scoring():
+    from inktime.app.domain.analysis.execution_mode import execution_mode, permits_manual_ai
+    policy = current_app.extensions["inktime_settings_repository"].get_many(["analysis.execution_mode"], fresh=True)
+    if not permits_manual_ai(execution_mode(policy)):
+        abort(409, description="目前模式不允許付費評分測試")
     uploaded = request.files.get("photo")
     if uploaded is None or not uploaded.filename:
         abort(400, description="IMG-002 請選擇測試照片")

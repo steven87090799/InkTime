@@ -2,6 +2,19 @@
   const refresh = document.getElementById('photo-scan-refresh');
   if (refresh) refresh.onclick = () => location.reload();
   const scanForm = document.getElementById('scan-form');
+  if (scanForm) {
+    const mode = scanForm.querySelector('[name="mode"]');
+    const thumbnails = scanForm.querySelector('[name="build_thumbnails"]');
+    if (mode && thumbnails) {
+      let manuallySet = false;
+      thumbnails.addEventListener('change', () => { manuallySet = true; });
+      const setDefault = () => {
+        if (!manuallySet) thumbnails.checked = mode.value !== 'metadata-only';
+      };
+      mode.addEventListener('change', setDefault);
+      setDefault();
+    }
+  }
   if (scanForm) scanForm.onsubmit = event => {
     event.preventDefault();
     const button = scanForm.querySelector('button');

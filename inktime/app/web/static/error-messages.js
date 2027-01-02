@@ -38,7 +38,7 @@
     if (!key && httpStatus) key = `HTTP-${httpStatus}`;
     let entry = {...(catalog[key] || fallback)};
     if (key === 'VLM-008' && /截圖|禁止上傳|never_upload/.test(raw)) {
-      entry = {title:'這張照片不允許傳送給模型',detail:'照片被確認為截圖，或已設定禁止上傳；這是照片的隱私保護條件，不是模型故障。',action:'到照片詳情核對本機預篩選與隱私設定；確認原因前不要重複提交。'};
+      entry = {title:'這張照片不允許傳送給模型',detail:'照片或內容相同的副本已受上傳限制。',action:'到照片詳情核對本機預篩選與隱私設定；確認原因前不要重複提交。'};
     } else if (key === 'VLM-008' && raw.includes('AI 模式目前為關閉')) {
       entry = {...(catalog['ANALYSIS-DISABLED'] || fallback)};
     } else if (/no endpoints found that can handle/i.test(raw)) {

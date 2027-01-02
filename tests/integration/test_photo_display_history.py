@@ -372,3 +372,22 @@ def test_empty_season_uses_labeled_high_score_fallback(app, tmp_path):
     chosen = next(row for row in run["candidates"] if row["selected"])
     assert chosen["snapshot"]["match_type"] == "ranked_fallback"
     assert chosen["snapshot"]["captured_month_day"] == "04-01"
+
+
+def test_display_history_separates_publish_and_ack_even_with_old_corrupt_metadata(app, tmp_path):
+    _photo(app, tmp_path / "history", "history")
+    database = app.extensions["inktime_database"]
+    published_at, confirmed_at = "2026-11-01T08:00:00Z", "2026-11-01T08:01:00Z"
+    with database.transaction() as connection:
+        connection.executemany(
+            """INSERT INTO display_history(photo_id,history_date,selection_method,displayed_at,metadata_json)
+               VALUES ('history','2026-11-01',?,?,?)""",
+            [("scheduled", published_at, "{old-invalid"), ("device_queue_ack", confirmed_at, "{}")],
+        )
+    history = DisplayHistoryRepository(database).list(target_date="2026-11-01", tab="displays")
+    assert history["total"] == 2
+    confirmed, published = history["items"]
+    assert confirmed["confirmed_at"] == confirmed_at
+    assert confirmed["published_at"] is None
+    assert published["published_at"] == published_at
+    assert published["confirmed_at"] is None

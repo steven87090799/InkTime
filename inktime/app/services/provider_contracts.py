@@ -444,11 +444,9 @@ def run_provider_contract(provider: Any, *, level: int, model: str, budgets=None
                 usage["cost_source"] = (
                     "unknown"
                     if usage["unknown_cost_count"]
-                    else "provider_reported"
-                    if usage["provider_reported_cost"] is not None
-                    else "estimated"
-                    if usage["estimated_cost"] is not None
-                    else "unknown"
+                    else usage["cost_source"]
+                    if usage["cost_source"] == repair_usage["cost_source"]
+                    else "mixed"
                 )
                 assert_complete_response(repaired)
                 repaired_value = validate_model_response(

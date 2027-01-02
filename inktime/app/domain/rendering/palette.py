@@ -552,7 +552,7 @@ def _quantize_diffusion(
     current = [0.0] * row_size
     following = [0.0] * row_size
     second = [0.0] * row_size
-    mask = cast(Any, protected_mask.convert("1").load()) if protected_mask is not None else None
+    mask = cast(Any, protected_mask.convert("1", dither=Image.Dither.NONE).load()) if protected_mask is not None else None
     monochrome = [index for index, color in enumerate(profile.colors) if color.name in {"black", "white"}]
 
     def protected(x: int, y: int) -> bool:
@@ -626,6 +626,8 @@ def encode_image(
         raise ValueError("RENDER-004 抖動強度必須介於 0 到 2")
     if dither == "natural_d" and image.width * image.height > 480 * 800:
         raise ValueError("RENDER-004 D 色彩模式僅接受不超過 480×800 像素的已排版圖片")
+    if image.width * image.height > 480 * 800:
+        raise ValueError("RENDER-004 輸入超過面板像素上限")
     rgb = image.convert("RGB")
     preview_palette = profile.colors
     if dither == "natural_d":
@@ -664,6 +666,18 @@ def encode_image(
             indexes, preview = _quantize_ordered(
                 rgb, working_profile, lookup, working_dither, float(strength), protected_mask=protected_mask,
             )
+
+    if protected_mask is not None and dither in {"warm_vivid_c", "gooddisplay", "photo_smooth"}:
+        if protected_mask.size != rgb.size:
+            raise ValueError("文字保護遮罩尺寸不符")
+        monochrome = {c.name: i for i, c in enumerate(profile.colors) if c.name in {"black", "white"}}
+        mask = protected_mask.convert("1", dither=Image.Dither.NONE)
+        gray = rgb.convert("L").tobytes()
+        for offset, protected in enumerate(mask.convert("L").tobytes()):
+            if protected:
+                index = monochrome["white" if gray[offset] >= 128 else "black"]
+                indexes[offset] = index
+                preview.putpixel((offset % rgb.width, offset // rgb.width), preview_palette[index].rgb)
 
     if profile.pixel_format == "2bpp":
         payload = bytearray((len(indexes) + 3) // 4)

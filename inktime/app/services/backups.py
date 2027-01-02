@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -86,6 +87,16 @@ _COUNT_SQL = {
 }
 
 
+def backup_inventory(directory: Path) -> list[Path]:
+    entries = []
+    for path in directory.glob("inktime-backup-*.zip"):
+        try:
+            entries.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue  # Rotation may remove one entry during enumeration.
+    return [path for _, path in sorted(entries, reverse=True)]
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -145,6 +156,11 @@ def _copy_file_to_open_fd(source: Path, destination_fd: int) -> None:
         os.close(source_fd)
 
 
+def _require_space(directory: Path, required: int) -> None:
+    if shutil.disk_usage(directory).free < required:
+        raise ValueError("BACKUP-004 磁碟空間不足，已停止操作並保留原資料庫")
+
+
 class BackupService:
     def __init__(self, database: Database, backup_dir: Path) -> None:
         self.database = database
@@ -156,10 +172,19 @@ class BackupService:
         # temporary destination remains the inode securely created by mkstemp.
         with tempfile.TemporaryDirectory(dir=self.backup_dir, prefix=".inktime-snapshot-") as directory:
             snapshot = Path(directory) / "snapshot.sqlite3"
-            source = sqlite3.connect(self.database.path)
-            target = sqlite3.connect(snapshot)
+            with closing(sqlite3.connect(self.database.path)) as source:
+                # SQLite's logical page count includes committed pages that
+                # are still in the WAL, even when the main file is small.
+                page_count = int(source.execute("PRAGMA page_count").fetchone()[0])
+                page_size = int(source.execute("PRAGMA page_size").fetchone()[0])
+                _require_space(self.backup_dir, page_count * page_size * (2 if include_secrets else 3))
+                target = sqlite3.connect(snapshot)
+                try:
+                    source.backup(target)
+                except Exception:
+                    target.close()
+                    raise
             try:
-                source.backup(target)
                 if not include_secrets:
                     target.execute("PRAGMA secure_delete = ON")
                     target.execute("DELETE FROM secrets")
@@ -180,7 +205,6 @@ class BackupService:
                 counts = _database_counts(target)
             finally:
                 target.close()
-                source.close()
             _copy_file_to_open_fd(snapshot, destination_fd)
             return counts
 
@@ -309,11 +333,7 @@ class BackupService:
             connection.close()
 
     def list(self):
-        return sorted(
-            self.backup_dir.glob("inktime-backup-*.zip"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
+        return backup_inventory(self.backup_dir)
 
     def validate(self, archive: Path | IO[bytes]) -> dict:
         """檢查格式、固定成員、大小與每個檔案的 SHA-256。"""
@@ -370,9 +390,13 @@ class BackupService:
             manifest = self.validate(handle)
             digest, size = sha256(), 0
             with zipfile.ZipFile(handle) as bundle, bundle.open("inktime.sqlite3") as source, destination.open("wb") as target:
+                declared = bundle.getinfo("inktime.sqlite3").file_size
+                _require_space(destination.parent, declared)
                 while chunk := source.read(1024 * 1024):
                     digest.update(chunk)
                     size += len(chunk)
+                    if size > declared:
+                        raise ValueError("BACKUP-002 SQLite 超過宣告大小")
                     target.write(chunk)
                 target.flush()
                 os.fsync(target.fileno())
@@ -414,6 +438,20 @@ class BackupService:
             return counts
         finally:
             connection.close()
+
+    @staticmethod
+    def _checkpoint_offline(path: Path) -> None:
+        # Do not detach WAL frames from either database before a verified checkpoint.
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+        try:
+            busy, frames, synced = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy or frames != synced:
+                raise RuntimeError("RESTORE-005 SQLite 仍在使用中，已停止還原")
+        finally:
+            connection.close()
+        with path.open("rb") as stream:
+            os.fsync(stream.fileno())
+        _fsync_directory(path.parent)
 
     def _snapshot_current(self) -> Path:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -469,6 +507,21 @@ class BackupService:
             if not stored or stored != expected:
                 raise ValueError("RESTORE-006 遷移歷史缺漏或名稱不符")
             for minimum, table, column in (
+                (1, "users", "id"),
+                (1, "users", "username"),
+                (1, "users", "password_hash"),
+                (1, "users", "role"),
+                (1, "users", "enabled"),
+                (1, "users", "failed_attempts"),
+                (1, "users", "locked_until"),
+                (1, "users", "password_changed_at"),
+                (1, "users", "created_at"),
+                (1, "users", "last_login_at"),
+                (1, "login_attempts", "id"),
+                (1, "login_attempts", "username"),
+                (1, "login_attempts", "ip_address"),
+                (1, "login_attempts", "succeeded"),
+                (1, "login_attempts", "attempted_at"),
                 (81, "job_items", "analysis_content_sha256"),
                 (81, "batch_result_files", "line_count"),
                 (82, "openai_backfill_control", "monthly_cursor"),
@@ -488,7 +541,7 @@ class BackupService:
 
     def _replace_offline(
         self, staged: Path, *, manifest: dict | None, exact_snapshot: bool = False
-    ) -> tuple[Path, dict[str, int]]:
+    ) -> tuple[Path | None, dict[str, int]]:
         runtime_lock = self.database.acquire_runtime_lock(exclusive=True, blocking=False)
         safety_copy: Path | None = None
         replaced = False
@@ -511,11 +564,14 @@ class BackupService:
                 self._validate_restore_database(staged)
                 self._check_schema(staged_database, latest_version)
                 migrated = True
-            with staged_database.session() as connection:
-                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            safety_copy = self._snapshot_current()
-            for suffix in ("-wal", "-shm"):
-                Path(f"{self.database.path}{suffix}").unlink(missing_ok=True)
+            self._checkpoint_offline(staged)
+            sidecars = [Path(f"{self.database.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")]
+            if self.database.path.exists():
+                self._checkpoint_offline(self.database.path)
+                _require_space(self.backup_dir, self.database.path.stat().st_size)
+                safety_copy = self._snapshot_current()
+            elif any(path.exists() or path.is_symlink() for path in sidecars):
+                raise ValueError("RESTORE-005 目標有殘留交易檔，請改用空目錄")
             # Fence new paid work before the database swap, including exact snapshots.
             guard = self.database.path.with_suffix(self.database.path.suffix + ".paid-reconciliation-required")
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=guard.parent,
@@ -530,7 +586,14 @@ class BackupService:
                 _fsync_directory(guard.parent)
             finally:
                 guard_temporary.unlink(missing_ok=True)
-            os.replace(staged, self.database.path)
+            staged.chmod(0o600)
+            if safety_copy is None:
+                # Never overwrite a database created during disaster recovery.
+                os.link(staged, self.database.path)
+            else:
+                for path in sidecars[:2]:
+                    path.unlink(missing_ok=True)
+                os.replace(staged, self.database.path)
             replaced = True
             _fsync_directory(self.database.path.parent)
             # The manifest records counts as they were when the backup was taken.
@@ -563,8 +626,6 @@ class BackupService:
 
     def _recover_original(self, safety_copy: Path) -> bool:
         if safety_copy.is_file():
-            for suffix in ("-wal", "-shm"):
-                Path(f"{self.database.path}{suffix}").unlink(missing_ok=True)
             recovery_handle = tempfile.NamedTemporaryFile(
                 dir=self.database.path.parent,
                 prefix=".inktime-recovery-",
@@ -576,6 +637,10 @@ class BackupService:
             try:
                 shutil.copy2(safety_copy, recovery)
                 self._validate_restore_database(recovery)
+                self._checkpoint_offline(recovery)
+                self._checkpoint_offline(self.database.path)
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{self.database.path}{suffix}").unlink(missing_ok=True)
                 os.replace(recovery, self.database.path)
                 _fsync_directory(self.database.path.parent)
             finally:
@@ -612,7 +677,7 @@ class BackupService:
             )
             return {
                 "status": "restored",
-                "safety_copy": str(safety_copy),
+                "safety_copy": str(safety_copy) if safety_copy is not None else None,
                 "schema_version": Database(self.database.path).schema_version(),
                 "important_table_counts": counts,
             }
@@ -632,13 +697,14 @@ class BackupService:
         staged = Path(handle.name)
         handle.close()
         try:
-            shutil.copy2(snapshot, staged)
+            _require_space(staged.parent, snapshot.stat().st_size)
+            shutil.copyfile(snapshot, staged)
             safety_copy, counts = self._replace_offline(
                 staged, manifest=None, exact_snapshot=exact_snapshot
             )
             return {
                 "status": "restored",
-                "safety_copy": str(safety_copy),
+                "safety_copy": str(safety_copy) if safety_copy is not None else None,
                 "schema_version": Database(self.database.path).schema_version(),
                 "important_table_counts": counts,
             }
