@@ -615,11 +615,11 @@ def test_automatic_ai_requires_both_results_at_selection_and_release(app, tmp_pa
     if status == "complete":
         assert [row["id"] for row in selected] == ["both-results"]
         assert selected[0]["combined_score"] == 58
-        assert candidates.require_for_execution_mode(["both-results"], "automatic_ai")
+        assert candidates.require_for_presentation(["both-results"])
     else:
         assert selected == []
         with pytest.raises(IneligiblePhotoError, match="PHOTO-ELIGIBILITY-007"):
-            candidates.require_for_execution_mode(["both-results"], "automatic_ai")
+            candidates.require_for_presentation(["both-results"])
 
 
 def test_ai_rank_has_no_memory_floor_or_date_or_local_quality_bonus(app, tmp_path):

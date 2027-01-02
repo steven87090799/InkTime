@@ -3605,3 +3605,28 @@ def test_display_exclusion_can_use_batch_without_price(app, tmp_path, reason):
         assert connection.execute("SELECT eligible FROM photos WHERE id=?", (photo_id,)).fetchone()[0] == 0
         amount = connection.execute("SELECT amount FROM budget_reservations WHERE state='active'").fetchone()[0]
     assert amount == pytest.approx(float(service.settings.get("budget.unknown_request_reserve")))
+
+
+def test_slow_batch_poll_keeps_ownership_past_provider_timeout(app, monkeypatch):
+    from inktime.app.repositories import analysis_batches
+
+    _insert_batch(app, "slow-poll", "in_progress")
+    service = _wire_fake(app, CountingBatchProvider())
+    claim_poll = service.batches.claim_poll
+    monkeypatch.setattr(service.providers, "get", lambda _provider_id: {"timeout_seconds": 600})
+    competing_claims = []
+
+    def observe_claim(batch_id, owner, lease_until, version):
+        started_at = datetime.now(timezone.utc)
+        assert datetime.fromisoformat(lease_until) - started_at > timedelta(seconds=600)
+        assert claim_poll(batch_id, owner, lease_until, version)
+        later = started_at + timedelta(seconds=600)
+        with monkeypatch.context() as patch:
+            patch.setattr(analysis_batches, "utc_now", lambda: later.isoformat())
+            competing_claims.append(claim_poll(batch_id, "other-process", lease_until, version + 1))
+        service.batches.release_side_effect_claim(batch_id, owner)
+        return False  # Stop before an outbound poll in this repository test.
+
+    monkeypatch.setattr(service.batches, "claim_poll", observe_claim)
+    service.poll_due(limit=1)
+    assert competing_claims == [False]

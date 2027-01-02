@@ -715,3 +715,39 @@ def test_queue_waits_for_verified_recovery_of_missing_payload(client, app):
     assert blocked["head_blocked"] is True
     app.extensions["inktime_release_coordinator"].reconcile()
     assert _queue_manifest(client, token)["items"][0]["release_id"] == release["release_id"]
+
+
+def test_history_test_release_uses_frozen_presentation_and_rechecks_at_payload_read(app):
+    device_id, _ = app.extensions["inktime_device_repository"].create("history-test-device")
+    plan = certified_release_metadata(app)["render_plans"][0]
+    photo_id = plan["primary_photo_id"]
+    digest = plan["primary_sha256"]
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE photos SET status='preprocessed',local_candidate_score=80 WHERE id=?", (photo_id,))
+    settings = app.extensions["inktime_settings_repository"]
+    settings.update("render.content_mode", "photo_caption", changed_by="test", source_ip="test")
+    publisher = app.extensions["inktime_release_publisher"]
+    with Image.new("RGB", (480, 800), "white") as frame:
+        release = publisher.publish(
+            [(photo_id, frame)],
+            activate=False,
+            release_kind="device_test",
+            metadata={"content_mode": "photo_only", "history_photo_id": photo_id, "source_sha256": digest},
+        )
+    service = app.extensions["inktime_device_release_service"]
+    service.test_store.assign(
+        device_id, release["release_id"], profile_key="safe_4c",
+        delivery="next_wake", one_time=True, restore_formal=True,
+    )
+    assert not service.history_source_current(photo_id, digest)
+    authorization = service.authorize_release_for_device(
+        device_id=device_id, profile_key="safe_4c", release_id=release["release_id"],
+    )
+    assert authorization.allowed
+    filename = release["files"][0]["name"]
+    payload, _ = service.read_payload(authorization, filename)
+    assert len(payload) == 96_000
+    with app.extensions["inktime_database"].transaction() as connection:
+        connection.execute("UPDATE photos SET never_display=1 WHERE id=?", (photo_id,))
+    with pytest.raises(ValueError, match="照片已排除"):
+        service.read_payload(authorization, filename)

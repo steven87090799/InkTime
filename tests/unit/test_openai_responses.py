@@ -335,3 +335,39 @@ def test_cache_writes_and_reasoning_are_not_double_counted_and_unknown_prices_st
     assert calculate_usage_cost(prices, usage) == pytest.approx(expected)
     assert calculate_usage_cost(prices, usage, batch=True) == pytest.approx(expected / 2)
     assert calculate_usage_cost({"input_per_million": .1, "output_per_million": .5}, usage) is None
+
+
+def test_sdk_response_limit_preserves_ambiguous_outcome_without_retry(image, monkeypatch):
+    import httpx2
+    import openai
+    from inktime.app.providers import openai_responses
+
+    class Body(httpx2.SyncByteStream):
+        def __iter__(self):
+            yield b"x" * 2048
+
+        def close(self):
+            closed.append(True)
+
+    closed = []
+    requests_seen = []
+
+    def handler(request):
+        requests_seen.append(request)
+        return httpx2.Response(200, headers={"content-type": "application/json"}, stream=Body())
+
+    monkeypatch.setattr(openai_responses, "_MAX_SDK_RESPONSE_BYTES", 1024)
+    monkeypatch.setattr(openai, "DefaultHttpxClient", lambda **kwargs: httpx2.Client(
+        transport=httpx2.MockTransport(handler), **kwargs))
+    direct = OpenAIResponsesProvider(
+        name="SDK", kind="openai", base_url="https://api.openai.com/v1", api_key="explicit-key",
+    )
+    try:
+        with pytest.raises(ProviderHTTPError) as error:
+            call(direct, image)
+        assert error.value.code == "VLM-RESPONSE-SIZE"
+        assert error.value.ambiguous
+        assert len(requests_seen) == 1
+        assert closed
+    finally:
+        direct.close()

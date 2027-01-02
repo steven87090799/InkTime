@@ -329,8 +329,8 @@ class DeviceReleaseService:
         if not versions.keys() <= rotations.keys():
             return False
         try:
-            rows = RenderCandidateRepository(self.database).require_for_execution_mode(
-                versions, "automatic_ai", content_mode=presentation,
+            rows = RenderCandidateRepository(self.database).require_for_presentation(
+                versions, content_mode=presentation,
             )
             for row in rows:
                 effective = resolve_effective_orientation(
@@ -346,6 +346,14 @@ class DeviceReleaseService:
         except (ValueError, TypeError, KeyError):
             return False
         return len(rows) == len(versions)
+
+    def _test_upload_content_is_current(self, options: object) -> bool:
+        if not isinstance(options, dict) or "history_photo_id" not in options or options["history_photo_id"] is None:
+            return True  # An explicitly uploaded test image has no library source.
+        photo_id = options["history_photo_id"]
+        return isinstance(photo_id, str) and bool(photo_id) and self.history_source_current(
+            photo_id, str(options.get("source_sha256") or ""), presentation=options.get("content_mode"),
+        )
 
     def _source(
         self,
@@ -428,13 +436,11 @@ class DeviceReleaseService:
         options = manifest.get("render_options")
         plans = options.get("render_plans") if isinstance(options, dict) else None
         explicit_test_upload = source == "test_assignment" and not plans
-        if explicit_test_upload and isinstance(options, dict) and options.get("history_photo_id"):
-            if not self.history_source_current(
-                options["history_photo_id"], str(options.get("source_sha256") or ""),
-                presentation=options.get("content_mode"),
-            ):
-                return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
-        if not explicit_test_upload and not self._formal_content_is_current(manifest):
+        content_current = (
+            self._test_upload_content_is_current(options) if explicit_test_upload
+            else self._formal_content_is_current(manifest)
+        )
+        if not content_current:
             return DeviceReleaseAuthorization(False, None, "photo_ineligible", release_id)
         return DeviceReleaseAuthorization(
             allowed=True,
@@ -1125,7 +1131,11 @@ class DeviceReleaseService:
         explicit_test_upload = authorization.source in {
             "test_assignment", "stock_direct_test", "stock_direct_test_expired",
         } and not plans
-        if not explicit_test_upload and not self._formal_content_is_current(manifest):
+        content_current = (
+            self._test_upload_content_is_current(options) if explicit_test_upload
+            else self._formal_content_is_current(manifest)
+        )
+        if not content_current:
             raise ValueError("Release 照片已排除、變更或等待人工判斷")
         entry = self.payload_entry_for_authorization(
             authorization, filename=filename, allow_multiple=allow_multiple

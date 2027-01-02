@@ -172,17 +172,14 @@ class RenderCandidateRepository:
                 raise IneligiblePhotoError(photo_id, "照片未完成本機特徵、已排除或原始檔不存在")
         return [candidates[photo_id] for photo_id in ids]
 
-    def require_for_execution_mode(
+    def require_for_presentation(
         self,
         photo_ids: Iterable[str],
-        execution: str,
         *,
         content_mode: str = "photo_caption",
     ) -> list[dict[str, Any]]:
         """Resolve one release contract per requested photo, without N+1 queries.
 
-        Execution controls how evidence is produced, never permission to
-        display it. Keep the argument for existing callers and frozen jobs.
         Caption presentation requires v6 analysis; photo-only presentation uses
         scanner evidence while background analysis proceeds independently.
         """

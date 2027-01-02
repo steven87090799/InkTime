@@ -50,13 +50,16 @@ def responses_to_completion(payload: dict) -> dict:
     }
 
 
+_MAX_SDK_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
 def _bound_sdk_response(response) -> None:
     """HTTP response hook, before the SDK parses or buffers the response."""
     chunks = []
     size = 0
     for chunk in response.iter_bytes(chunk_size=65536):
         size += len(chunk)
-        if size > 16 * 1024 * 1024:
+        if size > _MAX_SDK_RESPONSE_BYTES:
             response.close()
             raise ProviderHTTPError(
                 "Provider 回應超過解析上限", "VLM-RESPONSE-SIZE",
@@ -111,7 +114,9 @@ class _ResponsesSDKSession:
         except APITimeoutError:
             # Conservatively ambiguous even if the SDK cannot prove dispatch.
             raise requests.ReadTimeout("OpenAI timeout") from None
-        except APIConnectionError:
+        except APIConnectionError as exc:
+            if isinstance(exc.__cause__, ProviderHTTPError):
+                raise exc.__cause__ from None
             raise requests.ConnectionError("OpenAI connection failed") from None
 
     def get(self, url, **kwargs):

@@ -383,8 +383,8 @@ class RenderService:
             raise KeyError(secondary_id)
         if (layout_key == "adaptive_memory" or auto_photo_requested) and secondary is not None:
             production_secondary = (
-                self.candidates.require_for_execution_mode(
-                    [str(secondary["id"])], execution_mode(self.settings),
+                self.candidates.require_for_presentation(
+                    [str(secondary["id"])],
                     content_mode=content_mode(self.settings),
                 )[0]
                 if auto_photo_requested
@@ -2541,9 +2541,8 @@ class RenderService:
             selected = list(dict.fromkeys(str(row["id"]) for row in proposed))
             selection_run_ids.extend(str(row["selection_run_id"]) for row in proposed if row.get("selection_run_id"))
         # 明確指定與自動選片都必須在發布前重新驗證；不得使用過期候選或遺失來源契約。
-        required = self.candidates.require_for_execution_mode(
+        required = self.candidates.require_for_presentation(
             selected,
-            execution_mode(self.settings),
             content_mode=content_mode(self.settings),
         )
         selected = [str(row["id"]) for row in required]
@@ -2557,8 +2556,8 @@ class RenderService:
         if skipped:
             raise ValueError("RENDER-001 發布照片包含目標裝置暫時略過的照片，請重新選圖")
         def final_sources(compositions):
-            rows = self.candidates.require_for_execution_mode(
-                self._render_plan_photo_ids(compositions), execution_mode(self.settings),
+            rows = self.candidates.require_for_presentation(
+                self._render_plan_photo_ids(compositions),
                 content_mode=content_mode(self.settings),
             )
             return {str(row["id"]): str(row["eligibility_source"]) for row in rows}

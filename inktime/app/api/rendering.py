@@ -38,7 +38,6 @@ from inktime.app.services.rendering import (
     PORTRAIT_ONLY_LAYOUTS,
 )
 from inktime.app.services.render_cache import RENDERER_VERSION
-from inktime.app.domain.analysis.execution_mode import execution_mode
 from inktime.app.domain.rendering.content_mode import content_mode
 from inktime.app.domain.rendering.manifest_io import read_panel_preview, read_release_manifest
 
@@ -902,9 +901,8 @@ def publish_release():
     requested_photo_ids = [str(value) for value in payload.get("photo_ids", [])]
     if requested_photo_ids:
         try:
-            current_app.extensions["inktime_render_candidate_repository"].require_for_execution_mode(
+            current_app.extensions["inktime_render_candidate_repository"].require_for_presentation(
                 requested_photo_ids,
-                execution_mode(current_app.extensions["inktime_settings_repository"]),
                 content_mode=content_mode(current_app.extensions["inktime_settings_repository"]),
             )
         except ValueError as exc:

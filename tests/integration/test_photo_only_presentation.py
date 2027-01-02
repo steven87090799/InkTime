@@ -117,8 +117,8 @@ def test_photo_only_keeps_local_safety_holds(app, tmp_path, hold):
     _set(app, "render.content_mode", "photo_only")
     assert app.extensions["inktime_render_service"].select_candidates(1) == []
     with pytest.raises(ValueError, match="RENDER-009"):
-        app.extensions["inktime_render_candidate_repository"].require_for_execution_mode(
-            [photo_id], "automatic_ai", content_mode="photo_only",
+        app.extensions["inktime_render_candidate_repository"].require_for_presentation(
+            [photo_id], content_mode="photo_only",
         )
 
 
