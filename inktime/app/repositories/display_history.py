@@ -163,7 +163,8 @@ class DisplayHistoryRepository:
                 rows = connection.execute(
                     f"""SELECT h.*,p.relative_path,p.display_count,d.name device_name FROM display_history h
                     JOIN photos p ON p.id=h.photo_id
-                    LEFT JOIN devices d ON d.id=json_extract(h.metadata_json,'$.device_id') WHERE {where}
+                    LEFT JOIN devices d ON d.id=CASE WHEN json_valid(h.metadata_json)
+                        THEN json_extract(h.metadata_json,'$.device_id') END WHERE {where}
                     ORDER BY h.displayed_at DESC,h.id DESC LIMIT ? OFFSET ?""",  # noqa: S608 -- fixed clauses
                     [*params, size, (number - 1) * size],
                 ).fetchall()

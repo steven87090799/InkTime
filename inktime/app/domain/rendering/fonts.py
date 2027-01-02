@@ -256,6 +256,7 @@ class FontManager:
             error = ""
             missing: tuple[str, ...] = ()
             try:
+                path = self.resolve(builtin.reference)
                 embedded = self.family_and_version(path)[1]
                 missing = tuple(self.missing_characters(path, FONT_COMPATIBILITY_TEXT))
             except (OSError, KeyError, ValueError, TTLibError) as exc:
@@ -272,8 +273,8 @@ class FontManager:
                     source_url=builtin.source_url,
                     license_url=builtin.license_url,
                     built_in=True,
-                    active=current_path == path.resolve(),
-                    digest=self.digest(path) if not error else "",
+                    active=not error and current_path == path,
+                    digest=builtin.sha256 if not error else "",
                     missing_characters=missing,
                     error=error,
                 )

@@ -52,6 +52,8 @@ OpenRouter 使用正式 `kind=openrouter` Provider contract，routing/privacy op
 
 正式啟用前請先使用 [Model Benchmark 規格](../providers/MODEL_BENCHMARK_ZH_TW.md) 的離線預設模式建立可重現的 JSON／Markdown 報告，再由管理員依實際 Provider policy、價格與少量人工 sample 決定是否送出真實請求。
 
+服務內的付費診斷、評分台和即時 Benchmark 都受分析執行模式約束。停用分析或只允許本機處理時，仍可做帳戶連線檢查和離線 Benchmark。另有開發者專用的 OpenAI Batch live smoke，必須明確設定 `INKTIME_OPENAI_LIVE_SMOKE=1` 才能執行，使用獨立的測試預算與 receipt；續跑透過 receipt 接續遠端結果。一般 NAS 操作無需這個測試。
+
 ## 重啟、未知回應與保留額
 
 Migration 61 的 `billable_operations` 在送出前保存操作，收到回應後先保存原始回應與帳務；可從保存結果恢復解析，不能以 Worker 重啟或快取租約到期為理由重送。`tokens_reported=False` 與明確回報 0 Token 不同。

@@ -351,7 +351,7 @@ jobs:
           INKTIME_RENDER_ARTIFACT_DIR: ${{ runner.temp }}/rendered-pairs
         run: >-
           pytest --cov=inktime --cov-config=pyproject.toml
-          --maxfail=1 -v --tb=short
+          --maxfail=10 -v --tb=short
           --cov-report=term-missing --cov-fail-under=80
           --durations=30 --durations-min=1 --junitxml=artifacts/python-full.xml
           -m "not performance"

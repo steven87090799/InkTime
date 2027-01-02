@@ -33,6 +33,8 @@ main 上的程式碼
 
 每次發布會產生 `linux/amd64` 與 `linux/arm64` 映像、Commit SHA Tag、OCI metadata 與 provenance attestation。映像另帶 `io.inktime.nas-deployment-contract` 標籤；更新器會在 pull 後、重建容器前，與 Repository 內唯一的 `nas-deployment-contract.version` 比對，不相容就停止。目前 NAS fail-closed mount／recovery 邊界是 deployment contract `3`，不可與 contract `2` 部署檔靜默混用。Intel N100／一般 x86 NAS 使用 `amd64`；ARM NAS 使用 `arm64`，Docker 會自動選擇正確架構。
 
+發布流程會比對主分支同一個 Commit 的 CI 證據。GitHub Release 同時標示驗證模式與執行紀錄。 `full` 執行完整驗證，`impact` 執行影響範圍檢查並可用於一般發布；指定完整驗收的版本須確認同版紀錄為 `full`。
+
 ## 2. 維護者建立版本
 
 先確認變更已合併、`origin/main` 是要發布的版本，而且 Hosted CI 已成功。不要對尚未合併的功能分支建立正式 Tag。

@@ -29,6 +29,8 @@ jobs:
       digest: ${{ steps.push.outputs.digest || steps.existing.outputs.digest }}
       commit: ${{ steps.release.outputs.commit }}
       stable: ${{ steps.release.outputs.stable }}
+      ci_mode: ${{ steps.ci_evidence.outputs.ci_mode }}
+      ci_run_id: ${{ steps.ci_evidence.outputs.ci_run_id }}
       publish_latest: ${{ steps.alias.outputs.publish_latest }}
       latest_release: ${{ steps.alias.outputs.latest_release }}
     steps:
@@ -74,7 +76,8 @@ jobs:
             echo "deployment_contract=${deployment_contract}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Require successful exact-commit CI gates
+      - id: ci_evidence
+        name: Require successful exact-commit CI gates
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -115,6 +118,23 @@ jobs:
               .path==$path and .head_sha==$sha and .event=="push" and .head_branch=="main"
               and .run_attempt==$attempt and .conclusion=="success"'
             echo "$required_check verified in $workflow run $run_id job $job_id" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$required_check" == "Repository gate" ]]; then
+              plan_dir="$(mktemp -d)"
+              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name "inktime-ci-provenance-$run_id" --dir "$plan_dir"
+              ci_mode="$(jq -er --arg sha "$RELEASE_COMMIT" '
+                select(.event_name == "push" and .ref == "refs/heads/main"
+                       and .source_head_sha == $sha and .tested_sha == $sha
+                       and .tested_ref_kind == "main" and .tested_ref == "refs/heads/main")
+                | .ci_mode | select(. == "full" or . == "impact")
+              ' "$plan_dir/ci-provenance-$run_id.json")"
+              rm -r -- "$plan_dir"
+              {
+                echo "ci_mode=$ci_mode"
+                echo "ci_run_id=$run_id"
+              } >> "$GITHUB_OUTPUT"
+              echo "Verified validation mode: $ci_mode" >> "$GITHUB_STEP_SUMMARY"
+            fi
           done
 
       - name: Set up QEMU
@@ -279,11 +299,15 @@ jobs:
           IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
           STABLE_RELEASE: ${{ needs.publish.outputs.stable }}
           PUBLISH_LATEST: ${{ needs.publish.outputs.latest_release }}
+          CI_MODE: ${{ needs.publish.outputs.ci_mode }}
+          CI_RUN_ID: ${{ needs.publish.outputs.ci_run_id }}
         run: |
           set -euo pipefail
           destination="${RUNNER_TEMP}/nas-release"
           python scripts/ci/package_nas_release.py --tag "${RELEASE_TAG}" \
             --commit "${RELEASE_COMMIT}" --digest "${IMAGE_DIGEST}" --output "${destination}"
+          printf '\nCI validation mode: %s\n\nRun: %s/%s/actions/runs/%s\n' \
+            "$CI_MODE" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CI_RUN_ID" >> "${destination}/release-notes.md"
           assets=("${destination}/inktime-nas-${RELEASE_TAG}.zip" "${destination}/SHA256SUMS")
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             # No --clobber: published version assets must never be overwritten.

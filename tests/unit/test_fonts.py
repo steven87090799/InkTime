@@ -63,3 +63,18 @@ def test_install_preserves_name_and_validates_before_atomic_replace(tmp_path):
     assert destination.name == "Iansui-Custom.ttf"
     assert manager.reference_for_upload(destination) == "uploaded:Iansui-Custom.ttf"
     manager.validate(destination, FONT_PREVIEW_TEXT)
+
+
+def test_builtin_font_list_rejects_a_different_valid_font(tmp_path):
+    from shutil import copyfile
+
+    replacement = tmp_path / "builtins"
+    replacement.mkdir()
+    expected, wrong = BUILTIN_FONTS[:2]
+    original = FontManager(tmp_path / "fonts")
+    copyfile(original.resolve(wrong.reference), replacement / expected.filename)
+    manager = FontManager(tmp_path / "fonts", builtin_root=replacement)
+    entry = next(item for item in manager.options(expected.reference) if item.reference == expected.reference)
+    assert not entry.compatible
+    assert not entry.active
+    assert entry.digest == ""
